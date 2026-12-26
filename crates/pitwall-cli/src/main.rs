@@ -3,11 +3,12 @@ mod json;
 mod line;
 #[cfg(target_os = "macos")]
 mod memory_restart;
+mod tui;
 
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
-use pitwall_cli::{Result, config, tui};
+use pitwall_cli::{Result, config};
 
 #[derive(Parser)]
 #[command(
