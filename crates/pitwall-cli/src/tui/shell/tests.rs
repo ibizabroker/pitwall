@@ -1103,6 +1103,26 @@ fn the_focus_stays_in_sight_on_every_tab_of_a_short_terminal() {
 }
 
 #[test]
+fn choosing_a_limit_further_down_brings_its_chart_into_sight() {
+    with_world(|world| {
+        let mut rig = Rig::new(80, 24);
+        rig.shell.apply(Action::Go(View::Limits), world);
+        let top = rig.draw(world);
+        for _ in 0..12 {
+            rig.key(KeyCode::Tab, world);
+            rig.draw(world);
+            if rig.shell.scroll > 0 {
+                break;
+            }
+        }
+        assert!(rig.shell.scroll > 0, "every limit fits: {top:#?}");
+        rig.key(KeyCode::Enter, world);
+        rig.draw(world);
+        assert_eq!(rig.shell.scroll, 0);
+    });
+}
+
+#[test]
 fn every_size_paints_every_cell_and_keeps_the_footer_on_the_last_row() {
     with_world(|world| {
         for (width, height) in [(40, 12), (56, 40), (80, 24), (208, 72)] {

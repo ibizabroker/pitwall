@@ -174,7 +174,7 @@ impl Screens {
             Screen::Tab(View::Machine) => Action::Machine(machine::Msg::Shown),
             Screen::Tab(View::Agents) => Action::Agents(agents::Msg::Shown),
             Screen::Tab(View::Processes) => Action::Processes(processes::Msg::Shown),
-            Screen::Tab(View::Limits) => Action::Nothing,
+            Screen::Tab(View::Limits) => Action::Limits(limits::Msg::Shown),
             Screen::Tab(View::Activity) => Action::Nothing,
             Screen::Session => Action::OneSession(session::Msg::Shown),
             Screen::Stop => Action::StopDialog(stop::Msg::Shown),
@@ -188,6 +188,7 @@ impl Screens {
             Action::Machine(msg) => machine::update(&mut self.machine, msg, world),
             Action::Agents(msg) => agents::update(&mut self.agents, msg, world),
             Action::Processes(msg) => processes::update(&mut self.processes, msg, world),
+            Action::Limits(msg) => limits::update(&mut self.limits, msg, world),
             Action::OneSession(msg) => session::update(&mut self.session, msg, world),
             Action::StopDialog(msg) => stop::update(&mut self.stop, msg, world),
 

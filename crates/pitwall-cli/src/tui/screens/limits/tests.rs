@@ -18,6 +18,7 @@ const NOW: u64 = 1_797_259_320_000;
 
 fn state() -> State {
     State {
+        picked: None,
         clock: Clock(|_| 0),
     }
 }
@@ -153,6 +154,7 @@ fn a_week_that_runs_out_is_the_headline_and_says_what_to_do() {
             "Claude week 43% used",
             "To make it last, use Claude about one sixth as much as you have so far.",
             "You used 43% in the first 18 hours. What is left comes to about 9% a day.",
+            "Fine. It lasts until it renews at 5:51 PM, in 3 h 9 min.",
         ],
     );
 }
@@ -174,9 +176,43 @@ fn the_limit_that_runs_out_first_leads_and_a_used_up_one_leads_them_all() {
             "Claude's week is used up",
             "It renews on Sunday at 8:12 PM.",
             "That is in 6 days.",
+            "Claude 5 hours 18%",
+            "Runs out around 3:45 PM, before it renews.",
         ],
     );
     assert!(!text.contains("To make it last"), "{text}");
+}
+
+#[test]
+fn a_click_on_another_limit_puts_it_in_the_big_chart() {
+    let snapshot = with(vec![five_hours(), week()]);
+    let mut state = state();
+    let bench = screen(&snapshot, &state, 100);
+    let shown = bench
+        .hits
+        .order()
+        .into_iter()
+        .find_map(|action| match action {
+            Action::Limits(msg @ Msg::Show(_)) => Some(msg.clone()),
+            _ => None,
+        });
+    on(&snapshot, &Config::default(), |world| {
+        assert_eq!(update(&mut state, shown.unwrap(), world), None);
+    });
+    let text = words_of(&screen(&snapshot, &state, 100));
+    assert_says(
+        &text,
+        &[
+            "Claude's week runs out tomorrow",
+            "Claude 5 hours 18% used",
+            "You can keep using Claude as you do now.",
+        ],
+    );
+    on(&snapshot, &Config::default(), |world| {
+        update(&mut state, Msg::Shown, world);
+    });
+    let text = words_of(&screen(&snapshot, &state, 100));
+    assert_says(&text, &["Claude week 43% used"]);
 }
 
 #[test]
@@ -240,10 +276,45 @@ fn renewed_and_old_readings_never_pass_for_the_present() {
         ..week()
     };
     let text = reads(&with(vec![old, renewed.clone()]));
-    assert_says(&text, &["No limit is about to run out"]);
+    assert_says(
+        &text,
+        &[
+            "No limit is about to run out",
+            "Renewed yesterday at 2:42 PM. Nothing read since.",
+        ],
+    );
     assert!(!text.contains("43%"), "{text}");
     let text = reads(&with(vec![renewed]));
     assert_says(&text, &["Your limits have renewed"]);
+}
+
+#[test]
+fn an_old_reading_is_not_held_against_the_time_that_passed_since() {
+    let mut old = window(WindowKind::ClaudeFiveHour, 5 * HOUR, HOUR, 40.0, 0);
+    let (reading, pace, forecast) = known(&mut old);
+    reading.observed_at = UnixMillis(NOW - 2 * HOUR);
+    *pace = Some(Pace {
+        elapsed: Percent::new(60.0),
+    });
+    *forecast = None;
+    let text = reads(&with(vec![week(), old]));
+    assert_says(&text, &["Claude 5 hours 40%", "Read 2 h ago."]);
+    assert!(!text.contains("even pace:"), "{text}");
+}
+
+#[test]
+fn a_renewal_worked_out_from_the_first_reading_is_only_the_latest_it_can_be() {
+    let mut guess = five_hours();
+    let (reading, _, _) = known(&mut guess);
+    let Some(ResetTime::Reported { at }) = reading.resets_at else {
+        panic!("the agent reported it");
+    };
+    reading.resets_at = Some(ResetTime::Inferred { at });
+    let text = reads(&with(vec![week(), guess.clone()]));
+    assert_says(&text, &["It lasts until it renews by 5:51 PM, in"]);
+    let text = reads(&with(vec![guess]));
+    assert_says(&text, &["Renews by today, 5:51 PM"]);
+    assert!(!text.contains("in the first") && !text.contains("Even pace"));
 }
 
 #[test]
@@ -282,4 +353,36 @@ fn a_window_of_unknown_length_shows_only_what_was_read() {
     for unknown in ["Even pace", "Renews"] {
         assert!(!text.contains(unknown), "{text}");
     }
+}
+
+#[test]
+fn accounts_of_one_agent_are_told_apart() {
+    let mut snapshot = with(vec![week()]);
+    let mut usage = snapshot.usage.to_vec();
+    usage[1].windows = vec![five_hours()];
+    snapshot.usage = usage.into();
+    let text = reads(&snapshot);
+    assert_says(
+        &text,
+        &[
+            "Claude's week (claude) runs out",
+            "Claude 5 hours (claude-work)",
+        ],
+    );
+}
+
+#[test]
+fn a_page_with_too_many_cards_lists_every_limit() {
+    let mut snapshot = with(vec![week(), five_hours()]);
+    let mut usage = snapshot.usage.to_vec();
+    for n in 0..15 {
+        let mut account = usage[0].clone();
+        account.id.dir.push(n.to_string());
+        account.label = format!("account-{n}");
+        usage.push(account);
+    }
+    snapshot.usage = usage.into();
+    let bench = screen(&snapshot, &state(), 76);
+    let limit = |action: &&&Action| matches!(action, Action::Limits(Msg::Show(_)));
+    assert_eq!(bench.hits.order().iter().filter(limit).count(), 31);
 }
