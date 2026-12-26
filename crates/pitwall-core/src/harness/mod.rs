@@ -117,6 +117,66 @@ pub fn config_dir(harness: Harness, env: &AllowedEnv) -> Option<PathBuf> {
     dir.map(PathBuf::from)
 }
 
+pub fn parse_timestamp(text: &str) -> Option<UnixMillis> {
+    let digits = |range: std::ops::Range<usize>| -> Option<i64> {
+        let part = text.get(range)?;
+        part.bytes()
+            .all(|b| b.is_ascii_digit())
+            .then(|| part.parse().ok())?
+    };
+    let b = text.as_bytes();
+    if b.len() < 20
+        || b[4] != b'-'
+        || b[7] != b'-'
+        || !matches!(b[10], b'T' | b't' | b' ')
+        || b[13] != b':'
+        || b[16] != b':'
+    {
+        return None;
+    }
+    let (year, month, day) = (digits(0..4)?, digits(5..7)?, digits(8..10)?);
+    let (hour, minute, second) = (digits(11..13)?, digits(14..16)?, digits(17..19)?);
+    if !(1..=12).contains(&month)
+        || !(1..=31).contains(&day)
+        || hour > 23
+        || minute > 59
+        || second > 60
+    {
+        return None;
+    }
+    let mut rest = &text[19..];
+    let mut millis = 0;
+    if let Some(fraction) = rest.strip_prefix('.') {
+        let n = fraction.bytes().take_while(u8::is_ascii_digit).count();
+        millis = format!("{:0<3}", &fraction[..n.min(3)])
+            .parse::<i64>()
+            .ok()?;
+        rest = &fraction[n..];
+    }
+    let offset_s = match rest.as_bytes() {
+        [b'Z' | b'z'] => 0,
+        [sign @ (b'+' | b'-'), _, _, b':', _, _] => {
+            let total = (digits(text.len() - 5..text.len() - 3)? * 60
+                + digits(text.len() - 2..text.len())?)
+                * 60;
+            if *sign == b'+' { total } else { -total }
+        }
+        _ => return None,
+    };
+    let seconds =
+        days_from_civil(year, month, day) * 86_400 + hour * 3600 + minute * 60 + second - offset_s;
+    u64::try_from(seconds * 1000 + millis).ok().map(UnixMillis)
+}
+
+fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let year = if month <= 2 { year - 1 } else { year };
+    let era = year.div_euclid(400);
+    let year_of_era = year - era * 400;
+    let day_of_year = (153 * ((month + 9) % 12) + 2) / 5 + day - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    era * 146_097 + day_of_era - 719_468
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FileStamp {
     pub dev: u64,
@@ -345,5 +405,50 @@ impl JsonlTail {
             self.place = Some(Place::at(&file, self.offset)?);
         }
         Ok(lines)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn timestamps_parse_with_offsets_and_fractions() {
+        assert_eq!(parse_timestamp("1970-01-01T00:00:00Z"), Some(UnixMillis(0)));
+        assert_eq!(
+            parse_timestamp("2026-11-23T01:30:58.123Z"),
+            Some(UnixMillis(1_795_397_458_123))
+        );
+        assert_eq!(
+            parse_timestamp("2026-11-23T07:00:58.5+05:30"),
+            Some(UnixMillis(1_795_397_458_500))
+        );
+        assert_eq!(
+            parse_timestamp("2026-12-21T01:26:32.517160+00:00"),
+            Some(UnixMillis(1_797_816_392_517))
+        );
+        assert_eq!(
+            parse_timestamp("2024-02-29T12:00:00.000000Z"),
+            Some(UnixMillis(1_709_208_000_000))
+        );
+        assert_eq!(
+            parse_timestamp("2026-12-21T08:00:00+02:00"),
+            parse_timestamp("2026-12-21T06:00:00Z")
+        );
+    }
+
+    #[test]
+    fn malformed_timestamps_are_rejected() {
+        for bad in [
+            "",
+            "2026-11-23",
+            "2026-13-01T00:00:00Z",
+            "2026-11-23T01:30:58",
+            "2026-+1-23T01:30:58Z",
+            "2026-11-23T01-30-58Z",
+            "2026-11-23T01:30:58+0a:00",
+        ] {
+            assert_eq!(parse_timestamp(bad), None, "{bad}");
+        }
     }
 }
