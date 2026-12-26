@@ -13,3 +13,5 @@ workspace = true
 [dependencies]
 serde = { version = "1.0.230", features = ["derive"] }
 
+[dev-dependencies]
+tempfile = "3.27.0"
