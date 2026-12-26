@@ -1,6 +1,7 @@
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 use std::ops::ControlFlow;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU8, AtomicU16, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
@@ -11,10 +12,10 @@ use crate::assemble::{Assembler, Published};
 use crate::collector::{Attention, CollectError, Collector, Ctx, Demand, Partial};
 use crate::harness::claude::SavedReads;
 use crate::history::{self, Past, Store};
-use crate::platform;
 use crate::settings::DaemonSettings;
-use crate::snapshot::{Host, ProcScope, SelfCost, Snapshot};
+use crate::snapshot::{Harness, Host, ProcScope, SelfCost, Snapshot};
 use crate::units::{Bytes, Cores, Pid, UnixMillis};
+use crate::{livecheck, platform};
 
 pub enum Msg {
     Partial(Partial),
@@ -24,6 +25,8 @@ pub enum Msg {
 }
 
 pub type Inbox = Sender<Msg>;
+
+pub type AgentDirs = Mutex<Vec<(Harness, PathBuf)>>;
 
 pub type LiveSettings = Mutex<DaemonSettings>;
 
@@ -90,8 +93,14 @@ impl Engine {
         let collectors = platform::collectors(&settings, reads);
         let handle = Self::start_with(&settings, host::detect(), collectors, saved);
         let live = &handle.shared.settings;
-        let blocking =
+        let mut blocking =
             platform::spawn_blocking(handle.inbox(), handle.demand_cell(), Arc::clone(live));
+        blocking.push(livecheck::spawn(
+            handle.inbox(),
+            handle.demand_cell(),
+            Arc::clone(&handle.shared.agent_dirs),
+            Arc::clone(live),
+        ));
         lock(&handle.shared.blocking).extend(blocking.iter().map(|t| t.thread().clone()));
         handle
     }
@@ -114,6 +123,7 @@ impl Engine {
             latest: Mutex::new(Arc::new(first)),
             published: Condvar::new(),
             demand: Arc::new(DemandCell::default()),
+            agent_dirs: Arc::new(Mutex::new(Vec::new())),
             settings: Arc::new(Mutex::new(settings.clone())),
             clients: AtomicU16::new(0),
             blocking: Mutex::new(Vec::new()),
@@ -145,6 +155,7 @@ struct Shared {
     latest: Mutex<Arc<Published>>,
     published: Condvar,
     demand: Arc<DemandCell>,
+    agent_dirs: Arc<AgentDirs>,
     settings: Arc<LiveSettings>,
     clients: AtomicU16,
     blocking: Mutex<Vec<Thread>>,
@@ -379,6 +390,7 @@ impl Scheduler {
                 self.assembler.apply(partial);
                 self.dirty = true;
             }
+            share_agent_dirs(&self.assembler, &self.shared);
             match result {
                 Ok(()) => slot.last_error = None,
                 Err(CollectError::Unsupported) => {
@@ -436,6 +448,16 @@ impl Scheduler {
 fn unpark(shared: &Shared) {
     for thread in lock(&shared.blocking).iter() {
         thread.unpark();
+    }
+}
+
+fn share_agent_dirs(assembler: &Assembler, shared: &Shared) {
+    let dirs = assembler.agent_dirs();
+    let mut shared_dirs = lock(&shared.agent_dirs);
+    if shared_dirs.as_slice() != dirs {
+        *shared_dirs = dirs.to_vec();
+        drop(shared_dirs);
+        unpark(shared);
     }
 }
 
