@@ -20,6 +20,8 @@ use super::ui::{
 const PAGE: &str = "page";
 pub const WAITING: &str = "Waiting for the first reading…";
 const ARMING: Duration = Duration::from_millis(600);
+const READING: Duration = Duration::from_secs(1);
+const SETTLING: Duration = Duration::from_millis(300);
 pub const RECONNECTING: &str = "Reconnecting…";
 const TOO_SMALL: &str = "pitwall needs more room: at least 40 columns and 12 rows.";
 
@@ -43,6 +45,7 @@ pub struct Shell {
     layout: Layout,
     resume: Option<Action>,
     ended: Vec<Ended>,
+    settled_at: Instant,
     armed_at: Instant,
 }
 
@@ -92,6 +95,20 @@ impl Chrome {
 struct Ended {
     keys: Vec<ProcKey>,
     said: String,
+    seen: Seen,
+}
+
+#[derive(Default)]
+struct Seen(Option<Instant>);
+
+impl Seen {
+    fn after_a_frame(&mut self, in_sight: bool) {
+        self.0 = in_sight.then(|| self.0.unwrap_or_else(Instant::now));
+    }
+
+    fn is_read(&self) -> bool {
+        self.0.is_some_and(|since| since.elapsed() >= READING)
+    }
 }
 
 impl Shell {
@@ -117,6 +134,7 @@ impl Shell {
             resume: None,
             armed_at: Instant::now(),
             ended: Vec::new(),
+            settled_at: Instant::now(),
         }
     }
 
@@ -151,6 +169,9 @@ impl Shell {
                 self.memory.reveal = true;
                 self.screen = Rect::new(0, 0, width, height);
                 self.layout = Layout::Stale;
+            }
+            Event::Key(key) if self.settling() && !is_interrupt(key) => {
+                return (Flow::Continue, false);
             }
             Event::Key(key) if key.kind != KeyEventKind::Release => {
                 let quit = key.code == KeyCode::Char('q') || is_interrupt(key);
@@ -194,7 +215,7 @@ impl Shell {
                 self.pointer.hover = hover;
                 (Flow::Continue, changed)
             }
-            MouseEventKind::Down(MouseButton::Left) => {
+            MouseEventKind::Down(MouseButton::Left) if !self.settling() => {
                 self.pointer.pressed = action;
                 (Flow::Continue, self.pointer.pressed.is_some())
             }
@@ -340,7 +361,7 @@ impl Shell {
 
     fn put_notice_away(&mut self) {
         self.notice = None;
-        self.ended.clear();
+        self.ended.retain(|ended| !ended.seen.is_read());
     }
 
     fn apply(&mut self, action: Action, world: &World) -> Flow {
@@ -410,6 +431,10 @@ impl Shell {
         if on_top {
             self.armed_at = Instant::now() + ARMING;
         }
+        if open {
+            self.pointer.pressed = None;
+            self.settled_at = Instant::now() + SETTLING;
+        }
         let keys = plan.keys();
         self.ended
             .retain(|ended| !ended.keys.iter().any(|key| keys.contains(key)));
@@ -422,7 +447,25 @@ impl Shell {
             self.pointer.focus = self.resume.take();
             self.screens.stop.plan = None;
         }
-        self.ended.push(Ended { keys, said });
+        self.ended.push(Ended {
+            keys,
+            said,
+            seen: Seen::default(),
+        });
+    }
+
+    pub fn unread(&self) -> impl Iterator<Item = &str> {
+        let unread = self.ended.iter().filter(|ended| !ended.seen.is_read());
+        let in_dialog = self.screens.stop.said.as_ref();
+        let in_dialog = in_dialog.filter(|_| self.top() == Screen::Stop);
+        unread
+            .map(|ended| &ended.said)
+            .chain(in_dialog)
+            .map(String::as_str)
+    }
+
+    fn settling(&self) -> bool {
+        Instant::now() < self.settled_at
     }
 
     fn footer_says(&self) -> Option<String> {
@@ -440,6 +483,17 @@ impl Shell {
             self.paint(buf, world);
         }
         self.memory.reveal = false;
+    }
+
+    pub fn presented(&mut self) {
+        let clear = self.focused
+            && !self.top().is_dialog()
+            && !Size::of(self.screen.width, self.screen.height).too_small();
+        let footer = clear && self.notice.is_none();
+        let newest = self.ended.len().saturating_sub(1);
+        for (at, ended) in self.ended.iter_mut().enumerate() {
+            ended.seen.after_a_frame(footer && at == newest);
+        }
     }
 
     fn paint(&mut self, buf: &mut Buffer, world: Option<&World>) {

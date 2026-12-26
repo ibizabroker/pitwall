@@ -286,12 +286,81 @@ fn the_dialog_says_that_it_is_stopping_and_then_what_came_of_it() {
         let over = rig.draw(world).join("\n");
         assert!(over.contains("did not answer"), "{over}");
         assert!(!over.contains("Stopping "), "{over}");
+        rig.shell.settled_at = Instant::now();
         rig.key(KeyCode::Enter, world);
         assert_eq!(
             rig.shell.top(),
             Screen::Tab(View::Agents),
             "Enter closes it"
         );
+    });
+}
+
+fn ended(rig: &mut Rig, plan: &StopPlan, stage: Stage, said: &str) {
+    let (plan, said) = (plan.clone(), said.to_string());
+    rig.shell.stopped(Stopped { plan, stage, said });
+}
+
+fn read(rig: &mut Rig) {
+    rig.shell.presented();
+    let newest = rig.shell.ended.last_mut().unwrap();
+    assert!(newest.seen.0.is_some(), "it is in sight");
+    newest.seen.0 = Instant::now().checked_sub(READING);
+}
+
+#[test]
+fn only_time_in_sight_counts_as_reading() {
+    with_world(|world| {
+        let mut rig = Rig::new(132, 40);
+        let plan = confirm_stop(&mut rig, world);
+        rig.key(KeyCode::Esc, world);
+        ended(&mut rig, &plan, Stage::Failed, "node is still running.");
+        assert!(!rig.footer(world).contains("Stopping "), "that is over");
+        type Cover = fn(&mut Rig, &World);
+        let covers: [Cover; 3] = [
+            |rig, _| rig.shell.notice = Some("Not saved.".into()),
+            |rig, _| rig.shell.focused = false,
+            |rig, world| drop(rig.resize(39, 12, world)),
+        ];
+        for cover in covers {
+            read(&mut rig);
+            cover(&mut rig, world);
+            rig.shell.presented();
+            assert!(rig.shell.ended[0].seen.0.is_none());
+            rig.resize(132, 40, world);
+            (rig.shell.notice, rig.shell.focused) = (None, true);
+            rig.shell.layers.clear();
+        }
+    });
+}
+
+#[test]
+fn keys_and_clicks_meant_for_the_stopping_dialog_do_not_act_on_its_result() {
+    with_world(|world| {
+        let mut rig = Rig::new(132, 40);
+        let plan = confirm_stop(&mut rig, world);
+        let (keys, said) = (plan.keys(), "An earlier try.".into());
+        rig.shell.ended.push(Ended {
+            keys,
+            said,
+            seen: Seen::default(),
+        });
+        rig.draw(world);
+        rig.shell.pointer.pressed = Some(Action::Back);
+        ended(&mut rig, &plan, Stage::Failed, "node is still running.");
+        assert_eq!(
+            rig.shell.pointer.pressed, None,
+            "half a click is for nothing"
+        );
+        assert_eq!(rig.shell.unread().count(), 1, "Ctrl+C now would hide it");
+        rig.key(KeyCode::Esc, world);
+        rig.click(" Close ", world);
+        assert_eq!(rig.shell.top(), Screen::Stop);
+        let shown = rig.draw(world).join("\n");
+        assert!(shown.contains("node is still running."), "{shown}");
+        rig.shell.settled_at = Instant::now();
+        rig.click(" Close ", world);
+        assert_eq!(rig.shell.top(), Screen::Tab(View::Agents));
     });
 }
 
@@ -340,6 +409,8 @@ fn a_stop_goes_on_without_its_dialog_and_no_second_one_is_sent() {
         rig.shell.stopped(Stopped { plan, stage, said });
         let other = rig.draw(world).join("\n");
         assert!(!other.contains("Still stopping"), "{other}");
+        rig.key(KeyCode::Esc, world);
+        assert!(rig.footer(world).contains("Stopped node."));
     });
 }
 
