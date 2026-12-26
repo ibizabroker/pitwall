@@ -1,3 +1,5 @@
+mod about;
+mod charts;
 mod cost;
 mod kit;
 mod page;
