@@ -35,6 +35,7 @@ use signal_hook::iterator::Signals;
 use crate::config::{Config, ThemeChoice};
 use cost::Meter;
 use display::Display;
+use graphics::Painter;
 pub use history::History;
 use pace::Pace;
 use screens::World;
@@ -159,13 +160,24 @@ pub fn run(config: &Config) -> crate::Result {
     enable_raw_mode()?;
     execute!(io::stdout(), EnterAlternateScreen)?;
     let mut display = Display::new(CrosstermBackend::new(io::stdout()));
+    let mut painter = Painter::detect(config.graphics);
+    shell.theme = Theme::new(look(config.theme), painter.depth(depth));
     let cleared = execute!(io::stdout(), Clear(ClearType::All));
     spawn_input(tx);
     let result = cleared
         .and_then(|()| execute!(io::stdout(), EnableFocusChange))
         .and_then(|()| capture_mouse(config.mouse))
         .map_err(Into::into)
-        .and_then(|()| event_loop(&mut display, &rx, config, &mut shell, &mut line));
+        .and_then(|()| {
+            event_loop(
+                &mut display,
+                &rx,
+                config,
+                &mut shell,
+                &mut painter,
+                &mut line,
+            )
+        });
     restore_terminal();
     result
 }
@@ -175,13 +187,15 @@ fn event_loop(
     rx: &Receiver<Msg>,
     config: &Config,
     shell: &mut Shell,
+    painter: &mut Painter,
     line: &mut Line,
 ) -> crate::Result {
     let mut feed = Feed::default();
     let mut pace = Pace::default();
-    draw_synchronized(display, shell, &feed, config, false)?;
+    draw_synchronized(display, shell, &feed, config, painter, false)?;
     loop {
-        let first = match pace.wait(Instant::now()) {
+        let waits = [painter.wait(), pace.wait(Instant::now())];
+        let first = match waits.into_iter().flatten().min() {
             None => Some(rx.recv()?),
             Some(left) => match rx.recv_timeout(left) {
                 Err(RecvTimeoutError::Disconnected) => return Err(RecvError.into()),
@@ -212,6 +226,7 @@ fn event_loop(
                     line.sender = Some(sender);
                     shell.online = true;
                     afresh = true;
+                    painter.moved();
                     dirty = true;
                 }
                 Msg::Link(link::Update::Lost(err)) => {
@@ -219,6 +234,9 @@ fn event_loop(
                 }
                 Msg::Input(event) => {
                     pace.touched(Instant::now());
+                    if matches!(event, Event::Resize(..)) {
+                        painter.resized();
+                    }
                     let (flow, changed) = shell.on_event(event, feed.world(config).as_ref());
                     dirty |= changed;
                     match flow {
@@ -231,7 +249,7 @@ fn event_loop(
             }
         }
         if dirty || pace.is_due(Instant::now()) {
-            draw_synchronized(display, shell, &feed, config, afresh)?;
+            draw_synchronized(display, shell, &feed, config, painter, afresh)?;
             pace.drawn();
         }
     }
@@ -242,6 +260,7 @@ fn draw_synchronized(
     shell: &mut Shell,
     feed: &Feed,
     config: &Config,
+    painter: &mut Painter,
     afresh: bool,
 ) -> io::Result<()> {
     execute!(display.backend, BeginSynchronizedUpdate)?;
@@ -249,8 +268,11 @@ fn draw_synchronized(
         display.forget();
     }
     let mut cells = display.blank()?;
+    shell.tier = painter.begin(&shell.theme);
     shell.draw(&mut cells, feed.world(config).as_ref());
+    painter.keep_own_colors(&mut cells);
     display.show(&cells)?;
+    painter.present(&mut display.backend, &cells, &shell.theme, &shell.under)?;
     execute!(display.backend, EndSynchronizedUpdate)?;
     Ok(())
 }

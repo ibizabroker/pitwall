@@ -54,6 +54,13 @@ impl Model {
         self.placements.values().map(|p| p.z).collect()
     }
 
+    pub fn covers(&self, column: u32, row: u32) -> bool {
+        self.placements.values().any(|placed| {
+            let [x, y, w, h] = placed.area;
+            (x..x + w).contains(&column) && (y..y + h).contains(&row)
+        })
+    }
+
     pub fn image_count(&self) -> usize {
         self.images.len()
     }

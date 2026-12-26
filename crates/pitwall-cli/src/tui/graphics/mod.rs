@@ -1,11 +1,11 @@
-pub mod encode;
-pub mod headline;
-
-pub mod plot;
-pub mod probe;
-pub mod raster;
-pub mod scene;
-pub mod wire;
+mod encode;
+mod headline;
+mod painter;
+mod plot;
+mod probe;
+mod raster;
+mod scene;
+mod wire;
 
 #[cfg(test)]
 mod model;
@@ -22,6 +22,7 @@ use crate::config::GraphicsChoice;
 use ratatui::layout::Rect;
 
 pub use headline::can_draw;
+pub use painter::Painter;
 pub use plot::{Mark, TINT};
 
 use encode::Packer;
@@ -63,7 +64,7 @@ struct Placed {
     at: Placement,
 }
 
-pub struct Graphics {
+struct Graphics {
     terminal: Terminal,
     shown: Vec<Shown>,
     placed: Vec<Placed>,
