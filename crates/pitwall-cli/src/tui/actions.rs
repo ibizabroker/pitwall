@@ -23,6 +23,7 @@ const MISSED: &str = "pitwall couldn't switch to it";
 pub enum Action {
     Nothing,
     Go(View),
+    ShowApp(String),
     Open(Overlay),
     Session(ProcKey),
     Back,

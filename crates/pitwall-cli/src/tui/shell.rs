@@ -12,11 +12,13 @@ use super::actions::{self, Action};
 use super::cost::OwnCost;
 use super::errands::{Errand, News, Stage};
 use super::saving::Saving;
-use super::screens::{Overlay, Screen, Screens, View, World, agents, session, settings, words};
+use super::screens::{
+    Overlay, Screen, Screens, View, World, agents, processes, session, settings, words,
+};
 use super::stopping::Stopped;
-use super::ui::hit::{HitMap, Memory, Pointer};
+use super::ui::hit::{HitMap, Memory, OnEdit, Pointer};
 use super::ui::{
-    Cols, Fill, Size, Tab, Theme, Tier, Tone, Ui, Underlay, layout, page_rows, tabs_width,
+    Cols, Fill, Size, Tab, TextEdit, Theme, Tier, Tone, Ui, Underlay, layout, page_rows, tabs_width,
 };
 
 const PAGE: &str = "page";
@@ -57,6 +59,7 @@ pub struct Shell {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Layout {
     Fresh,
+    Typed,
     Stale,
 }
 
@@ -182,7 +185,11 @@ impl Shell {
             }
             Event::Key(key) if key.kind != KeyEventKind::Release => {
                 let quit = key.code == KeyCode::Char('q') || is_interrupt(key);
-                let world = self.usable(world);
+                let more_text = self.layout == Layout::Typed && self.types_on(key);
+                let world = match more_text {
+                    true => self.fits(world),
+                    false => self.usable(world),
+                };
                 return match world {
                     Some(world) => (self.on_key(key, world), true),
                     None if quit => (Flow::Quit, false),
@@ -210,6 +217,26 @@ impl Shell {
             self.draw(&mut Buffer::empty(self.screen), Some(world));
         }
         Some(world)
+    }
+
+    fn focused_field(&self) -> Option<OnEdit> {
+        let focus = self.pointer.focus.as_ref()?;
+        self.hits.find(focus)?.edit
+    }
+
+    fn types_on(&self, key: KeyEvent) -> bool {
+        is_typing(key) && self.focused_field().is_some()
+    }
+
+    fn type_in(&mut self, edit: Action, world: &World) -> Flow {
+        match self.screens.update(edit, world) {
+            Ok(None) => {
+                self.put_notice_away();
+                self.layout = Layout::Typed;
+                Flow::Continue
+            }
+            Ok(Some(next)) | Err(next) => self.apply(next, world),
+        }
     }
 
     fn on_mouse(&mut self, mouse: MouseEvent, world: &World) -> (Flow, bool) {
@@ -298,6 +325,28 @@ impl Shell {
         if is_interrupt(key) {
             return Flow::Quit;
         }
+        let focused = self.focused_field();
+        let dialog = || self.hits.field().filter(|_| self.top().is_dialog());
+        match key.code {
+            KeyCode::Enter => {
+                if let Some(on_edit) = focused {
+                    return self.apply(on_edit(TextEdit::Submit), world);
+                }
+            }
+            KeyCode::Char(_) | KeyCode::Backspace => {
+                if let Some(on_edit) = focused.or_else(dialog) {
+                    let Some(edit) = text_edit(key) else {
+                        return Flow::Continue;
+                    };
+                    if focused.is_some() {
+                        return self.type_in(on_edit(edit), world);
+                    }
+                    self.pointer.focus = Some(on_edit(TextEdit::Focus));
+                    return self.apply(on_edit(edit), world);
+                }
+            }
+            _ => {}
+        }
         let global = !self.top().is_dialog();
         let action = match key.code {
             KeyCode::Tab | KeyCode::Down | KeyCode::Right | KeyCode::Char('j') => {
@@ -385,6 +434,11 @@ impl Shell {
                 Action::Nothing => None,
                 Action::Quit => return Flow::Quit,
                 Action::Go(view) => Some(self.go(view)),
+                Action::ShowApp(name) => {
+                    let shown = self.go(View::Processes);
+                    let _ = self.screens.update(shown, world);
+                    Some(Action::Processes(processes::Msg::Only(name)))
+                }
                 Action::Back => {
                     let closed = self.layers.pop();
                     let dialog = closed.is_some_and(|screen| screen.is_dialog());
@@ -715,6 +769,30 @@ impl Shell {
             self.screens.draw(top, &mut ui, screen, world);
         }
     }
+}
+
+fn is_typing(key: KeyEvent) -> bool {
+    matches!(key.code, KeyCode::Char(_) | KeyCode::Backspace)
+        && (key.modifiers - KeyModifiers::SHIFT).is_empty()
+}
+
+fn text_edit(key: KeyEvent) -> Option<TextEdit> {
+    let KeyCode::Char(c) = key.code else {
+        return (key.code == KeyCode::Backspace).then_some(TextEdit::Backspace);
+    };
+    let held = key.modifiers - KeyModifiers::SHIFT;
+    if held.is_empty() {
+        return Some(TextEdit::Insert(c));
+    }
+    if held == KeyModifiers::CONTROL {
+        return match c.to_ascii_lowercase() {
+            'u' => Some(TextEdit::Clear),
+            'w' => Some(TextEdit::Word),
+            _ => None,
+        };
+    }
+    let composed = held.contains(KeyModifiers::ALT) && !c.is_ascii_alphanumeric();
+    composed.then_some(TextEdit::Insert(c))
 }
 
 fn is_interrupt(key: KeyEvent) -> bool {

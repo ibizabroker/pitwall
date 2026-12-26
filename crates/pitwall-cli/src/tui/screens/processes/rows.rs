@@ -119,6 +119,28 @@ pub struct Item<'a> {
 }
 
 impl Item<'_> {
+    fn has(&self, find: &str) -> bool {
+        if let Some(port) = find.strip_prefix(':') {
+            return self.on_port(port);
+        }
+        let (title, detail) = (self.label.title(), self.label.detail());
+        let named = format!("{title} {}", detail.unwrap_or_default());
+        let app = self.app.as_deref().unwrap_or_default();
+        let owner = match self.owner {
+            Owner::User => String::new(),
+            owner => owner.text(),
+        };
+        let texts = [&named, app, &self.process.exe, &owner];
+        texts.iter().any(|text| text.to_lowercase().contains(find))
+            || self.process.key.pid.0.to_string().starts_with(find)
+            || self.on_port(find)
+    }
+
+    fn on_port(&self, find: &str) -> bool {
+        let mut ports = self.ports.iter();
+        ports.any(|port| port.port.to_string().starts_with(find))
+    }
+
     pub fn shown_by(&self, show: Show) -> bool {
         match show {
             Show::All => true,
@@ -310,6 +332,7 @@ pub fn group<'t, 'a>(items: &'t [Item<'a>]) -> Vec<Entry<'t, 'a>> {
 }
 
 pub struct Query<'q> {
+    pub find: &'q str,
     pub show: Show,
     pub sort: Sort,
     pub open: &'q BTreeSet<RowId>,
@@ -317,7 +340,8 @@ pub struct Query<'q> {
 
 impl Query<'_> {
     pub fn pick<'t, 'a>(&self, groups: Vec<Entry<'t, 'a>>) -> Vec<Entry<'t, 'a>> {
-        let fits = |item: &Item| item.shown_by(self.show);
+        let find = self.find.trim().to_lowercase();
+        let fits = |item: &Item| item.shown_by(self.show) && (find.is_empty() || item.has(&find));
         let mut kept = Vec::new();
         for entry in groups {
             let fitting: Vec<&Item> = entry.items.iter().copied().filter(|i| fits(i)).collect();

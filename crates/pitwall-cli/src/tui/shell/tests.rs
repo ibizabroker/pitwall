@@ -158,6 +158,27 @@ fn it_opens_on_machine_and_keys_1_to_5_switch_tabs_and_what_the_daemon_collects(
 }
 
 #[test]
+fn a_click_on_an_app_in_machine_opens_processes_with_only_that_app() {
+    with_world(|world| {
+        let mut snapshot = world.snapshot.clone();
+        snapshot.processes.scope = ProcScope::All;
+        let mut browser = snapshot.processes.rows[0].clone();
+        (browser.key.pid.0, browser.exe) = (900_001, "Google Chrome".into());
+        browser.mem.0 = 30 << 30;
+        snapshot.processes.rows.push(browser);
+        let world = &World {
+            snapshot: &snapshot,
+            ..*world
+        };
+        let mut rig = Rig::new(132, 40);
+        rig.click("Chrome ", world);
+        assert_eq!(rig.shell.page(), Screen::Tab(View::Processes));
+        let shown = rig.draw(world).join("\n");
+        assert!(shown.contains("Chrome") && !shown.contains("codex"));
+    });
+}
+
+#[test]
 fn the_agents_tab_carries_the_number_waiting_on_every_screen() {
     with_world(|world| {
         let mut rig = Rig::new(132, 40);
@@ -509,6 +530,24 @@ fn read(rig: &mut Rig) {
 }
 
 #[test]
+fn typing_in_a_page_puts_a_result_away_only_once_it_was_read() {
+    with_world(|world| {
+        let mut rig = Rig::new(132, 40);
+        let plan = confirm_stop(&mut rig, world);
+        rig.key(KeyCode::Esc, world);
+        rig.keys("3", world);
+        rig.click("Find an app", world);
+        ended(&mut rig, &plan, Stage::Failed, "node is still running.");
+        rig.keys("nod", world);
+        assert!(rig.footer(world).contains("still running"));
+        read(&mut rig);
+        rig.keys("e", world);
+        assert!(!rig.footer(world).contains("still running"));
+        assert!(rig.draw(world).join("\n").contains("/ node"));
+    });
+}
+
+#[test]
 fn only_time_in_sight_counts_as_reading() {
     with_world(|world| {
         let mut rig = Rig::new(132, 40);
@@ -677,6 +716,130 @@ fn a_click_where_the_red_button_was_does_nothing_once_the_dialog_is_gone() {
     });
 }
 
+fn press(code: KeyCode) -> Event {
+    Event::Key(KeyEvent::new(code, KeyModifiers::NONE))
+}
+
+fn click_on(column: u16, row: u16) -> [Event; 2] {
+    [MouseEventKind::Down, MouseEventKind::Up].map(|kind| {
+        Event::Mouse(MouseEvent {
+            kind: kind(MouseButton::Left),
+            column,
+            row,
+            modifiers: KeyModifiers::NONE,
+        })
+    })
+}
+
+fn ends_on(open: char, events: &[Event], each: bool, world: &World) -> String {
+    let mut rig = Rig::new(132, 40);
+    rig.draw(world);
+    rig.key(KeyCode::Char(open), world);
+    if open != '/' {
+        rig.click("Find an app", world);
+        rig.draw(world);
+    }
+    for event in events {
+        rig.shell.on_event(event.clone(), Some(world));
+        if each {
+            rig.draw(world);
+        }
+    }
+    rig.draw(world).join("\n")
+}
+
+#[test]
+fn what_follows_letters_in_a_batch_acts_on_what_they_left() {
+    with_world(|world| {
+        let mut ends = vec![vec![], vec![press(KeyCode::Backspace)]];
+        ends.extend([KeyCode::Enter, KeyCode::Esc, KeyCode::Tab].map(|code| vec![press(code)]));
+        ends.push(
+            [KeyCode::Tab, KeyCode::Tab, KeyCode::Enter]
+                .map(press)
+                .into(),
+        );
+        ends.extend((4..36).map(|row| click_on(30, row).into()));
+        for open in ['3', '/'] {
+            for end in &ends {
+                let mut events: Vec<Event> =
+                    "node".chars().map(|c| press(KeyCode::Char(c))).collect();
+                events.extend(end.iter().cloned());
+                assert_eq!(
+                    ends_on(open, &events, false, world),
+                    ends_on(open, &events, true, world),
+                    "{open:?} then {end:?}"
+                );
+            }
+        }
+    });
+}
+
+fn field_after(keys: &[KeyEvent], world: &World) -> String {
+    let events: Vec<Event> = keys.iter().copied().map(Event::Key).collect();
+    let shown = ends_on('3', &events, true, world);
+    let (before, _) = shown.split_once('▏').expect("the cursor");
+    let (_, text) = before.rsplit_once("/ ").expect("a field");
+    text.to_owned()
+}
+
+fn typed(text: &str) -> Vec<KeyEvent> {
+    let key = |c| KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE);
+    text.chars().map(key).collect()
+}
+
+#[test]
+fn ctrl_u_clears_a_field_and_ctrl_w_takes_the_last_word() {
+    let ctrl = |c| KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL);
+    with_world(|world| {
+        let after = |text: &str, key| {
+            let mut keys = typed(text);
+            keys.push(key);
+            keys.extend(typed("x"));
+            field_after(&keys, world)
+        };
+        assert_eq!(after("two words", ctrl('u')), "x");
+        assert_eq!(after("two words", ctrl('w')), "two x");
+        assert_eq!(after("two words  ", ctrl('w')), "two x");
+        assert_eq!(after("één ñandú", ctrl('w')), "één x");
+        assert_eq!(after("", ctrl('w')), "x");
+    });
+}
+
+#[test]
+fn other_shortcuts_do_nothing_in_a_field() {
+    let held = [
+        KeyModifiers::CONTROL,
+        KeyModifiers::ALT,
+        KeyModifiers::CONTROL | KeyModifiers::ALT,
+    ];
+    with_world(|world| {
+        for modifiers in held {
+            let mut keys = typed("node");
+            let known = |c: &char| modifiers == KeyModifiers::CONTROL && "cuw".contains(*c);
+            let others = ('a'..='z').chain('0'..='9').filter(|c| !known(c));
+            keys.extend(others.map(|c| KeyEvent::new(KeyCode::Char(c), modifiers)));
+            assert_eq!(field_after(&keys, world), "node", "{modifiers:?}");
+        }
+    });
+}
+
+#[test]
+fn characters_made_with_option_or_altgr_go_in() {
+    let made = "@€[]{}|\\~#ñéßøł";
+    let held = [
+        KeyModifiers::NONE,
+        KeyModifiers::ALT,
+        KeyModifiers::CONTROL | KeyModifiers::ALT,
+    ];
+    with_world(|world| {
+        for modifiers in held {
+            let key = |c| KeyEvent::new(KeyCode::Char(c), modifiers);
+            let keys: Vec<KeyEvent> = made.chars().map(key).collect();
+            assert_eq!(field_after(&keys, world), made, "{modifiers:?}");
+        }
+    });
+}
+
 #[test]
 fn enter_on_a_fresh_stop_dialog_stops_nothing_and_the_focus_goes_back() {
     with_world(|world| {
@@ -717,8 +880,9 @@ fn a_screen_that_shows_nothing_to_press_takes_no_keys_but_quit() {
     with_world(|world| {
         let mut rig = Rig::new(132, 40);
         rig.keys("3", world);
+        rig.click("Find an app", world);
         rig.resize(132, 11, world);
-        rig.keys("5", world);
+        rig.keys("5/", world);
         assert_eq!(rig.shell.top(), Screen::Tab(View::Processes));
         assert_eq!(rig.key(KeyCode::Char('q'), world), Flow::Quit);
     });
@@ -787,7 +951,7 @@ fn a_stop_plan_does_not_change_while_its_dialog_is_open() {
 }
 
 #[test]
-fn a_resize_keeps_the_view_and_the_ticks() {
+fn a_resize_keeps_the_view_the_typed_text_and_the_ticks() {
     with_world(|world| {
         let mut rig = Rig::new(132, 40);
         open_stop_for_a_live_session(&mut rig, world);
@@ -801,8 +965,11 @@ fn a_resize_keeps_the_view_and_the_ticks() {
         );
         rig.key(KeyCode::Esc, world);
         rig.keys("3", world);
-        rig.resize(208, 72, world);
+        rig.click("Find an app", world);
+        rig.keys("node", world);
+        let wide = rig.resize(208, 72, world).join("\n");
         assert_eq!(rig.shell.page(), Screen::Tab(View::Processes));
+        assert!(wide.contains("/ node▏"), "{wide}");
     });
 }
 
