@@ -4,7 +4,7 @@ use pitwall_core::snapshot::{Os, Threshold};
 
 use super::Msg;
 use super::choice::{Choice, Group, HELD, HELD_ONCE, pick};
-use crate::config::{Change, Config, Setting};
+use crate::config::{Change, Config, GraphicsChoice, Setting};
 use crate::tui::actions::Action;
 use crate::tui::screens::World;
 
@@ -189,4 +189,15 @@ pub fn mouse(world: &World) -> Group {
         choices: switch(config.mouse, Change::Mouse),
         inline: true,
     }
+}
+
+pub fn images(config: &Config) -> Vec<Choice> {
+    let choices = [
+        ("Automatic", GraphicsChoice::Auto),
+        ("On", GraphicsChoice::On),
+        ("Off", GraphicsChoice::Off),
+    ];
+    choices
+        .map(|(label, when)| pick(label, when == config.graphics, Change::Graphics(when)))
+        .into()
 }

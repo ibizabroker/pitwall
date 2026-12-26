@@ -1,5 +1,6 @@
 mod choice;
 mod groups;
+mod preview;
 #[cfg(test)]
 mod tests;
 
@@ -7,9 +8,10 @@ use pitwall_core::snapshot::Threshold;
 use ratatui::layout::Rect;
 
 use self::choice::{Choice, Group, Room, draw_group, group_rows};
+pub use self::groups::title;
 use self::groups::{alerts, commands, emails, live_checks, mouse, refresh, stay};
 use super::{Demand, World, words};
-use crate::config::Change;
+use crate::config::{Change, ThemeChoice};
 use crate::tui::actions::Action;
 use crate::tui::saving::Saving;
 use crate::tui::ui::{Surface, Tone, Ui, headline_rows, layout, page_rows};
@@ -46,12 +48,18 @@ pub fn demand(_state: &State) -> Demand {
     Demand::SESSIONS
 }
 
+const THEMES: [(&str, ThemeChoice); 3] = [
+    ("Racing green", ThemeChoice::RacingGreen),
+    ("Paper", ThemeChoice::Paper),
+    ("Match my terminal", ThemeChoice::Terminal),
+];
 const GAP: u16 = 2;
 const TITLE: &str = "Click a choice and it is saved";
 
 struct Sizes {
     room: Room,
     gap: u16,
+    look: u16,
     left: u16,
     right: u16,
     all: u16,
@@ -107,12 +115,14 @@ pub fn draw(ui: &mut Ui, area: Rect, state: &State, world: &World) {
         } else {
             left + 1 + right
         };
+        let look = preview::rows(ui, area.width, world, tall);
         Sizes {
             room,
             gap,
+            look,
             left,
             right,
-            all: head + failed_rows + settings,
+            all: head + failed_rows + look + 1 + settings,
         }
     };
     let mut sizes = measure(beside && ui.size.tall);
@@ -122,6 +132,7 @@ pub fn draw(ui: &mut Ui, area: Rect, state: &State, world: &World) {
     let Sizes {
         room,
         gap,
+        look: look_rows,
         left: left_rows,
         right: right_rows,
         all,
@@ -133,6 +144,9 @@ pub fn draw(ui: &mut Ui, area: Rect, state: &State, world: &World) {
         draw_failed(ui, slot, &why);
         body = layout::top(rest, 1).1;
     }
+    let (look, body) = layout::top(body, look_rows);
+    preview::draw(ui, look, state, world, room.tall);
+    let body = layout::top(body, 1).1;
     let slots = if beside {
         layout::columns(body, 2, GAP)
     } else {

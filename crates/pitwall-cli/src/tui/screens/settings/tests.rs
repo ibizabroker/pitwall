@@ -4,7 +4,7 @@ use pitwall_core::snapshot::Threshold;
 use ratatui::layout::Rect;
 
 use super::{Msg, State, draw, update};
-use crate::config::{Change, Config};
+use crate::config::{Change, Config, GraphicsChoice, ThemeChoice};
 use crate::tui::actions::Action;
 use crate::tui::saving::Saving;
 use crate::tui::screens::World;
@@ -55,15 +55,27 @@ fn fits_every_size() {
 #[test]
 fn a_tick_marks_every_current_choice() {
     let text = shown(&Config::default());
-    for ticked in ["✓ 2 minutes", "✓ On", "✓ Off"] {
+    for ticked in [
+        "✓ Racing green",
+        "✓ Automatic",
+        "✓ 2 minutes",
+        "✓ On",
+        "✓ Off",
+    ] {
         assert!(text.contains(ticked), "{ticked} in {text}");
     }
+    let mut config = Config::default();
+    config.theme = ThemeChoice::Paper;
+    let text = shown(&config);
+    assert!(text.contains("✓ Paper") && !text.contains("✓ Racing green"));
 }
 
 #[test]
 fn every_choice_saves_what_it_says() {
     let bench = page((132, 40), &State::default(), &Config::default());
     let changes = [
+        Change::Theme(ThemeChoice::Terminal),
+        Change::Graphics(GraphicsChoice::Off),
         Change::Interval(Duration::from_secs(5)),
         Change::IdleExit(Duration::from_secs(3600)),
         Change::LiveChecks(false),
@@ -137,6 +149,17 @@ fn with_the_mouse_off_the_way_back_is_a_key_away() {
     let off = Action::Save(Change::Mouse(false));
     let on = Action::Save(Change::Mouse(true));
     assert_eq!(bench.hits.step(Some(&off), false), Some(on));
+}
+
+#[test]
+fn a_click_on_a_picture_of_a_look_chooses_it() {
+    let bench = page((132, 40), &State::default(), &Config::default());
+    let paper = Action::Save(Change::Theme(ThemeChoice::Paper));
+    let targets = bench.hits.targets().iter();
+    let mut areas = targets.filter(|t| t.action == paper).map(|t| t.rect);
+    let picture = areas.find(|rect| rect.height > 3).expect("a picture");
+    let hit = bench.hits.at(picture.x + 3, picture.y + 3);
+    assert_eq!(hit.map(|target| &target.action), Some(&paper));
 }
 
 fn held() -> Config {
