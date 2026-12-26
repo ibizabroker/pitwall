@@ -1,10 +1,14 @@
 pub(crate) mod split;
 
-use std::path::PathBuf;
+use std::fs::{self, File, Metadata, OpenOptions};
+use std::io::{self, Read};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
+use std::time::UNIX_EPOCH;
 
 use crate::collector::AllowedEnv;
-
 use crate::snapshot::Harness;
+use crate::units::UnixMillis;
 
 pub fn identify(name: &str, argv: &[String]) -> Option<Harness> {
     let program = argv.first().map_or(name, String::as_str);
@@ -107,4 +111,89 @@ pub fn config_dir(harness: Harness, env: &AllowedEnv) -> Option<PathBuf> {
         Harness::OpenCode | Harness::Unknown => None,
     };
     dir.map(PathBuf::from)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FileStamp {
+    pub dev: u64,
+    pub inode: u64,
+    pub mtime: UnixMillis,
+    pub len: u64,
+}
+
+impl FileStamp {
+    fn of(meta: &Metadata) -> Self {
+        let mtime = meta
+            .modified()
+            .ok()
+            .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+            .map_or(0, |since| since.as_millis() as u64);
+        Self {
+            dev: meta.dev(),
+            inode: meta.ino(),
+            mtime: UnixMillis(mtime),
+            len: meta.len(),
+        }
+    }
+}
+
+pub fn stamp(path: &Path) -> io::Result<FileStamp> {
+    let meta = fs::symlink_metadata(path)?;
+    if !meta.is_file() {
+        return Err(not_regular());
+    }
+    Ok(FileStamp::of(&meta))
+}
+
+pub fn read_capped(path: &Path, cap: u64) -> io::Result<Vec<u8>> {
+    let (file, meta) = open_regular(path)?;
+    read_all(file, &meta, cap)
+}
+
+pub fn read_changed(
+    path: &Path,
+    cap: u64,
+    last: Option<FileStamp>,
+) -> io::Result<Option<(FileStamp, Vec<u8>)>> {
+    let (file, meta) = open_regular(path)?;
+    let stamp = FileStamp::of(&meta);
+    if last == Some(stamp) {
+        return Ok(None);
+    }
+    Ok(Some((stamp, read_all(file, &meta, cap)?)))
+}
+
+fn open_regular(path: &Path) -> io::Result<(File, Metadata)> {
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(not_regular());
+    }
+    Ok((file, meta))
+}
+
+fn read_all(file: File, meta: &Metadata, cap: u64) -> io::Result<Vec<u8>> {
+    if meta.len() > cap {
+        return Err(too_large(cap));
+    }
+    let mut bytes = Vec::with_capacity(meta.len() as usize);
+    file.take(cap.saturating_add(1)).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > cap {
+        return Err(too_large(cap));
+    }
+    Ok(bytes)
+}
+
+fn not_regular() -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, "not a regular file")
+}
+
+fn too_large(cap: u64) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::FileTooLarge,
+        format!("larger than {cap} bytes"),
+    )
 }

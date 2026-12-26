@@ -1,12 +1,9 @@
 #![warn(clippy::print_stdout)]
 
 pub mod collector;
-
 pub mod harness;
-
 pub mod names;
 pub mod platform;
-
 pub mod settings;
 pub mod snapshot;
 pub mod terminal;
