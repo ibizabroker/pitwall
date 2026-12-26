@@ -6,6 +6,7 @@ pitwall is under the [MIT licence](LICENSE). This repository also includes the w
 |---|---|---|---|---|
 | Prices from [LiteLLM](https://github.com/BerriAI/litellm) | `crates/pitwall-core/src/prices.json` | MIT | Copyright (c) 2023 Berri AI | [Below](#mit-licence-for-the-price-data) |
 | Prices from [models.dev](https://github.com/sst/models.dev) | `crates/pitwall-core/src/prices.json` | MIT | Copyright (c) 2025 models.dev | [Below](#mit-licence-for-the-price-data) |
+| [JetBrains Mono](https://github.com/JetBrains/JetBrainsMono) | `crates/pitwall-cli/src/tui/graphics/font/headline.ttf` | OFL-1.1 | Copyright 2020 The JetBrains Mono Project Authors | [OFL.txt](crates/pitwall-cli/src/tui/graphics/font/OFL.txt) |
 
 ## MIT licence for the price data
 

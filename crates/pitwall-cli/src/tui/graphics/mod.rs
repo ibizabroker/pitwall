@@ -1,4 +1,6 @@
+pub mod headline;
 pub mod plot;
 pub mod raster;
 
+pub use headline::can_draw;
 pub use plot::{Mark, TINT};
