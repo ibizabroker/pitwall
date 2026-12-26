@@ -13,7 +13,7 @@ use super::cost::OwnCost;
 use super::errands::{Errand, News, Stage};
 use super::saving::Saving;
 use super::screens::{
-    Overlay, Screen, Screens, View, World, agents, processes, session, settings, words,
+    Overlay, Screen, Screens, View, World, activity, agents, processes, session, settings, words,
 };
 use super::stopping::Stopped;
 use super::ui::hit::{HitMap, Memory, OnEdit, Pointer};
@@ -433,6 +433,11 @@ impl Shell {
             next = match action {
                 Action::Nothing => None,
                 Action::Quit => return Flow::Quit,
+                Action::Go(View::Activity) if self.top() == Screen::Tab(View::Activity) => {
+                    self.scroll = 0;
+                    self.memory.set_scroll(activity::LIST, 0);
+                    None
+                }
                 Action::Go(view) => Some(self.go(view)),
                 Action::ShowApp(name) => {
                     let shown = self.go(View::Processes);
@@ -509,6 +514,9 @@ impl Shell {
                     }
                     if local == Action::Agents(agents::Msg::CloseResult) {
                         self.news = None;
+                    }
+                    if let Action::Activity(activity::Msg::Shown | activity::Msg::Only(_)) = local {
+                        self.memory.set_scroll(activity::LIST, 0);
                     }
                     self.screens.update(local, world).unwrap_or(None)
                 }
@@ -607,6 +615,7 @@ impl Shell {
             for told in [
                 Action::Agents(agents::Msg::Told(news.clone())),
                 Action::OneSession(session::Msg::Told(news.clone())),
+                Action::Activity(activity::Msg::Told(news.clone())),
             ] {
                 let _ = self.screens.update(told, world);
             }

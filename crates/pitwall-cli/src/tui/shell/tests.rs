@@ -1231,6 +1231,28 @@ fn a_save_that_fails_after_settings_was_left_is_still_told() {
 }
 
 #[test]
+fn end_and_home_go_to_the_bottom_and_the_top_of_a_long_list() {
+    with_world(|world| {
+        let agent = world.snapshot.sessions[0].agent;
+        let snapshot = with_ports(world, agent, 60);
+        let snapshot = &snapshot;
+        let world = &World { snapshot, ..*world };
+        for (width, height) in [(100, 30), (40, 12)] {
+            let mut rig = Rig::new(width, height);
+            rig.keys("5", world);
+            let top = rig.draw(world);
+            rig.key(KeyCode::End, world);
+            let bottom = rig.draw(world);
+            assert_ne!(bottom, top, "{width}x{height}");
+            rig.key(KeyCode::PageDown, world);
+            assert_eq!(rig.draw(world), bottom, "{width}x{height}: End is the end");
+            rig.key(KeyCode::Home, world);
+            assert_eq!(rig.draw(world), top, "{width}x{height}");
+        }
+    });
+}
+
+#[test]
 fn the_header_stays_where_it_is_when_agents_start_and_stop_waiting() {
     with_world(|world| {
         let asked = world.snapshot.waiting()[0].clone();

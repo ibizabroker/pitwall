@@ -1,3 +1,4 @@
+pub mod activity;
 pub mod agents;
 pub mod limits;
 pub mod machine;
@@ -17,7 +18,7 @@ use ratatui::layout::Rect;
 
 use super::History;
 use super::actions::Action;
-use super::ui::{Tone, Ui, layout};
+use super::ui::Ui;
 use crate::config::Config;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -134,6 +135,7 @@ pub struct Screens {
     pub agents: agents::State,
     pub processes: processes::State,
     pub limits: limits::State,
+    pub activity: activity::State,
     pub session: session::State,
     pub stop: stop::State,
 
@@ -147,7 +149,7 @@ impl Screens {
             Screen::Tab(View::Agents) => agents::demand(&self.agents),
             Screen::Tab(View::Processes) => processes::demand(&self.processes),
             Screen::Tab(View::Limits) => limits::demand(&self.limits),
-            Screen::Tab(View::Activity) => Demand::SESSIONS,
+            Screen::Tab(View::Activity) => activity::demand(&self.activity),
             Screen::Session => session::demand(&self.session),
             Screen::Stop => stop::demand(&self.stop),
 
@@ -161,7 +163,7 @@ impl Screens {
             Screen::Tab(View::Agents) => agents::draw(ui, area, &self.agents, world),
             Screen::Tab(View::Processes) => processes::draw(ui, area, &self.processes, world),
             Screen::Tab(View::Limits) => limits::draw(ui, area, &self.limits, world),
-            Screen::Tab(View::Activity) => not_ready(ui, area),
+            Screen::Tab(View::Activity) => activity::draw(ui, area, &self.activity, world),
             Screen::Session => session::draw(ui, area, &self.session, world),
             Screen::Stop => stop::draw(ui, area, &self.stop, world),
 
@@ -175,7 +177,7 @@ impl Screens {
             Screen::Tab(View::Agents) => Action::Agents(agents::Msg::Shown),
             Screen::Tab(View::Processes) => Action::Processes(processes::Msg::Shown),
             Screen::Tab(View::Limits) => Action::Limits(limits::Msg::Shown),
-            Screen::Tab(View::Activity) => Action::Nothing,
+            Screen::Tab(View::Activity) => Action::Activity(activity::Msg::Shown),
             Screen::Session => Action::OneSession(session::Msg::Shown),
             Screen::Stop => Action::StopDialog(stop::Msg::Shown),
 
@@ -189,6 +191,7 @@ impl Screens {
             Action::Agents(msg) => agents::update(&mut self.agents, msg, world),
             Action::Processes(msg) => processes::update(&mut self.processes, msg, world),
             Action::Limits(msg) => limits::update(&mut self.limits, msg, world),
+            Action::Activity(msg) => activity::update(&mut self.activity, msg, world),
             Action::OneSession(msg) => session::update(&mut self.session, msg, world),
             Action::StopDialog(msg) => stop::update(&mut self.stop, msg, world),
 
@@ -196,14 +199,6 @@ impl Screens {
             shell => return Err(shell),
         })
     }
-}
-
-fn not_ready(ui: &mut Ui, area: Rect) {
-    ui.text(
-        layout::row(area, 0),
-        "This tab is not ready yet.",
-        Tone::Mute,
-    );
 }
 
 #[cfg(test)]
