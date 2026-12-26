@@ -21,10 +21,10 @@ use crate::snapshot::{AccountId, Harness};
 use crate::units::UnixMillis;
 
 pub fn collectors(settings: &DaemonSettings) -> Vec<Box<dyn Collector>> {
-    vec![Box::new(claude::ClaudeReader::new(
-        settings,
-        Homes::of_this_user(),
-    ))]
+    vec![
+        Box::new(claude::ClaudeReader::new(settings, Homes::of_this_user())),
+        Box::new(codex::CodexReader::new(settings, Homes::of_this_user())),
+    ]
 }
 
 pub fn identify(name: &str, argv: &[String]) -> Option<Harness> {
