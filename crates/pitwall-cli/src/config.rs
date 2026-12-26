@@ -142,6 +142,7 @@ struct Overrides {
     idle_exit: Option<Duration>,
     show_account_email: Option<bool>,
     full_cmd: Option<bool>,
+    line_format: Option<String>,
 }
 
 impl Overrides {
@@ -153,6 +154,9 @@ impl Overrides {
         set(&mut daemon.idle_exit, self.idle_exit);
         set(&mut view.show_account_email, self.show_account_email);
         set(&mut view.full_cmd, self.full_cmd);
+        if self.line_format.is_some() {
+            view.line_format = self.line_format;
+        }
     }
 }
 
@@ -171,6 +175,7 @@ impl From<&ConfigArgs> for Overrides {
             idle_exit: args.idle_exit,
             show_account_email: args.show_account_email.then_some(true),
             full_cmd: args.full_cmd.then_some(true),
+            line_format: None,
         }
     }
 }
@@ -193,6 +198,14 @@ struct File {
     idle_exit: Option<DurationValue>,
     show_account_email: Option<bool>,
     full_cmd: Option<bool>,
+    line: Option<LineSection>,
+    #[serde(flatten)]
+    unknown: BTreeMap<String, toml::Value>,
+}
+
+#[derive(Deserialize)]
+struct LineSection {
+    format: Option<String>,
     #[serde(flatten)]
     unknown: BTreeMap<String, toml::Value>,
 }
@@ -216,7 +229,11 @@ impl DurationValue {
 
 fn parse(text: &str) -> Result<Parsed, String> {
     let file: File = toml::from_str(text).map_err(|err| err.to_string())?;
-    let unknown: Vec<String> = file.unknown.into_keys().collect();
+    let mut unknown: Vec<String> = file.unknown.into_keys().collect();
+    let line_format = file.line.and_then(|line| {
+        unknown.extend(line.unknown.into_keys().map(|key| format!("line.{key}")));
+        line.format
+    });
     let thresholds = file
         .thresholds
         .map(|list| list.into_iter().map(threshold).collect::<Result<_, _>>())
@@ -230,6 +247,7 @@ fn parse(text: &str) -> Result<Parsed, String> {
             idle_exit: file.idle_exit.map(|v| v.resolve("idle_exit")).transpose()?,
             show_account_email: file.show_account_email,
             full_cmd: file.full_cmd,
+            line_format,
         },
         unknown,
     })
@@ -307,6 +325,9 @@ live_checks = false
 idle_exit = "5m"
 show_account_email = true
 full_cmd = true
+
+[line]
+format = "{used} {reset}"
 "#;
 
     #[derive(Parser)]
@@ -348,7 +369,7 @@ full_cmd = true
             ViewSettings {
                 show_account_email: true,
                 full_cmd: true,
-                ..ViewSettings::default()
+                line_format: Some("{used} {reset}".to_owned()),
             }
         );
     }
@@ -394,9 +415,10 @@ full_cmd = true
 
     #[test]
     fn unknown_keys_are_reported_not_rejected() {
-        let parsed = parse("refresh = 3\nlive_checks = false\n[colors]\nx = 1\n")
-            .expect("unknown keys never fail");
-        assert_eq!(parsed.unknown, ["colors", "refresh"]);
+        let parsed =
+            parse("refresh = 3\nlive_checks = false\n[line]\ncolor = 'red'\n[colors]\nx = 1\n")
+                .expect("unknown keys never fail");
+        assert_eq!(parsed.unknown, ["colors", "refresh", "line.color"]);
         assert_eq!(parsed.overrides.live_checks, Some(false));
     }
 

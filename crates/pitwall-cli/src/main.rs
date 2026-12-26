@@ -1,5 +1,6 @@
 mod daemon_cmd;
 mod json;
+mod line;
 
 use std::process::ExitCode;
 
@@ -23,6 +24,8 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    #[command(about = "Print one status line for a prompt or a status bar")]
+    Line(line::LineArgs),
     #[command(hide = true, about = "Run the background helper")]
     Daemon(daemon_cmd::DaemonArgs),
 }
@@ -30,6 +33,7 @@ enum Command {
 fn run(cli: Cli) -> Result {
     let config = config::load(&cli.config)?;
     match cli.command {
+        Some(Command::Line(args)) => line::run(&args, &config),
         Some(Command::Daemon(args)) => daemon_cmd::run(&args, config),
         None if cli.json.json => json::run(&cli.json, &config),
         None => Ok(Cli::command().print_help()?),
