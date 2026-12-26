@@ -14,7 +14,8 @@ use pitwall_core::terminal::{self, Attempt, JumpLevel, JumpOutcome, ViewerEnv};
 use pitwall_core::units::Bytes;
 
 use super::errands::Stage;
-use super::screens::{Overlay, View, agents, machine, session, stop, words};
+use super::screens::{Overlay, View, agents, machine, session, settings, stop, words};
+use crate::config::Change;
 
 const MISSED: &str = "pitwall couldn't switch to it";
 
@@ -30,10 +31,13 @@ pub enum Action {
     Visit(ProcKey, u16, PathBuf),
     AskStop(Vec<ProcKey>),
     Stop(StopPlan),
+    Save(Change),
     Machine(machine::Msg),
     Agents(agents::Msg),
     OneSession(session::Msg),
     StopDialog(stop::Msg),
+
+    Settings(settings::Msg),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

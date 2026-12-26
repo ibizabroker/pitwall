@@ -11,7 +11,8 @@ use super::Flow;
 use super::actions::{self, Action};
 use super::cost::OwnCost;
 use super::errands::{Errand, News, Stage};
-use super::screens::{Overlay, Screen, Screens, View, World, agents, session, words};
+use super::saving::Saving;
+use super::screens::{Overlay, Screen, Screens, View, World, agents, session, settings, words};
 use super::stopping::Stopped;
 use super::ui::hit::{HitMap, Memory, Pointer};
 use super::ui::{
@@ -19,6 +20,7 @@ use super::ui::{
 };
 
 const PAGE: &str = "page";
+const SAVING: &str = "Saving…";
 pub const WAITING: &str = "Waiting for the first reading…";
 const ARMING: Duration = Duration::from_millis(600);
 const READING: Duration = Duration::from_secs(1);
@@ -403,6 +405,10 @@ impl Shell {
                     self.screens.session.agent = Some(agent);
                     self.open(Screen::Session)
                 }
+                Action::Save(change) => {
+                    self.screens.settings.asked_for(&change);
+                    return Flow::Save(change);
+                }
                 Action::Jump(agent) => {
                     if self.top().is_dialog() {
                         self.layers.pop();
@@ -452,6 +458,36 @@ impl Shell {
             self.screens.stop.plan = None;
         }
         Flow::Continue
+    }
+
+    fn tell(&mut self, saving: &Saving) {
+        let waits = self.notice.as_deref() == Some(SAVING);
+        if self.top() != Overlay::Settings.into() {
+            if let Saving::Failed(why) = saving {
+                self.notice = Some(why.clone());
+            }
+            return;
+        }
+        let hidden = self.scroll > 0;
+        match saving {
+            Saving::Busy if hidden => self.notice = Some(SAVING.into()),
+            Saving::Done if hidden || waits => self.notice = Some("✓ Saved".into()),
+            Saving::Failed(_) => {
+                self.scroll = 0;
+                self.notice = self.notice.take().filter(|_| !waits);
+            }
+            Saving::Busy | Saving::Done => {}
+        }
+    }
+
+    pub fn saved(&mut self, saving: Saving, world: Option<&World>) {
+        self.layout = Layout::Stale;
+        self.tell(&saving);
+        if let Some(world) = world {
+            let _ = self
+                .screens
+                .update(Action::Settings(settings::Msg::Saved(saving)), world);
+        }
     }
 
     pub fn stopped(&mut self, stopped: Stopped) {

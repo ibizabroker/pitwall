@@ -16,7 +16,7 @@ use std::io::{self, Stdout, Write};
 use std::sync::mpsc::{self, Receiver, RecvError, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crossterm::cursor::Show;
 use crossterm::event::{
@@ -36,7 +36,7 @@ use ratatui::backend::CrosstermBackend;
 use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
 use signal_hook::iterator::Signals;
 
-use crate::config::{Config, ThemeChoice};
+use crate::config::{Change, Config, ThemeChoice};
 use actions::StopPlan;
 use cost::Meter;
 use display::Display;
@@ -44,16 +44,21 @@ use errands::{Errand, Errands};
 use graphics::Painter;
 pub use history::History;
 use pace::Pace;
+use saving::{Saves, Saving};
 use screens::World;
 use shell::Shell;
 use stopping::{Stopped, Stops};
 use ui::Tier;
 use ui::theme::{Depth, Look, Theme};
 
+const ANSWER_WAIT: Duration = Duration::from_secs(1);
+const NOTICE_AFTER: Duration = Duration::from_millis(300);
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Flow {
     Continue,
     Quit,
+    Save(Change),
     Start(Errand),
     Stop(StopPlan),
 }
@@ -88,6 +93,7 @@ impl Feed {
 
 enum Msg {
     Link(link::Update),
+    Saves(saving::Step),
     Errands(errands::Step),
     Stopped(Stopped),
     Input(Event),
@@ -166,6 +172,10 @@ pub fn run(config: &Config) -> crate::Result {
     link::spawn(watch, wanted, move |update| {
         feed_tx.send(Msg::Link(update)).is_ok()
     });
+    let saves_tx = tx.clone();
+    let mut saves = Saves::start(config, Arc::clone(&line.wanted), move |step| {
+        saves_tx.send(Msg::Saves(step)).is_ok()
+    });
     let errands_tx = tx.clone();
     let errands = Errands::new(Patience::default(), move |step| {
         let _ = errands_tx.send(Msg::Errands(step));
@@ -197,8 +207,8 @@ pub fn run(config: &Config) -> crate::Result {
             event_loop(
                 &mut display,
                 &rx,
-                config,
                 &mut shell,
+                &mut saves,
                 &mut work,
                 &mut painter,
                 &mut line,
@@ -211,14 +221,18 @@ pub fn run(config: &Config) -> crate::Result {
     if let Some(why) = unsure {
         say(why);
     }
-    result
+    let finished = finish(&mut saves, &rx);
+    if let (Err(_), Err(why)) = (&result, &finished) {
+        say(why);
+    }
+    result.and(finished)
 }
 
 fn event_loop(
     display: &mut Display<CrosstermBackend<Stdout>>,
     rx: &Receiver<Msg>,
-    config: &Config,
     shell: &mut Shell,
+    saves: &mut Saves,
     work: &mut Work<
         impl Fn(errands::Step) + Clone + Send + 'static,
         impl Fn(Stopped) + Clone + Send + 'static,
@@ -228,7 +242,7 @@ fn event_loop(
 ) -> crate::Result {
     let mut feed = Feed::default();
     let mut pace = Pace::default();
-    draw_synchronized(display, shell, &feed, config, painter, false)?;
+    draw_synchronized(display, shell, &feed, &saves.config, painter, false)?;
     loop {
         let waits = [painter.wait(), pace.wait(Instant::now())];
         let first = match waits.into_iter().flatten().min() {
@@ -246,7 +260,7 @@ fn event_loop(
                     let Some(mut snapshot) = waiting.take() else {
                         continue;
                     };
-                    snapshot.redact_emails(&config.view);
+                    snapshot.redact_emails(&saves.config.view);
                     let daemon = snapshot.pitwall.clone();
                     if feed.accept_if_new(*snapshot, &mut pace) {
                         shell.cost = Some(feed.meter.read(&daemon, own_use(), Instant::now()));
@@ -263,11 +277,25 @@ fn event_loop(
                     shell.online = true;
                     afresh = true;
                     painter.moved();
+                    if let Some(saving) = saves.reconnected() {
+                        shell.saved(saving, feed.world(&saves.config).as_ref());
+                    }
+                    dirty = true;
+                }
+                Msg::Saves(step) => {
+                    let saving = saves.step(step);
+                    let config = &saves.config;
+                    shell.theme = Theme::new(look(config.theme), shell.theme.depth());
+                    capture_mouse(config.mouse)?;
+                    if let Some(saving) = saving {
+                        shell.saved(saving, feed.world(config).as_ref());
+                    }
+                    line.ask(shell.demand());
                     dirty = true;
                 }
                 Msg::Errands(step) => {
                     if let Some(news) = work.errands.step(step) {
-                        shell.told(news, feed.world(config).as_ref());
+                        shell.told(news, feed.world(&saves.config).as_ref());
                         dirty = true;
                     }
                 }
@@ -284,18 +312,23 @@ fn event_loop(
                     if matches!(event, Event::Resize(..)) {
                         painter.resized();
                     }
-                    let (flow, changed) = shell.on_event(event, feed.world(config).as_ref());
+                    let (flow, changed) = shell.on_event(event, feed.world(&saves.config).as_ref());
                     dirty |= changed;
                     match flow {
                         Flow::Quit => return Ok(()),
                         Flow::Continue => {}
+                        Flow::Save(change) => {
+                            let saving = saves.save(change);
+                            dirty = true;
+                            shell.saved(saving, feed.world(&saves.config).as_ref());
+                        }
                         Flow::Stop(plan) => {
-                            work.stops.start(plan, config);
+                            work.stops.start(plan, &saves.config);
                             dirty = true;
                         }
                         Flow::Start(errand) => {
                             if let Some(news) = work.errands.start(errand) {
-                                shell.told(news, feed.world(config).as_ref());
+                                shell.told(news, feed.world(&saves.config).as_ref());
                             }
                             dirty = true;
                         }
@@ -306,14 +339,44 @@ fn event_loop(
             }
         }
         if dirty || pace.is_due(Instant::now()) {
-            draw_synchronized(display, shell, &feed, config, painter, afresh)?;
+            draw_synchronized(display, shell, &feed, &saves.config, painter, afresh)?;
             pace.drawn();
+            saves.seen();
         }
     }
 }
 
 fn say(what: impl std::fmt::Display) {
     let _ = writeln!(io::stderr(), "pitwall: {what}");
+}
+
+fn finish(saves: &mut Saves, rx: &Receiver<Msg>) -> crate::Result {
+    let asked = Instant::now();
+    let (mut written, mut said) = (None, false);
+    while saves.is_busy() {
+        match rx.recv_timeout(Duration::from_millis(50)) {
+            Ok(Msg::Saves(step)) => drop(saves.step(step)),
+            Err(RecvTimeoutError::Disconnected) => return Err(RecvError.into()),
+            _ => {}
+        }
+        if saves.is_writing() {
+            if !said && asked.elapsed() > NOTICE_AFTER {
+                said = true;
+                say("still saving your last choice (Ctrl-C twice stops waiting)");
+            }
+        } else if saves.is_busy()
+            && written.get_or_insert_with(Instant::now).elapsed() > ANSWER_WAIT
+        {
+            let why = saves.failures().unwrap_or_else(|| {
+                "your choice is saved, but pitwall's background helper had not taken it yet".into()
+            });
+            return Err(why.into());
+        }
+    }
+    match saves.unseen() {
+        Some(Saving::Failed(why)) => Err(why.into()),
+        _ => Ok(()),
+    }
 }
 
 fn draw_synchronized(
@@ -371,4 +434,79 @@ fn gave_up(err: &impl std::fmt::Display) -> String {
         &format!("What the system said: {err}"),
     ]
     .join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs::{self, File};
+
+    use super::*;
+
+    fn viewer(dir: &std::path::Path) -> (Saves, Sender<Msg>, Receiver<Msg>) {
+        let mut config = Config::default();
+        config.file = Some(dir.join("config.toml"));
+        let wanted = link::Wanted {
+            socket: dir.join("daemon.sock"),
+            daemon: config.daemon.clone(),
+            path: None,
+            demand: Shell::new(Theme::new(Look::Paper, Depth::True), Tier::Standard).demand(),
+        };
+        let (tx, rx) = mpsc::channel();
+        let steps = tx.clone();
+        let send = move |step| steps.send(Msg::Saves(step)).is_ok();
+        let saves = Saves::start(&config, Arc::new(Mutex::new(wanted)), send);
+        (saves, tx, rx)
+    }
+
+    #[test]
+    fn leaving_or_closing_the_window_waits_for_every_choice_to_reach_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let held = File::open(dir.path()).unwrap();
+        held.lock().unwrap();
+        let (mut saves, tx, rx) = viewer(dir.path());
+        saves.save(Change::Mouse(false));
+        saves.save(Change::Theme(ThemeChoice::Paper));
+        tx.send(Msg::Terminate).unwrap();
+        thread::spawn(move || {
+            thread::sleep(Duration::from_millis(500));
+            drop(held);
+        });
+        finish(&mut saves, &rx).unwrap();
+        let text = fs::read_to_string(dir.path().join("config.toml")).unwrap();
+        assert_eq!(text, "mouse = false\ntheme = \"paper\"\n");
+    }
+
+    #[test]
+    fn leaving_says_when_the_last_choice_was_not_saved_or_not_taken() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut saves, _tx, rx) = viewer(dir.path());
+        saves.save(Change::Interval(Duration::ZERO));
+        let why = finish(&mut saves, &rx).unwrap_err().to_string();
+        assert!(why.contains("interval"), "{why}");
+        saves.save(Change::Interval(Duration::from_secs(2)));
+        let why = finish(&mut saves, &rx).unwrap_err().to_string();
+        assert!(why.contains("saved, but"), "{why}");
+    }
+
+    #[test]
+    fn leaving_does_not_call_a_rejected_choice_saved_while_the_daemon_is_silent() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut saves, _tx, rx) = viewer(dir.path());
+        saves.save(Change::Interval(Duration::from_secs(2)));
+        saves.save(Change::IdleExit(Duration::ZERO));
+        let why = finish(&mut saves, &rx).unwrap_err().to_string();
+        assert!(why.contains("idle_exit"), "{why}");
+    }
+
+    #[test]
+    fn a_failure_that_no_frame_has_shown_is_told_on_the_way_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut saves, _tx, rx) = viewer(dir.path());
+        saves.save(Change::Interval(Duration::ZERO));
+        let Ok(Msg::Saves(step)) = rx.recv() else {
+            panic!("the save ended")
+        };
+        assert!(matches!(saves.step(step), Some(Saving::Failed(_))));
+        assert!(finish(&mut saves, &rx).is_err());
+    }
 }

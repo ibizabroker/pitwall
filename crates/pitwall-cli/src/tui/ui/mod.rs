@@ -33,6 +33,14 @@ fn notes_beside(width: u16, text: &str) -> bool {
     width.saturating_sub(reserved.saturating_add(4)) >= 36
 }
 
+pub fn headline_rows(width: u16, text: &str, notes: &[&str]) -> u16 {
+    if notes_beside(width, text) {
+        BESIDE_ROWS
+    } else {
+        u16::try_from(notes.len()).unwrap_or(0) + 2
+    }
+}
+
 pub fn page_rows(cols: Cols) -> u16 {
     match cols {
         Cols::Narrow => 136,
