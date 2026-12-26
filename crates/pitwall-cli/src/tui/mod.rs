@@ -7,6 +7,7 @@ pub mod link;
 pub mod pace;
 pub mod screens;
 pub mod shell;
+pub mod stopping;
 pub mod ui;
 
 use std::io::{self, Stdout};

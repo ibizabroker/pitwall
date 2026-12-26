@@ -1,3 +1,4 @@
+use pitwall_core::names::ProcessKind;
 use pitwall_core::snapshot::{
     Activity, Cost, CostBasis, Harness, Session, SessionState, WaitReason,
 };
@@ -118,6 +119,22 @@ fn wrap(says: &str, width: u16) -> (u16, usize) {
         words += 1;
     }
     (rows, words)
+}
+
+pub fn if_stopped(kind: ProcessKind) -> &'static str {
+    match kind {
+        ProcessKind::DevServer => "Stopping it closes the preview.",
+        ProcessKind::TestRunner => "Stopping it ends the tests.",
+        ProcessKind::Build => "Stopping it ends the build.",
+        ProcessKind::Mcp => "Stopping it takes some abilities away from the agent.",
+        ProcessKind::Agent => "Stopping it ends the session and what it started.",
+        ProcessKind::App | ProcessKind::Browser | ProcessKind::Editor => {
+            "Work you haven't saved in it may be lost."
+        }
+        ProcessKind::Shell | ProcessKind::System | ProcessKind::Other => {
+            "Stopping it also stops what it started."
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
