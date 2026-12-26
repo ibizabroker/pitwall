@@ -89,6 +89,31 @@ pub struct ProcessSample {
     pub rows: Vec<Process>,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AllowedEnv {
+    pub claude_config_dir: Option<String>,
+    pub codex_home: Option<String>,
+}
+
+impl AllowedEnv {
+    pub fn from_vars<K, V>(vars: impl IntoIterator<Item = (K, V)>) -> Self
+    where
+        K: AsRef<str>,
+        V: Into<String>,
+    {
+        let mut env = Self::default();
+        for (key, value) in vars {
+            let slot = match key.as_ref() {
+                "CLAUDE_CONFIG_DIR" => &mut env.claude_config_dir,
+                "CODEX_HOME" => &mut env.codex_home,
+                _ => continue,
+            };
+            *slot = Some(value.into());
+        }
+        env
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
