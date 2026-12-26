@@ -1,0 +1,76 @@
+name: prices
+
+on:
+  schedule:
+    - cron: "17 7 1 * *"
+  workflow_dispatch:
+    inputs:
+      accept_changes:
+        description: Accept price changes that the check would refuse
+        type: boolean
+        default: false
+
+concurrency:
+  group: prices
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  refresh:
+    name: refresh
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      pull-requests: write
+    env:
+      TABLE: crates/pitwall-core/src/prices.json
+      BRANCH: chore/refresh-prices
+      BOT: 41898282+github-actions[bot]@users.noreply.github.com
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          fetch-depth: 0
+      - run: rustup toolchain install
+      - run: |
+          flags=()
+          if [[ $ACCEPT == true ]]; then flags+=(--accept-changes); fi
+          cargo xtask prices "${flags[@]}" | tee "$RUNNER_TEMP/changes.md"
+        shell: bash
+        env:
+          ACCEPT: ${{ inputs.accept_changes }}
+      - run: |
+          if git diff --quiet -- "$TABLE"; then
+            echo "Prices are up to date." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          remote=$(git rev-parse -q --verify "refs/remotes/origin/$BRANCH" || true)
+          if [[ -n $remote ]]; then
+            authors=$(git log --format='%ae %ce' "origin/main..$remote")
+            if [[ -n $authors ]] && grep -qvxF "$BOT $BOT" <<<"$authors"; then
+              echo "::error::$BRANCH has a commit this workflow did not make. Merge or close its pull request, delete the branch and run again."
+              exit 1
+            fi
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "$BOT"
+          git switch -c "$BRANCH"
+          git commit -m "chore(prices): refresh the price table" -- "$TABLE"
+          git push --force-with-lease="$BRANCH:$remote" origin "$BRANCH"
+          {
+            printf '## Summary\n\nMonthly refresh of the bundled price table.\n\n'
+            cat "$RUNNER_TEMP/changes.md"
+            printf '\n## Test Plan\n\nThe xtask checks passed. A workflow opened this pull request, so CI does not start until someone with write access selects "Approve workflows to run". Do that and read the diff before merging.\n'
+          } > "$RUNNER_TEMP/body.md"
+          if [[ -z $(gh pr list --head "$BRANCH" --state open --json number --jq '.[]') ]]; then
+            gh pr create --base main --head "$BRANCH" \
+              --title "chore: refresh the price table" --body-file "$RUNNER_TEMP/body.md"
+          else
+            gh pr edit "$BRANCH" --body-file "$RUNNER_TEMP/body.md"
+          fi
+        env:
+          GH_TOKEN: ${{ github.token }}
