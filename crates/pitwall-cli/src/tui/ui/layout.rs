@@ -84,3 +84,18 @@ pub fn columns(area: Rect, count: u16, gap: u16) -> Vec<Rect> {
         })
         .collect()
 }
+
+pub fn bands(area: Rect, count: u16, gap: u16) -> Vec<Rect> {
+    let count = count.max(1);
+    let room = area.height.saturating_sub(gap * (count - 1));
+    let (each, spare) = (room / count, room % count);
+    let mut y = area.y;
+    (0..count)
+        .map(|i| {
+            let height = each + u16::from(i < spare);
+            let band = Rect { y, height, ..area };
+            y += height + gap;
+            band
+        })
+        .collect()
+}

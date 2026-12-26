@@ -3,6 +3,7 @@ use pitwall_core::snapshot::{EventKind, ProcKey, ProcScope, TerminalApp, Termina
 use pitwall_core::units::{Bytes, Cores};
 
 use super::*;
+use crate::config::Change;
 use crate::tui::actions::StopPlan;
 use crate::tui::errands::About;
 use crate::tui::screens::testing::with_world;
@@ -942,6 +943,28 @@ fn a_lost_daemon_shows_a_quiet_line_and_keeps_the_last_snapshot_on_screen() {
             rig.shell.online = true;
             assert_eq!(rig.draw(world), before);
         }
+    });
+}
+
+#[test]
+fn what_came_of_a_save_shows_wherever_settings_is_scrolled_to() {
+    with_world(|world| {
+        let mut rig = Rig::new(80, 24);
+        rig.keys(",", world);
+        rig.shell.scroll = 20;
+        rig.draw(world);
+        assert_eq!(rig.shell.scroll, 20);
+        let change = Change::Mouse(false);
+        let flow = rig.shell.apply(Action::Save(change.clone()), world);
+        assert_eq!(flow, Flow::Save(change));
+        rig.shell.saved(Saving::Busy, Some(world));
+        assert!(rig.draw(world).join("\n").contains(SAVING));
+        rig.shell.saved(Saving::Done, Some(world));
+        assert!(rig.draw(world).join("\n").contains("✓ Saved"));
+        assert_eq!(rig.shell.scroll, 20, "the choice stays under the pointer");
+        rig.shell
+            .saved(Saving::Failed("the disk is full".into()), Some(world));
+        assert!(rig.draw(world).join("\n").contains("the disk is full"));
     });
 }
 
