@@ -3,6 +3,7 @@ use std::sync::Arc;
 use pitwall_core::Snapshot;
 use pitwall_core::snapshot::{Harness, ProcKey, ProcScope};
 
+use super::rows::LOOKING;
 use super::{Msg, State, draw, update};
 use crate::tui::actions::Action;
 use crate::tui::screens::testing::{sweep_dialog, with_world};
@@ -172,6 +173,11 @@ fn a_click_does_what_the_row_says() {
     assert_eq!(desk.click("Go to it"), Some(Action::Jump(codex)));
     assert_eq!(desk.click("Details"), Some(Action::Session(codex)));
     assert_eq!(desk.click("Close"), Some(Action::Back));
+    let mut desk = Desk::open(|_| {});
+    desk.rename("cargo", "Google Chrome Helper");
+    desk.typed("chrome");
+    let shown = Action::ShowApp("Chrome".into());
+    assert_eq!(desk.click("Shows it in Processes"), Some(shown));
 }
 
 #[test]
@@ -195,6 +201,33 @@ fn stopping_only_ever_asks() {
 }
 
 #[test]
+fn nothing_on_screen_moves_when_the_data_changes() {
+    let mut desk = Desk::open(|_| {});
+    desk.typed("n");
+    let server = desk.find("Agent tool server").1;
+    let infra = desk.find("infra").1;
+    let snapshot = &mut desk.snapshot;
+    Arc::make_mut(&mut snapshot.sessions).reverse();
+    let mut late = snapshot.processes.rows[0].clone();
+    late.key.start += 1;
+    late.exe = "Nano".into();
+    snapshot.processes.rows.push(late);
+    snapshot.processes.rows.sort_by_key(|row| row.key);
+    snapshot.seq += 1;
+    assert_eq!(desk.find("Agent tool server").1, server);
+    assert_eq!(desk.find("infra").1, infra);
+    assert!(
+        desk.find("Nano").1 > server,
+        "a new program goes to the end"
+    );
+    let sessions = Arc::make_mut(&mut desk.snapshot.sessions);
+    sessions.retain(|s| session_name(s) != "infra");
+    assert_eq!(desk.find("Agent tool server").1, server);
+    assert_eq!(desk.find("This has closed.").1, infra);
+    assert_eq!(desk.click("This has closed."), Some(Action::Nothing));
+}
+
+#[test]
 fn no_match_says_so_and_offers_the_screens_but_enter_does_nothing() {
     let mut desk = Desk::open(|_| {});
     desk.typed("zzz");
@@ -202,6 +235,51 @@ fn no_match_says_so_and_offers_the_screens_but_enter_does_nothing() {
     desk.find("0 matches");
     assert_eq!(desk.enter(), None);
     assert_eq!(desk.click("Limits"), Some(Action::Go(View::Limits)));
+}
+
+#[test]
+fn a_long_list_of_programs_says_that_there_are_more() {
+    let mut desk = Desk::open(|snapshot| {
+        let row = snapshot.processes.rows[0].clone();
+        snapshot.processes.rows = (0..60)
+            .map(|n| {
+                let mut row = row.clone();
+                row.key.start = n;
+                row.exe = format!("worker{n}");
+                row
+            })
+            .collect();
+    });
+    desk.typed("worker");
+    desk.find("60 matches");
+}
+
+#[test]
+fn a_program_is_found_by_its_executable_and_the_row_says_which() {
+    let mut desk = Desk::open(|_| {});
+    desk.typed("cargo");
+    let build = Action::ShowApp("Tests".into());
+    assert_eq!(desk.click("Tests cargo"), Some(build));
+    let mut desk = Desk::open(|_| {});
+    desk.rename("cargo", "Google Chrome");
+    let chrome = Action::ShowApp("Chrome".into());
+    assert_eq!(desk.typed("google chrome").enter(), Some(chrome));
+}
+
+#[test]
+fn suggestions_wait_for_every_program_and_then_stay_where_they_are() {
+    let mut desk = Desk::open(|snapshot| snapshot.processes.scope = ProcScope::SessionsOnly);
+    desk.typed("safari").find(LOOKING);
+    let shown = desk.lines().join("\n");
+    assert!(!shown.contains("You can go to"), "{shown}");
+    desk.snapshot.processes.scope = ProcScope::All;
+    let machine = desk.find("Machine");
+    desk.rename("cargo", "Safari");
+    assert_eq!(desk.find("Machine"), machine);
+    assert!(desk.find("Safari").1 > machine.1);
+    desk.find("1 match");
+    let safari = Action::ShowApp("Safari".into());
+    assert_eq!(desk.enter(), Some(safari));
 }
 
 #[test]

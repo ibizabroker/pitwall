@@ -10,6 +10,7 @@ use crate::tui::ui::text::{self, width};
 use crate::tui::ui::{Corner, Fill, Kind, Surface, TextEdit, Tone, Ui, Underlay, layout};
 
 pub const ID: &str = "search";
+pub const LOOKING: &str = "Still looking through your programs…";
 
 pub fn choose(subject: &Subject) -> Action {
     Action::Search(Msg::Choose(subject.clone()))
@@ -83,6 +84,16 @@ pub fn result_blocks(results: &Results, room: Room) -> Vec<Block<'_>> {
         } else {
             Block::Plain(subject)
         });
+    }
+    if results.noted {
+        blocks.push(Block::Gap);
+        blocks.push(match (results.looking, results.more) {
+            (true, _) => Block::Note(LOOKING),
+            (false, true) => Block::Note("More match. Keep typing to narrow them."),
+            (false, false) => Block::Gap,
+        });
+    } else if results.looking {
+        blocks.push(Block::Note(LOOKING));
     }
     blocks
 }

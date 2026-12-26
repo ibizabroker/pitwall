@@ -468,6 +468,22 @@ fn a_result_that_its_own_page_shows_is_read_there() {
 }
 
 #[test]
+fn the_daemon_collects_for_the_page_and_for_the_dialog_over_it() {
+    with_world(|world| {
+        let mut rig = Rig::new(132, 40);
+        rig.draw(world);
+        rig.keys("4", world);
+        assert_eq!(rig.shell.demand().processes, ProcScope::SessionsOnly);
+        rig.keys("/", world);
+        let demand = rig.shell.demand();
+        assert_eq!(demand.processes, ProcScope::All, "Search looks at them all");
+        assert!(demand.usage_visible, "Limits is still in view");
+        rig.key(KeyCode::Esc, world);
+        assert_eq!(rig.shell.demand().processes, ProcScope::SessionsOnly);
+    });
+}
+
+#[test]
 fn a_dialog_covers_the_tabs_and_a_click_outside_closes_it() {
     with_world(|world| {
         let mut rig = Rig::new(132, 40);
