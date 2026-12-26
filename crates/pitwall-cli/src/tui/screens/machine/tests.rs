@@ -120,6 +120,7 @@ fn fits_every_size() {
 
 fn crowd() -> Snapshot {
     let mut crowd = many_cores(64);
+    crowd.system.gpus = vec![crowd.system.gpus[0].clone(); 8];
     let sessions = Arc::make_mut(&mut crowd.sessions);
     let first = sessions[0].clone();
     for pid in 20_000..20_030 {
@@ -219,9 +220,17 @@ fn freeing_memory_is_offered_only_when_something_was_left_behind() {
 fn what_is_unknown_is_left_out() {
     let mut mac = calm();
     let whole = view(&mac, 132, 40).text();
-    assert!(whole.contains("Memory, heat and the processor are all fine."));
-    mac.system.thermal = None;
+    for part in ["Graphics", "Network", "Heat", "turns a minute"] {
+        assert!(whole.contains(part), "{part}");
+    }
+    let system = &mut mac.system;
+    system.fans = None;
+    system.gpus.clear();
+    system.thermal = None;
     let bare = view(&mac, 132, 40).text();
+    for part in ["Graphics", "Heat", "fan"] {
+        assert!(!bare.contains(part), "{part}");
+    }
     assert!(bare.contains("Memory and the processor are fine."));
 }
 
@@ -373,7 +382,7 @@ fn a_process_that_becomes_another_program_gets_its_new_name() {
 }
 
 #[test]
-fn one_hot_reading_does_not_change_the_headline() {
+fn one_hot_reading_changes_neither_the_headline_nor_the_heat() {
     let mut mac = calm();
     let mut history = History::default();
     for (seconds, degrees) in [(0, 60.0), (2, 62.0), (4, 80.0), (6, 92.0)] {
@@ -393,7 +402,7 @@ fn one_hot_reading_does_not_change_the_headline() {
     let state = State::default();
     bench.draw(Size::of(132, 40), |ui| draw(ui, area, &state, &world));
     let screen = bench.text();
-    assert!(screen.contains("is running well"));
+    assert!(screen.contains("is running well") && screen.contains("92° Warm"));
 }
 
 #[test]
