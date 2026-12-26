@@ -15,7 +15,7 @@ use pitwall_core::units::Bytes;
 
 use super::errands::Stage;
 use super::screens::{
-    Overlay, View, agents, limits, machine, processes, session, settings, stop, words,
+    Overlay, View, activity, agents, limits, machine, processes, session, settings, stop, words,
 };
 use crate::config::Change;
 
@@ -39,6 +39,7 @@ pub enum Action {
     Agents(agents::Msg),
     Processes(processes::Msg),
     Limits(limits::Msg),
+    Activity(activity::Msg),
     OneSession(session::Msg),
     StopDialog(stop::Msg),
 
