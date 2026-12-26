@@ -2,7 +2,7 @@ use std::fmt;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use crate::snapshot::{Cpu, Harness, Memory, ProcScope};
+use crate::snapshot::{Cpu, Harness, Memory, Network, ProcScope};
 use crate::units::UnixMillis;
 
 pub trait Collector: Send {
@@ -71,6 +71,7 @@ impl Demand {
 pub enum Partial {
     Cpu(Cpu),
     Memory(Memory),
+    Network(Network),
 }
 
 #[cfg(test)]

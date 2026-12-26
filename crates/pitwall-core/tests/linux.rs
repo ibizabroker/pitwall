@@ -8,12 +8,15 @@ use pitwall_core::DaemonSettings;
 use pitwall_core::collector::{CollectError, Collector, Ctx, Partial};
 use pitwall_core::platform::linux::cpu::CpuCollector;
 use pitwall_core::platform::linux::memory::MemoryCollector;
+use pitwall_core::platform::linux::net::NetCollector;
 use pitwall_core::snapshot::{CoreClass, MemoryPressure, PressureLevel};
-use pitwall_core::units::UnixMillis;
+use pitwall_core::units::{BytesPerSec, UnixMillis};
 
 const STAT_1: &str = include_str!("fixtures/linux-system/proc/stat.1");
 const STAT_2: &str = include_str!("fixtures/linux-system/proc/stat.2");
 const MEMINFO: &str = include_str!("fixtures/linux-system/proc/meminfo");
+const NET_DEV_1: &str = include_str!("fixtures/linux-system/proc/net_dev.1");
+const NET_DEV_2: &str = include_str!("fixtures/linux-system/proc/net_dev.2");
 
 fn put(root: &Path, path: &str, contents: &str) {
     let path = root.join(path);
@@ -128,4 +131,26 @@ fn a_stall_is_a_shortage_from_little_available_until_clearly_more_is() {
         };
         assert_eq!(memory.pressure.level(), Some(expected), "{what}: {mb} MB");
     }
+}
+
+#[test]
+fn network_counts_device_backed_interfaces_per_second() {
+    let root = tempfile::tempdir().unwrap();
+    put(root.path(), "proc/net/dev", NET_DEV_1);
+    put(root.path(), "sys/class/net/eth0/device", "");
+    put(root.path(), "sys/class/net/wlan0/device", "");
+    let mut net = NetCollector::with_root(&DaemonSettings::default(), root.path());
+    let start = Instant::now();
+
+    assert_eq!(sample(&mut net, start).unwrap(), []);
+    put(root.path(), "proc/net/dev", NET_DEV_2);
+    let out = sample(&mut net, start + Duration::from_secs(2)).unwrap();
+
+    let [Partial::Network(net)] = out.as_slice() else {
+        panic!("expected one Network partial, got {out:?}");
+    };
+    assert_eq!(
+        (net.rx, net.tx),
+        (BytesPerSec(750_000), BytesPerSec(200_000))
+    );
 }
