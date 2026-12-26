@@ -1,6 +1,8 @@
+mod daemon_cmd;
+
 use std::process::ExitCode;
 
-use clap::{CommandFactory, Parser};
+use clap::{CommandFactory, Parser, Subcommand};
 use pitwall_cli::{Result, config};
 
 #[derive(Parser)]
@@ -12,11 +14,22 @@ use pitwall_cli::{Result, config};
 struct Cli {
     #[command(flatten)]
     config: config::ConfigArgs,
+    #[command(subcommand)]
+    command: Option<Command>,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    #[command(hide = true, about = "Run the background helper")]
+    Daemon(daemon_cmd::DaemonArgs),
 }
 
 fn run(cli: Cli) -> Result {
-    config::load(&cli.config)?;
-    Ok(Cli::command().print_help()?)
+    let config = config::load(&cli.config)?;
+    match cli.command {
+        Some(Command::Daemon(args)) => daemon_cmd::run(&args, config),
+        None => Ok(Cli::command().print_help()?),
+    }
 }
 
 fn main() -> ExitCode {
