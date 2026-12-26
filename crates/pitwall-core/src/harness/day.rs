@@ -1,6 +1,8 @@
 use std::mem::MaybeUninit;
 use std::sync::Arc;
 
+use serde::{Deserialize, Serialize};
+
 use crate::harness::split::Split;
 use crate::prices::Prompt;
 use crate::snapshot::TokenTotals;
@@ -41,13 +43,13 @@ fn local_date(at: UnixMillis) -> Option<(i32, i32)> {
     Some((parts.tm_year, parts.tm_yday))
 }
 
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
 pub struct RecentUsage {
     slices: Vec<Slice>,
     undated: bool,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 struct Slice {
     start: u64,
     model: Option<Arc<str>>,

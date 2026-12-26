@@ -14,12 +14,13 @@ use linux as os;
 use macos as os;
 
 use crate::collector::{AllowedEnv, Collector};
+use crate::harness::claude::SavedReads;
 use crate::scheduler::{DemandCell, Inbox, LiveSettings};
 use crate::settings::DaemonSettings;
 
-pub fn collectors(settings: &DaemonSettings) -> Vec<Box<dyn Collector>> {
+pub fn collectors(settings: &DaemonSettings, reads: SavedReads) -> Vec<Box<dyn Collector>> {
     let mut all = os::collectors(settings);
-    all.extend(crate::harness::collectors(settings));
+    all.extend(crate::harness::collectors(settings, reads));
     all
 }
 
@@ -58,8 +59,11 @@ mod tests {
             interval: Duration::from_secs(7),
             ..DaemonSettings::default()
         };
-        let mut running = collectors(&DaemonSettings::default());
-        for (running, fresh) in running.iter_mut().zip(collectors(&settings)) {
+        let mut running = collectors(&DaemonSettings::default(), SavedReads::default());
+        for (running, fresh) in running
+            .iter_mut()
+            .zip(collectors(&settings, SavedReads::default()))
+        {
             running.set_interval(settings.interval);
             for attention in [Attention::Polled, Attention::Focused] {
                 let demand = Demand {

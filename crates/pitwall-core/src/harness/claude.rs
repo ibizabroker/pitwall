@@ -1,5 +1,7 @@
 mod ending;
 mod records;
+mod rules;
+mod saved;
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -8,10 +10,11 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use self::ending::Ending;
 use self::records::ProcessRecords;
+pub use self::saved::SavedReads;
 use crate::collector::{
     AccountInfo, CollectError, Collector, Ctx, DayUsage, Demand, ModelUse, OwnCost, Partial,
     ReadingUpdate, Tail, TranscriptState,
@@ -58,6 +61,7 @@ pub struct ClaudeReader {
     buf: Vec<u8>,
     limits: ReadLimits,
     priming: bool,
+    saved: SavedReads,
 }
 
 struct AccountState {
@@ -88,6 +92,10 @@ struct Followed {
 
 impl ClaudeReader {
     pub fn new(settings: &DaemonSettings, homes: Homes) -> Self {
+        Self::resume(settings, homes, SavedReads::default())
+    }
+
+    pub fn resume(settings: &DaemonSettings, homes: Homes, saved: SavedReads) -> Self {
         Self {
             interval: settings.interval,
             homes,
@@ -96,6 +104,7 @@ impl ClaudeReader {
             buf: Vec::new(),
             limits: ReadLimits::default(),
             priming: false,
+            saved,
         }
     }
 
@@ -127,7 +136,7 @@ impl ClaudeReader {
             let Some(session) = account.sessions.get_mut(&path) else {
                 continue;
             };
-            let keep = match session.refresh(&path, budget, &mut self.buf) {
+            let keep = match session.refresh(&path, &mut self.saved, budget, &mut self.buf) {
                 Ok(fresh) => {
                     changed |= fresh;
                     let horizon = TRANSCRIPT_HORIZON.as_millis() as u64;
@@ -143,6 +152,15 @@ impl ClaudeReader {
             }
         }
         changed
+    }
+
+    fn save(&mut self) {
+        let sessions = self.accounts.values().flat_map(|s| &s.sessions);
+        self.saved.save(sessions.flat_map(|(path, session)| {
+            let subagents = session.subagents.iter();
+            std::iter::once((path.as_path(), &session.main))
+                .chain(subagents.map(|(path, followed)| (&**path, &**followed)))
+        }));
     }
 }
 
@@ -178,6 +196,12 @@ impl ReadBudget {
     fn spend(&mut self, passed: u64, capped: bool) {
         self.passed += passed;
         self.read += if capped { JsonlTail::MAX_READ } else { passed };
+    }
+}
+
+impl Drop for ClaudeReader {
+    fn drop(&mut self) {
+        self.save();
     }
 }
 
@@ -224,10 +248,16 @@ impl Collector for ClaudeReader {
                 readings.extend(new);
             }
             claims_changed |= state.refresh_claims();
-            state.find_transcripts(ctx.wall, cutoff);
+            state.find_transcripts(ctx.wall, cutoff, &mut self.saved);
         }
         transcripts_changed |= self.read_transcripts(cutoff, &mut budget);
         self.buf = Vec::new();
+
+        let mut sessions = self.accounts.values().flat_map(|s| s.sessions.values());
+        let ready = sessions.all(SessionFiles::ready);
+        if self.saved.is_due(transcripts_changed, ready) {
+            self.save();
+        }
 
         if accounts_changed {
             let rows = self.accounts.values().map(|s| s.info.clone()).collect();
@@ -309,7 +339,7 @@ impl AccountState {
         Some(facts.readings)
     }
 
-    fn find_transcripts(&mut self, wall: UnixMillis, cutoff: UnixMillis) {
+    fn find_transcripts(&mut self, wall: UnixMillis, cutoff: UnixMillis, saved: &mut SavedReads) {
         let full_scan = self
             .full_scan_at
             .is_none_or(|at| wall.0.saturating_sub(at.0) >= FULL_SCAN.as_millis() as u64);
@@ -333,7 +363,7 @@ impl AccountState {
             let mut found = jsonl_files(&project, cutoff, claimed);
             found.retain(|path| !self.sessions.contains_key(path));
             for path in found {
-                if let Some(session) = SessionFiles::new(&path) {
+                if let Some(session) = SessionFiles::new(&path, saved) {
                     self.sessions.insert(path, session);
                 }
             }
@@ -414,11 +444,11 @@ fn bare_info(id: &AccountId) -> AccountInfo {
 }
 
 impl SessionFiles {
-    fn new(path: &Path) -> Option<Self> {
+    fn new(path: &Path, saved: &mut SavedReads) -> Option<Self> {
         let session_id = path.file_stem()?.to_str()?.to_owned();
         Some(Self {
             session_id,
-            main: Followed::from_top(path),
+            main: saved.follow(&Arc::from(path)),
             ending: None,
             subagent_scan: None,
             subagents: HashMap::new(),
@@ -442,6 +472,7 @@ impl SessionFiles {
     fn refresh(
         &mut self,
         path: &Path,
+        saved: &mut SavedReads,
         budget: &mut ReadBudget,
         buf: &mut Vec<u8>,
     ) -> io::Result<bool> {
@@ -458,7 +489,7 @@ impl SessionFiles {
             for file in jsonl_files(&dir, UnixMillis(0), |_| true) {
                 if !self.subagents.contains_key(file.as_path()) {
                     let file = Arc::from(file);
-                    let followed = Box::new(Followed::from_top(Arc::clone(&file)));
+                    let followed = Box::new(saved.follow(&file));
                     self.subagents.insert(file, followed);
                 }
             }
@@ -759,7 +790,7 @@ fn dollars(amount: f64) -> Option<Usd> {
     (amount.is_finite() && amount >= 0.0).then(|| Usd((amount * 1_000_000.0).round() as u64))
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
 pub struct TranscriptParse {
     cwd: Option<PathBuf>,
     first_record_at: Option<UnixMillis>,
@@ -777,7 +808,7 @@ pub struct TranscriptParse {
     settled: bool,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Serialize, Deserialize, Clone, Debug)]
 struct CountedMessage {
     id: String,
     model: Option<String>,
@@ -785,13 +816,13 @@ struct CountedMessage {
     usage: TokenTotals,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Serialize, Deserialize, Clone, Debug)]
 struct PendingTool {
     id: String,
     runs_subagent: bool,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
 enum Last {
     #[default]
     Nothing,
