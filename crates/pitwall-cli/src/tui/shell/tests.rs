@@ -325,7 +325,7 @@ fn the_footer_names_the_agent_unless_the_page_says_it_already() {
             rig.keys("5", world);
             assert!(rig.footer(world).contains("Switching"), "not shown before");
             assert_eq!(!rig.footer(world).contains("Limits"), covers);
-            rig.shell.presented();
+            rig.shell.presented(Some(world));
             rig.keys("4", world);
             assert!(rig.footer(world).contains("Limits"), "the tabs are back");
             assert_eq!(!rig.footer(world).contains("Switching"), covers);
@@ -333,8 +333,8 @@ fn the_footer_names_the_agent_unless_the_page_says_it_already() {
     });
 }
 
-fn glance(rig: &mut Rig) {
-    rig.shell.presented();
+fn glance(rig: &mut Rig, world: &World) {
+    rig.shell.presented(Some(world));
     let news = rig.shell.news.iter_mut().map(|(_, seen)| seen);
     let ended = rig.shell.ended.iter_mut().map(|ended| &mut ended.seen);
     for seen in news.chain(ended) {
@@ -345,7 +345,7 @@ fn glance(rig: &mut Rig) {
 
 fn read_news(rig: &mut Rig, world: &World) {
     rig.draw(world);
-    rig.shell.presented();
+    rig.shell.presented(Some(world));
     let (_, seen) = rig.shell.news.as_mut().unwrap();
     assert!(seen.0.is_some(), "it is in sight");
     seen.0 = Instant::now().checked_sub(READING);
@@ -364,7 +364,7 @@ fn a_result_is_always_somewhere_in_sight_until_it_was_read() {
                         rig.keys(from, world);
                         if !late {
                             rig.told(agent, Stage::Failed, said, world);
-                            glance(&mut rig);
+                            glance(&mut rig, world);
                         }
                         if to.is_empty() {
                             rig.shell.apply(Action::Session(agent), world);
@@ -415,7 +415,7 @@ fn a_result_that_its_own_page_shows_is_read_there() {
         rig.told(agent, Stage::Failed, "Couldn't find it.", world);
         rig.shell.notice = Some("Not saved.".into());
         read_news(&mut rig, world);
-        rig.shell.presented();
+        rig.shell.presented(Some(world));
         assert!(rig.shell.news.is_none(), "the page has the only copy now");
         rig.keys("4", world);
         assert!(!rig.footer(world).contains("Couldn't find it."));
@@ -537,8 +537,8 @@ fn ended(rig: &mut Rig, plan: &StopPlan, stage: Stage, said: &str) {
     rig.shell.stopped(Stopped { plan, stage, said });
 }
 
-fn read(rig: &mut Rig) {
-    rig.shell.presented();
+fn read(rig: &mut Rig, world: &World) {
+    rig.shell.presented(Some(world));
     let newest = rig.shell.ended.last_mut().unwrap();
     assert!(newest.seen.0.is_some(), "it is in sight");
     newest.seen.0 = Instant::now().checked_sub(READING);
@@ -555,7 +555,7 @@ fn typing_in_a_page_puts_a_result_away_only_once_it_was_read() {
         ended(&mut rig, &plan, Stage::Failed, "node is still running.");
         rig.keys("nod", world);
         assert!(rig.footer(world).contains("still running"));
-        read(&mut rig);
+        read(&mut rig, world);
         rig.keys("e", world);
         assert!(!rig.footer(world).contains("still running"));
         assert!(rig.draw(world).join("\n").contains("/ node"));
@@ -577,9 +577,9 @@ fn only_time_in_sight_counts_as_reading() {
             |rig, world| drop(rig.resize(39, 12, world)),
         ];
         for cover in covers {
-            read(&mut rig);
+            read(&mut rig, world);
             cover(&mut rig, world);
-            rig.shell.presented();
+            rig.shell.presented(Some(world));
             assert!(rig.shell.ended[0].seen.0.is_none());
             rig.resize(132, 40, world);
             (rig.shell.notice, rig.shell.focused) = (None, true);
@@ -625,7 +625,7 @@ fn news_behind_how_a_stop_ended_is_kept_for_the_next_look() {
         let both = rig.footer(world);
         assert!(both.contains("Stopped node. "), "{both}");
         assert!(both.contains("Couldn't find it."), "{both}");
-        read(&mut rig);
+        read(&mut rig, world);
         rig.keys("4", world);
         let footer = rig.footer(world);
         assert!(!footer.contains("Stopped node."), "{footer}");
@@ -1231,6 +1231,43 @@ fn a_save_that_fails_after_settings_was_left_is_still_told() {
 }
 
 #[test]
+fn events_count_as_seen_only_when_the_user_could_see_them() {
+    with_world(|world| {
+        let mut snapshot = world.snapshot.clone();
+        let mut arrive = |rig: &mut Rig| {
+            let mut events = snapshot.events.to_vec();
+            let mut event = events.last().unwrap().clone();
+            event.seq += 1;
+            let newest = event.seq;
+            events.push(event);
+            snapshot.events = events.into();
+            rig.shell.fed();
+            let world = World {
+                snapshot: &snapshot,
+                ..*world
+            };
+            rig.draw(&world);
+            rig.shell.presented(Some(&world));
+            newest
+        };
+        let seen = |rig: &Rig| rig.shell.screens.activity.saved();
+        let mut rig = Rig::new(132, 40);
+        arrive(&mut rig);
+        assert_eq!(seen(&rig), None, "on another tab");
+        rig.keys("5", world);
+        let first = arrive(&mut rig);
+        assert_eq!(seen(&rig), Some(first), "on the open tab");
+
+        rig.shell.on_event(Event::FocusLost, Some(world));
+        arrive(&mut rig);
+        assert_eq!(seen(&rig), Some(first), "another window is in front");
+        rig.shell.on_event(Event::FocusGained, Some(world));
+        let third = arrive(&mut rig);
+        assert_eq!(seen(&rig), Some(third), "the user came back");
+    });
+}
+
+#[test]
 fn end_and_home_go_to_the_bottom_and_the_top_of_a_long_list() {
     with_world(|world| {
         let agent = world.snapshot.sessions[0].agent;
@@ -1305,6 +1342,33 @@ fn the_hint_and_what_pitwall_uses_are_whole_wherever_the_footer_shows_them() {
             assert!(last.contains(&share), "{last:?}");
             assert!(last.contains(&words::memory(cost.mem)), "{last:?}");
         }
+    });
+}
+
+#[test]
+fn page_down_reads_a_long_list_and_what_it_hides_is_not_seen() {
+    with_world(|world| {
+        let mut agent = world.snapshot.sessions[0].agent;
+        agent.start += 1;
+        let snapshot = with_ports(world, agent, 60);
+        let world = &World {
+            snapshot: &snapshot,
+            ..*world
+        };
+        let mut rig = Rig::new(100, 30);
+        rig.keys("5", world);
+        let top = rig.draw(world);
+        rig.key(KeyCode::PageDown, world);
+        assert_ne!(rig.draw(world), top);
+        rig.shell.presented(Some(world));
+        assert_eq!(rig.shell.screens.activity.saved(), None);
+        rig.key(KeyCode::PageUp, world);
+        assert_eq!(rig.draw(world), top);
+        rig.key(KeyCode::PageDown, world);
+        rig.keys("5", world);
+        assert_eq!(rig.draw(world), top, "the open tab goes back to its top");
+        rig.shell.presented(Some(world));
+        assert_eq!(rig.shell.screens.activity.saved(), Some(60));
     });
 }
 

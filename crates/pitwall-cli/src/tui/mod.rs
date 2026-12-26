@@ -263,6 +263,7 @@ fn event_loop(
                     snapshot.redact_emails(&saves.config.view);
                     let daemon = snapshot.pitwall.clone();
                     if feed.accept_if_new(*snapshot, &mut pace) {
+                        shell.fed();
                         shell.cost = Some(feed.meter.read(&daemon, own_use(), Instant::now()));
                     }
                 }
@@ -398,7 +399,7 @@ fn draw_synchronized(
     display.show(&cells)?;
     painter.present(&mut display.backend, &cells, &shell.theme, &shell.under)?;
     execute!(display.backend, EndSynchronizedUpdate)?;
-    shell.presented();
+    shell.presented(feed.world(config).as_ref());
     Ok(())
 }
 

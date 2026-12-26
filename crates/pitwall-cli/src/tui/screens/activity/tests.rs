@@ -50,6 +50,14 @@ fn scene(events: &[(u64, EventKind)]) -> Scene {
 }
 
 impl Scene {
+    fn seen(mut self, seq: u64, minutes_ago: u64) -> Self {
+        self.state.before = Some(LastSeen {
+            seq,
+            at: UnixMillis(NOW - minutes_ago * MINUTE),
+        });
+        self
+    }
+
     fn on<T>(&mut self, run: impl FnOnce(&mut State, &World) -> T) -> T {
         let world = World {
             snapshot: &self.snapshot,
@@ -131,26 +139,40 @@ fn assert_line(lines: &[String], wanted: &str) {
 #[test]
 fn fits_every_size() {
     sweep(|ui, area, world| draw(ui, area, &State::default(), world));
+    let seen = State {
+        before: Some(LastSeen {
+            seq: 103,
+            at: UnixMillis(0),
+        }),
+        ..State::default()
+    };
+    sweep(|ui, area, world| draw(ui, area, &seen, world));
 }
 
 #[test]
-fn the_newest_come_first_grouped_by_day() {
+fn new_things_come_first_and_the_rest_is_grouped_by_day() {
     let mut scene = scene(&[
         (3 * 24 * 60, passed(Threshold::P50)),
         (24 * 60, memory(PressureLevel::Critical)),
         (4 * 60, memory(PressureLevel::Normal)),
         (60, passed(Threshold::P75)),
         (18, memory(PressureLevel::Warning)),
-    ]);
+        (4, waiting(agent(2), WaitReason::Permission)),
+    ])
+    .seen(4, 22);
     let lines = scene.reads();
-    assert_line(&lines, "5 things happened in the last 7 days");
+    assert_line(&lines, "2 new things since you last looked");
+    assert_line(&lines, "You last looked at 2:20 PM.");
+    assert_line(&lines, "One of them is an agent waiting for you.");
     let at = |wanted: &str| {
         let found = lines.iter().position(|line| line.contains(wanted));
         found.unwrap_or_else(|| panic!("no {wanted:?} in:\n{}", lines.join("\n")))
     };
     let order = [
+        "Since you last looked",
+        "● New 2:38 PM",
+        "Memory got tight 18 min ago",
         "Earlier this afternoon",
-        "2:24 PM Memory got tight",
         "1:42 PM Claude 5 hours passed 75% used",
         "This morning",
         "10:42 AM Memory went back to normal",
@@ -288,6 +310,58 @@ fn a_filter_shows_one_kind_and_repeats_share_a_row() {
 }
 
 #[test]
+fn the_time_of_the_last_look_never_contradicts_the_list() {
+    let renewed = EventKind::UsageRenewed {
+        account: claude(),
+        window: WindowKind::ClaudeFiveHour,
+    };
+    let mut scene = scene(&[(90, renewed)]).seen(0, 22);
+    let lines = scene.reads();
+    assert_line(&lines, "1 new thing since you last looked");
+    assert!(!lines.iter().any(|line| line.contains("You last looked")));
+    scene.state.before = Some(LastSeen {
+        seq: 1,
+        at: UnixMillis(NOW + HOUR),
+    });
+    let lines = scene.reads();
+    assert_line(&lines, "Nothing new since you last looked");
+    assert!(!lines.iter().any(|line| line.contains("You last looked")));
+}
+
+#[test]
+fn a_row_stays_new_while_the_tab_is_open_and_not_after() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = dir.path().join("state");
+    let now = UnixMillis::now();
+    let marker = || history::last_seen_in(&store, now).map(|seen| seen.seq);
+    let mut scene = scene(&[(30, memory(PressureLevel::Warning))]);
+    scene.state.store = Some(store.clone());
+    scene.send(Msg::Shown);
+    scene.reads();
+    assert_eq!(
+        marker(),
+        None,
+        "only the shell knows whether the user could see it"
+    );
+    scene.send(Msg::Seen);
+    assert_eq!(marker(), Some(1));
+
+    scene.send(Msg::Shown);
+    let mut events = scene.snapshot.events.to_vec();
+    events.push(Event {
+        seq: 2,
+        at: UnixMillis(NOW),
+        kind: memory(PressureLevel::Normal),
+    });
+    scene.snapshot.events = events.into();
+    scene.send(Msg::Seen);
+    assert_eq!(marker(), Some(2));
+    assert_line(&scene.reads(), "1 new thing since you last looked");
+    scene.send(Msg::Shown);
+    assert_line(&scene.reads(), "Nothing new since you last looked");
+}
+
+#[test]
 fn a_long_list_scrolls_by_wheel_and_follows_the_keyboard() {
     let events: Vec<_> = (0..60)
         .map(|i| {
@@ -329,6 +403,19 @@ fn closed_sessions_are_not_taken_for_one() {
         .iter()
         .filter(|line| line.contains("A closed session"));
     assert_eq!(closed.count(), 2, "{}", lines.join("\n"));
+}
+
+#[test]
+fn a_sentence_keeps_its_end_at_every_width() {
+    let port = EventKind::PortExposed {
+        agent: agent(0),
+        port: 5173,
+    };
+    let mut scene = scene(&[(4, port)]).seen(0, 30);
+    for width in 40..=200 {
+        let text = scene.bench(width, 40).text();
+        assert!(text.contains("5173 to the network"), "{width}:\n{text}");
+    }
 }
 
 #[test]
