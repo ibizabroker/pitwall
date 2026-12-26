@@ -8,6 +8,7 @@ pub mod harness;
 pub mod history;
 pub mod join;
 pub mod limits;
+pub mod livecheck;
 pub mod names;
 pub mod platform;
 pub mod prices;

@@ -1,0 +1,2 @@
+{"type":"control_response","response":{"subtype":"success","request_id":"7","response":{}}}
+{"type":"control_response","response":{"subtype":"success","request_id":"2","response":{"session":{"total_cost_usd":0},"subscription_type":"max","rate_limits_available":true,"rate_limits":{"five_hour":{"utilization":13,"utilization_precise":12.5,"resets_at":"2030-01-02T03:04:05.678+00:00"},"seven_day":{"utilization":51,"resets_at":"2030-01-05T00:00:00Z"},"seven_day_opus":null,"seven_day_sonnet":null,"extra_usage":{"is_enabled":false}}}}}

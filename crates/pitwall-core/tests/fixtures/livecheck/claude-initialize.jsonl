@@ -1,0 +1,3 @@
+{"type":"system","subtype":"ui_invalidate","event":"ui.render"}
+not json at all
+{"type":"control_response","response":{"subtype":"success","request_id":"1","response":{"account":{"subscriptionType":"max","apiProvider":"firstParty"},"session_state":"idle"}}}

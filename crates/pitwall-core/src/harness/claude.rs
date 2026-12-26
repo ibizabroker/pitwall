@@ -763,6 +763,12 @@ pub fn parse_config(bytes: &[u8], account: &AccountId) -> Option<ConfigFacts> {
     })
 }
 
+pub fn extra_from_value(value: &serde_json::Value) -> Option<ExtraUsage> {
+    serde_json::from_value::<CachedExtra>(value.clone())
+        .ok()
+        .and_then(extra_usage)
+}
+
 fn extra_usage(cached: CachedExtra) -> Option<ExtraUsage> {
     if cached.is_enabled == Some(false) {
         return None;
