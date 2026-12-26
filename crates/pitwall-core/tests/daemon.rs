@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use pitwall_core::client::{Client, ClientError};
 use pitwall_core::collector::{Attention, CollectError, Collector, Ctx, Demand, Partial};
 use pitwall_core::daemon::{Bound, DaemonError, Source};
-use pitwall_core::protocol::{ProtoError, Reply, Response};
+use pitwall_core::protocol::{ProtoError, Reply, Response, ViewDemand};
 use pitwall_core::scheduler::Engine;
 use pitwall_core::snapshot::{ProcScope, Snapshot};
 use pitwall_core::units::UnixMillis;
@@ -56,6 +56,10 @@ impl Fixture {
     fn demand(&self) -> Demand {
         let inner = self.0.0.lock().unwrap();
         inner.demands.last().copied().unwrap_or_default()
+    }
+
+    fn clients(&self) -> u16 {
+        self.0.0.lock().unwrap().clients
     }
 
     fn stopped(&self) -> bool {
@@ -156,6 +160,14 @@ fn read_reply(reader: &mut BufReader<UnixStream>) -> Reply {
     serde_json::from_str(&read_line(reader)).unwrap()
 }
 
+fn watching(focused: bool, processes: ProcScope) -> ViewDemand {
+    ViewDemand {
+        focused,
+        processes,
+        usage_visible: false,
+    }
+}
+
 fn eventually(what: &str, mut check: impl FnMut() -> bool) {
     let deadline = Instant::now() + Duration::from_secs(10);
     while !check() {
@@ -213,6 +225,71 @@ fn a_get_that_outwaits_the_first_publish_gets_an_error_not_an_empty_reply() {
 }
 
 #[test]
+fn watch_streams_each_publish_and_folds_demand() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = socket_in(&dir);
+    let source = Fixture::published();
+    let _daemon = serve(&path, &source, IDLE);
+
+    let mut watch = client(&path)
+        .watch(watching(false, ProcScope::SessionsOnly))
+        .unwrap();
+    assert_eq!(watch.recv().unwrap().seq, 1);
+    assert_eq!(source.clients(), 1);
+    eventually("an unfocused demand", || {
+        source.demand().attention == Attention::Unfocused
+    });
+
+    watch.set_demand(watching(true, ProcScope::All)).unwrap();
+    eventually("a focused demand for every process", || {
+        source.demand()
+            == Demand {
+                attention: Attention::Focused,
+                processes: ProcScope::All,
+                usage_visible: false,
+            }
+    });
+
+    let seq = source.publish();
+    let next = watch.recv().unwrap();
+    assert_eq!(next.seq, seq);
+    assert_eq!(next.processes.scope, ProcScope::All);
+
+    drop(watch);
+    eventually("no demand once the watcher left", || {
+        source.demand().attention == Attention::None
+    });
+    assert_eq!(source.clients(), 0);
+}
+
+#[test]
+fn a_watcher_that_stops_reading_is_dropped_without_stalling_others() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = socket_in(&dir);
+    let source = Fixture::published();
+    let _daemon = serve(&path, &source, IDLE);
+
+    let watch = r#"{"v":1,"req":{"op":"watch","demand":{"focused":false,"processes":"all","usage_visible":false}}}"#;
+    let mut stuck = raw(&path, &format!("{watch}\n"));
+    let mut live = client(&path).watch(watching(true, ProcScope::All)).unwrap();
+    live.recv().unwrap();
+
+    let started = Instant::now();
+    while started.elapsed() < Duration::from_secs(12) {
+        let seq = source.publish();
+        assert_eq!(live.recv().unwrap().seq, seq);
+        thread::sleep(Duration::from_millis(20));
+    }
+
+    let mut rest = Vec::new();
+    let _ = stuck
+        .get_mut()
+        .set_read_timeout(Some(Duration::from_secs(20)));
+    stuck.read_to_end(&mut rest).unwrap();
+    assert!(!rest.is_empty(), "the stuck watcher got its first lines");
+}
+
+#[test]
 fn bad_lines_and_other_protocol_versions_get_an_error() {
     let dir = tempfile::tempdir().unwrap();
     let path = socket_in(&dir);
@@ -247,6 +324,9 @@ fn shutdown_closes_the_socket_and_stops_the_source() {
     let source = Fixture::published();
     let daemon = serve(&path, &source, IDLE);
 
+    let mut watch = client(&path).watch(watching(true, ProcScope::All)).unwrap();
+    watch.recv().unwrap();
+
     let mut rest = String::new();
     raw(&path, "{\"v\":1,\"req\":{\"op\":\"shutdown\"}}\n")
         .read_to_string(&mut rest)
@@ -254,6 +334,7 @@ fn shutdown_closes_the_socket_and_stops_the_source() {
     daemon.join().unwrap().unwrap();
     assert!(!path.exists());
     assert!(source.stopped());
+    assert!(watch.recv().is_err());
 }
 
 struct Hung(Arc<AtomicUsize>);
@@ -302,17 +383,24 @@ fn a_reading_that_hangs_ends_the_daemon_while_the_client_still_waits() {
 }
 
 #[test]
-fn an_idle_daemon_exits_after_the_last_answer() {
+fn an_idle_daemon_exits_but_not_while_a_watcher_is_connected() {
     let dir = tempfile::tempdir().unwrap();
     let path = socket_in(&dir);
     let source = Fixture::published();
     let idle = Duration::from_millis(300);
     let daemon = serve(&path, &source, idle);
 
-    let asked = Instant::now();
-    client(&path).get(ProcScope::All).unwrap();
+    let mut watch = client(&path)
+        .watch(watching(false, ProcScope::SessionsOnly))
+        .unwrap();
+    watch.recv().unwrap();
+    thread::sleep(idle * 3);
+    assert!(!daemon.is_finished());
+
+    let left = Instant::now();
+    drop(watch);
     daemon.join().unwrap().unwrap();
-    assert!(asked.elapsed() >= idle);
+    assert!(left.elapsed() >= idle);
     assert!(!path.exists());
 }
 
@@ -380,4 +468,28 @@ fn a_socket_dir_that_is_a_link_or_open_to_others_is_refused_and_left_as_it_was()
         Bound::bind(&link.join("daemon.sock"), config()),
         Err(DaemonError::UnsafeSocketDir)
     ));
+}
+
+#[test]
+fn demand_changes_while_another_thread_waits_in_recv() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = socket_in(&dir);
+    let source = Fixture::published();
+    let _daemon = serve(&path, &source, IDLE);
+
+    let mut watch = client(&path)
+        .watch(watching(false, ProcScope::SessionsOnly))
+        .unwrap();
+    watch.recv().unwrap();
+    let sender = watch.demand_sender().unwrap();
+    let reader = thread::spawn(move || watch.recv().map(|snapshot| snapshot.seq));
+
+    sender.set(watching(true, ProcScope::All)).unwrap();
+    eventually("a focused demand with no publish in between", || {
+        source.demand().attention == Attention::Focused
+    });
+    assert!(!reader.is_finished());
+
+    let seq = source.publish();
+    assert_eq!(reader.join().unwrap().unwrap(), seq);
 }

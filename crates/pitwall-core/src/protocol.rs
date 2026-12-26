@@ -22,7 +22,16 @@ pub struct Envelope {
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum Request {
     Get { scope: ProcScope },
+    Watch { demand: ViewDemand },
+    SetDemand { demand: ViewDemand },
     Shutdown,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ViewDemand {
+    pub focused: bool,
+    pub processes: ProcScope,
+    pub usage_visible: bool,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
