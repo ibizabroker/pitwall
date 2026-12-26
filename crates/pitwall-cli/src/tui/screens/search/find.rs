@@ -1,12 +1,16 @@
+use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
+use std::rc::Rc;
 
-use pitwall_core::snapshot::{ProcKey, Session};
+use pitwall_core::names;
+use pitwall_core::snapshot::{ProcKey, ProcScope, Session};
 
 use crate::config::Setting;
 use crate::tui::actions::{self, Action};
 use crate::tui::screens::{Overlay, View, World, settings, words};
 use crate::tui::ui::text;
 
+const MOST_PROGRAMS: usize = 40;
 const SETTINGS: [Setting; 9] = [
     Setting::Theme,
     Setting::Graphics,
@@ -28,7 +32,7 @@ pub enum Section {
     Others,
     Settings,
     Actions,
-
+    Programs,
     Late,
 }
 
@@ -42,7 +46,7 @@ impl Section {
             Self::Others => "Also open",
             Self::Settings => "Settings",
             Self::Actions => "Actions",
-
+            Self::Programs => "Apps and programs",
             Self::Late => "Just opened",
         }
     }
@@ -59,6 +63,7 @@ pub enum Subject {
     PickOneToStop,
     Everything,
     Quit,
+    Program(String),
 }
 
 pub struct Row {
@@ -66,6 +71,19 @@ pub struct Row {
     pub rest: String,
     also: &'static str,
     pub does: String,
+}
+
+pub type Programs = BTreeMap<String, BTreeSet<String>>;
+
+pub fn name_programs(world: &World) -> Programs {
+    let mut programs = Programs::new();
+    for process in &world.snapshot.processes.rows {
+        let name =
+            names::app_name(process).unwrap_or_else(|| names::describe(process).into_title());
+        let exes = programs.entry(text::clean(&name).into_owned()).or_default();
+        exes.insert(text::clean(&process.exe).into_owned());
+    }
+    programs
 }
 
 pub fn terms(query: &str) -> Vec<String> {
@@ -83,9 +101,15 @@ fn fold(c: char) -> char {
 pub struct Library<'w> {
     pub world: &'w World<'w>,
     pub terms: Vec<String>,
+    pub programs: Rc<Programs>,
 }
 
 impl Library<'_> {
+    pub fn complete(&self) -> bool {
+        let processes = &self.world.snapshot.processes;
+        processes.scope == ProcScope::All && processes.at.is_some()
+    }
+
     fn leftovers(&self) -> Vec<ProcKey> {
         let orphans = self.world.snapshot.orphans();
         orphans.iter().map(|process| process.key).collect()
@@ -177,7 +201,25 @@ impl Library<'_> {
                 "close exit leave",
                 "Closes it. Your agents keep running.",
             ),
+            Subject::Program(name) => {
+                let exes = self.programs.get(name)?;
+                let mut row = row(name, "", "Shows it in Processes");
+                row.rest = self.executables(name, exes).join(", ");
+                row
+            }
         })
+    }
+
+    fn executables<'e>(&self, name: &str, exes: &'e BTreeSet<String>) -> Vec<&'e str> {
+        let mut named: Vec<&str> = Vec::new();
+        for term in self.terms.iter().filter(|term| place(name, term).is_none()) {
+            let starts = |exe: &&String| place(exe, term).is_some_and(|(_, start)| start);
+            let shortest = exes.iter().filter(starts).min_by_key(|exe| exe.len());
+            if let Some(exe) = shortest.filter(|exe| !named.contains(&exe.as_str())) {
+                named.push(exe);
+            }
+        }
+        named
     }
 
     pub fn action(&self, subject: &Subject) -> Option<Action> {
@@ -190,7 +232,7 @@ impl Library<'_> {
             Subject::Setting(_) => Action::Open(Overlay::Settings),
             Subject::StopLeftovers => Action::AskStop(self.leftovers()),
             Subject::Quit => Action::Quit,
-
+            Subject::Program(name) => Action::ShowApp(name.clone()),
             Subject::PickOneToStop | Subject::Everything => return None,
         })
     }
@@ -280,6 +322,26 @@ impl Library<'_> {
                 row.is_some_and(|row| rank(&row, &self.terms).is_some())
             })
             .collect()
+    }
+
+    pub fn new_programs(&self, seen: &[(Section, Subject)]) -> (Vec<Subject>, usize) {
+        let mut found: Vec<(u8, Subject)> = self
+            .programs
+            .keys()
+            .map(|name| Subject::Program(name.clone()))
+            .filter_map(|subject| Some((rank(&self.row(&subject)?, &self.terms)?, subject)))
+            .collect();
+        let total = found.len();
+        found.sort_by_key(|(rank, _)| *rank);
+        let is_seen = |subject: &Subject| seen.iter().any(|(_, s)| s == subject);
+        let open = |subject: &Subject| matches!(subject, Subject::Program(name) if self.programs.contains_key(name));
+        let listed = seen.iter().filter(|(_, subject)| open(subject)).count();
+        let new = found.into_iter().map(|(_, subject)| subject);
+        let new = new.filter(|subject| !is_seen(subject));
+        (
+            new.take(MOST_PROGRAMS.saturating_sub(listed)).collect(),
+            total,
+        )
     }
 }
 

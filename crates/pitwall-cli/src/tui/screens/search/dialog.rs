@@ -10,7 +10,7 @@ use crate::tui::screens::World;
 use crate::tui::ui::text::{self, width};
 use crate::tui::ui::{Cols, Kind, TextEdit, Tone, Ui, layout};
 
-const EMPTY: &str = "Find an agent, screen or action";
+const EMPTY: &str = "Find an agent, app, screen or action";
 
 pub fn draw(ui: &mut Ui, _area: Rect, state: &State, world: &World) {
     let library = state.library(world);
@@ -61,7 +61,8 @@ pub fn draw(ui: &mut Ui, _area: Rect, state: &State, world: &World) {
     let body = layout::bottom(body, space).0;
 
     name_targets(ui, &results, &suggested, &library, room);
-    draw_field(ui, field, state, results.total);
+    let counted = (!results.looking || results.total > 0).then_some(results.total);
+    draw_field(ui, field, state, counted);
     ui.prefer(edit(TextEdit::Focus));
     if state.first_draw() {
         ui.memory.set_scroll(ID, 0);
@@ -74,7 +75,7 @@ pub fn draw(ui: &mut Ui, _area: Rect, state: &State, world: &World) {
     let keys = match (best.is_some(), room.slim) {
         (true, false) => "↑ ↓ to choose   Enter to do it   Esc to close",
         (true, true) => "↑ ↓ choose   Enter do it",
-        (false, false) => "Try part of a project or screen name.",
+        (false, false) => "Try part of a project, app or screen name.",
         (false, true) => "Try part of a name.",
     };
     ui.text(hint, keys, Tone::Mute);
@@ -110,7 +111,7 @@ fn name_targets(
     }
 }
 
-fn draw_field(ui: &mut Ui, area: Rect, state: &State, total: usize) {
+fn draw_field(ui: &mut Ui, area: Rect, state: &State, total: Option<usize>) {
     let (field, close) = layout::right(area, 9);
     let field = layout::right(field, 1).0;
     let placeholder = if state.stopping {
@@ -121,8 +122,9 @@ fn draw_field(ui: &mut Ui, area: Rect, state: &State, total: usize) {
     ui.text_field(field, &state.query, placeholder, edit);
     ui.button(close, "Close", Kind::Plain, Action::Back);
     let count = match total {
-        1 => "1 match".to_string(),
-        n => format!("{} matches", crate::tui::screens::words::whole(n)),
+        None => return,
+        Some(1) => "1 match".to_string(),
+        Some(n) => format!("{} matches", crate::tui::screens::words::whole(n)),
     };
     let used = width(&text::clean(&state.query)) + 8;
     if !state.query.trim().is_empty() && used + width(&count) < field.width {

@@ -1,8 +1,9 @@
 use std::cell::RefCell;
+use std::rc::Rc;
 
-use pitwall_core::snapshot::ProcKey;
+use pitwall_core::snapshot::{ProcKey, ProcScope};
 
-use super::find::{Library, Section, Subject, terms};
+use super::find::{Library, Programs, Section, Subject, name_programs, terms};
 use crate::tui::actions::Action;
 use crate::tui::screens::{Demand, World};
 use crate::tui::ui::TextEdit;
@@ -12,18 +13,25 @@ pub struct State {
     pub(super) query: String,
     pub(super) stopping: bool,
     found: RefCell<Option<Found>>,
+    programs: RefCell<Option<Named>>,
 }
+
+type Named = ((u64, ProcScope), Rc<Programs>);
 
 struct Found {
     list: Vec<(Section, Subject)>,
     drawn: bool,
     missed: bool,
+    noted: bool,
 }
 
 pub(super) struct Results {
     pub list: Vec<(Section, Subject)>,
     pub total: usize,
+    pub looking: bool,
+    pub more: bool,
     pub missed: bool,
+    pub noted: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -35,14 +43,37 @@ pub enum Msg {
 }
 
 pub fn demand(_state: &State) -> Demand {
-    Demand::SESSIONS
+    Demand {
+        processes: ProcScope::All,
+        usage: false,
+    }
 }
 
 impl State {
     pub(super) fn library<'w>(&self, world: &'w World<'w>) -> Library<'w> {
+        let terms = terms(&self.query);
+        let programs = if terms.is_empty() || self.stopping {
+            Rc::default()
+        } else {
+            self.programs(world)
+        };
         Library {
             world,
-            terms: terms(&self.query),
+            terms,
+            programs,
+        }
+    }
+
+    fn programs(&self, world: &World) -> Rc<Programs> {
+        let now = (world.snapshot.seq, world.snapshot.processes.scope);
+        let mut kept = self.programs.borrow_mut();
+        match &*kept {
+            Some((at, programs)) if *at == now => Rc::clone(programs),
+            _ => {
+                let programs = Rc::new(name_programs(world));
+                *kept = Some((now, Rc::clone(&programs)));
+                programs
+            }
         }
     }
 
@@ -52,20 +83,37 @@ impl State {
             list: library.matches(self.stopping),
             drawn: false,
             missed: false,
+            noted: false,
         });
-        if !library.terms.is_empty() {
+        let typed = !library.terms.is_empty();
+        let looking = typed && !self.stopping && !library.complete();
+        let (mut programs, mut more) = (0, false);
+        if typed {
             let late = library.new_sessions(&found.list, self.stopping);
             found
                 .list
                 .extend(late.into_iter().map(|s| (Section::Late, s)));
         }
-        let counted = found.list.iter().filter(|(_, s)| *s != Subject::Everything);
-        let total = counted.count();
-        found.missed |= found.list.is_empty();
+        if typed && !self.stopping {
+            let (new, total) = library.new_programs(&found.list);
+            found
+                .list
+                .extend(new.into_iter().map(|s| (Section::Programs, s)));
+            let open = |s: &Subject| matches!(s, Subject::Program(_)) && library.row(s).is_some();
+            programs = total;
+            more = total > found.list.iter().filter(|(_, s)| open(s)).count();
+        }
+        let counts = |s: &Subject| !matches!(s, Subject::Program(_) | Subject::Everything);
+        let others = found.list.iter().filter(|(_, s)| counts(s)).count();
+        found.missed |= found.list.is_empty() && !looking;
+        found.noted |= !found.list.is_empty() && (looking || more);
         Results {
             list: found.list.clone(),
-            total,
+            total: others + programs,
+            looking,
+            more,
             missed: found.missed,
+            noted: found.noted,
         }
     }
 
