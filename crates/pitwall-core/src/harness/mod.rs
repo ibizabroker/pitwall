@@ -1,6 +1,7 @@
 pub mod claude;
 pub mod codex;
 pub mod day;
+pub mod opencode;
 pub mod own_total;
 pub(crate) mod split;
 
@@ -24,6 +25,7 @@ pub fn collectors(settings: &DaemonSettings) -> Vec<Box<dyn Collector>> {
     vec![
         Box::new(claude::ClaudeReader::new(settings, Homes::of_this_user())),
         Box::new(codex::CodexReader::new(settings, Homes::of_this_user())),
+        Box::new(opencode::OpenCodeReader::new(settings)),
     ]
 }
 
@@ -135,6 +137,7 @@ pub struct Homes {
     home: Option<PathBuf>,
     claude_config_dir: Option<OsString>,
     codex_home: Option<OsString>,
+    opencode_data: Option<OsString>,
 }
 
 impl Homes {
@@ -143,6 +146,7 @@ impl Homes {
         Self {
             claude_config_dir: std::env::var_os("CLAUDE_CONFIG_DIR"),
             codex_home: std::env::var_os("CODEX_HOME"),
+            opencode_data: opencode_data_dir(home.as_deref()),
             home,
         }
     }
@@ -151,10 +155,19 @@ impl Homes {
         let env_dir = match harness {
             Harness::ClaudeCode => self.claude_config_dir.clone(),
             Harness::Codex => self.codex_home.clone(),
-            Harness::OpenCode | Harness::Unknown => None,
+            Harness::OpenCode => self.opencode_data.clone(),
+            Harness::Unknown => None,
         };
         discover_accounts(harness, self.home.as_deref(), env_dir, agent_dirs)
     }
+}
+
+fn opencode_data_dir(home: Option<&Path>) -> Option<OsString> {
+    let data = std::env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .filter(|dir| dir.is_absolute())
+        .or_else(|| home.map(|home| home.join(".local/share")))?;
+    Some(data.join("opencode").into_os_string())
 }
 
 fn conventional(harness: Harness) -> Option<(&'static str, &'static [&'static str])> {
