@@ -1,3 +1,4 @@
+pub mod agents;
 pub mod machine;
 pub mod stop;
 #[cfg(test)]
@@ -132,7 +133,7 @@ impl Screens {
     pub fn demand(&self, screen: Screen) -> Demand {
         match screen {
             Screen::Tab(View::Machine) => machine::demand(&self.machine),
-            Screen::Tab(View::Agents) => Demand::SESSIONS,
+            Screen::Tab(View::Agents) => agents::demand(),
             Screen::Tab(View::Processes) => Demand::SESSIONS,
             Screen::Tab(View::Limits) => Demand::SESSIONS,
             Screen::Tab(View::Activity) => Demand::SESSIONS,
@@ -145,7 +146,7 @@ impl Screens {
     pub fn draw(&self, screen: Screen, ui: &mut Ui, area: Rect, world: &World) {
         match screen {
             Screen::Tab(View::Machine) => machine::draw(ui, area, &self.machine, world),
-            Screen::Tab(View::Agents) => not_ready(ui, area),
+            Screen::Tab(View::Agents) => agents::draw(ui, area, world),
             Screen::Tab(View::Processes) => not_ready(ui, area),
             Screen::Tab(View::Limits) => not_ready(ui, area),
             Screen::Tab(View::Activity) => not_ready(ui, area),
