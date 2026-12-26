@@ -1,6 +1,8 @@
+mod gauge;
 pub mod hit;
 pub mod layout;
 pub mod seam;
+mod slim;
 #[cfg(test)]
 pub mod testing;
 pub mod text;
@@ -15,6 +17,7 @@ use crate::tui::actions::Action;
 pub use hit::{HitMap, Memory, Pointer, Touch};
 pub use layout::{Cols, Size};
 pub use seam::{Corner, Tier, Underlay};
+pub use slim::Slim;
 pub use theme::{Fill, Pen, Theme, Tone};
 
 const BESIDE_ROWS: u16 = 3;
