@@ -2,6 +2,7 @@ pub mod actions;
 pub mod cost;
 pub mod graphics;
 pub mod history;
+pub mod pace;
 pub mod screens;
 pub mod shell;
 pub mod ui;
