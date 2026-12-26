@@ -1,5 +1,6 @@
 pub mod agents;
 pub mod machine;
+pub mod processes;
 pub mod session;
 pub mod settings;
 pub mod stop;
@@ -130,6 +131,7 @@ pub fn load(snapshot: &Snapshot, session: &Session) -> (Cores, Bytes) {
 pub struct Screens {
     pub machine: machine::State,
     pub agents: agents::State,
+    pub processes: processes::State,
     pub session: session::State,
     pub stop: stop::State,
 
@@ -141,7 +143,7 @@ impl Screens {
         match screen {
             Screen::Tab(View::Machine) => machine::demand(&self.machine),
             Screen::Tab(View::Agents) => agents::demand(&self.agents),
-            Screen::Tab(View::Processes) => Demand::SESSIONS,
+            Screen::Tab(View::Processes) => processes::demand(&self.processes),
             Screen::Tab(View::Limits) => Demand::SESSIONS,
             Screen::Tab(View::Activity) => Demand::SESSIONS,
             Screen::Session => session::demand(&self.session),
@@ -155,7 +157,7 @@ impl Screens {
         match screen {
             Screen::Tab(View::Machine) => machine::draw(ui, area, &self.machine, world),
             Screen::Tab(View::Agents) => agents::draw(ui, area, &self.agents, world),
-            Screen::Tab(View::Processes) => not_ready(ui, area),
+            Screen::Tab(View::Processes) => processes::draw(ui, area, &self.processes, world),
             Screen::Tab(View::Limits) => not_ready(ui, area),
             Screen::Tab(View::Activity) => not_ready(ui, area),
             Screen::Session => session::draw(ui, area, &self.session, world),
@@ -169,7 +171,7 @@ impl Screens {
         match screen {
             Screen::Tab(View::Machine) => Action::Machine(machine::Msg::Shown),
             Screen::Tab(View::Agents) => Action::Agents(agents::Msg::Shown),
-            Screen::Tab(View::Processes) => Action::Nothing,
+            Screen::Tab(View::Processes) => Action::Processes(processes::Msg::Shown),
             Screen::Tab(View::Limits) => Action::Nothing,
             Screen::Tab(View::Activity) => Action::Nothing,
             Screen::Session => Action::OneSession(session::Msg::Shown),
@@ -183,6 +185,7 @@ impl Screens {
         Ok(match action {
             Action::Machine(msg) => machine::update(&mut self.machine, msg, world),
             Action::Agents(msg) => agents::update(&mut self.agents, msg, world),
+            Action::Processes(msg) => processes::update(&mut self.processes, msg, world),
             Action::OneSession(msg) => session::update(&mut self.session, msg, world),
             Action::StopDialog(msg) => stop::update(&mut self.stop, msg, world),
 
