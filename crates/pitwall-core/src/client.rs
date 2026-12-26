@@ -4,7 +4,7 @@ use std::os::unix::net::UnixStream;
 use std::path::Path;
 
 use crate::daemon::{self, REPLY_WAIT};
-use crate::protocol::{self, Envelope, PROTOCOL, ProtoError, Reply, Request, Response};
+use crate::protocol::{self, Envelope, PROTOCOL, ProtoError, Reply, Request, Response, ViewDemand};
 use crate::snapshot::{ProcScope, Snapshot};
 
 #[derive(Debug)]
@@ -66,6 +66,88 @@ impl Client {
     pub fn get(self, scope: ProcScope) -> Result<Snapshot, ClientError> {
         into_snapshot(exchange(self.stream, Request::Get { scope })?)
     }
+
+    pub fn watch(self, demand: ViewDemand) -> Result<Watch, ClientError> {
+        Watch::begin(self.stream, demand)
+    }
+}
+
+pub struct Watch {
+    reader: BufReader<UnixStream>,
+    writer: UnixStream,
+    pending: Option<Snapshot>,
+}
+
+impl Watch {
+    fn open(stream: UnixStream, demand: ViewDemand) -> Result<Watch, ClientError> {
+        let mut writer = stream.try_clone()?;
+        protocol::write_msg(
+            &mut writer,
+            &Envelope {
+                v: PROTOCOL,
+                req: Request::Watch { demand },
+            },
+        )?;
+        Ok(Watch {
+            reader: BufReader::new(stream),
+            writer,
+            pending: None,
+        })
+    }
+
+    fn begin(stream: UnixStream, demand: ViewDemand) -> Result<Watch, ClientError> {
+        let mut watch = Self::open(stream, demand)?;
+        watch.pending = Some(watch.recv_reply()?);
+        Ok(watch)
+    }
+
+    pub fn recv(&mut self) -> Result<Snapshot, ClientError> {
+        match self.pending.take() {
+            Some(snapshot) => Ok(snapshot),
+            None => self.recv_reply(),
+        }
+    }
+
+    pub fn set_demand(&mut self, demand: ViewDemand) -> Result<(), ClientError> {
+        send_demand(&self.writer, demand)
+    }
+
+    pub fn demand_sender(&self) -> Result<DemandSender, ClientError> {
+        Ok(DemandSender {
+            writer: self.writer.try_clone()?,
+        })
+    }
+
+    fn recv_reply(&mut self) -> Result<Snapshot, ClientError> {
+        loop {
+            let reply: Reply = protocol::read_msg(&mut self.reader)?.ok_or_else(closed)?;
+            if reply.body == Response::Unknown {
+                continue;
+            }
+            return into_snapshot(reply);
+        }
+    }
+}
+
+pub struct DemandSender {
+    writer: UnixStream,
+}
+
+impl DemandSender {
+    pub fn set(&self, demand: ViewDemand) -> Result<(), ClientError> {
+        send_demand(&self.writer, demand)
+    }
+}
+
+fn send_demand(mut writer: &UnixStream, demand: ViewDemand) -> Result<(), ClientError> {
+    protocol::write_msg(
+        &mut writer,
+        &Envelope {
+            v: PROTOCOL,
+            req: Request::SetDemand { demand },
+        },
+    )?;
+    Ok(())
 }
 
 fn closed() -> ClientError {

@@ -17,7 +17,7 @@ use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
 
 use crate::collector::{Attention, Demand};
 use crate::history::{self, Store};
-use crate::protocol::{self, Envelope, PROTOCOL, ProtoError, Reply, Request, Response};
+use crate::protocol::{self, Envelope, PROTOCOL, ProtoError, Reply, Request, Response, ViewDemand};
 use crate::scheduler::{Engine, EngineHandle};
 use crate::settings::DaemonConfig;
 use crate::snapshot::{ProcScope, SCHEMA, Snapshot};
@@ -29,6 +29,7 @@ const FIRST_SNAPSHOT_WAIT: Duration = Duration::from_secs(4);
 const NOT_READY: &str = "no snapshot yet: the first sample is still running, try again";
 const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+const WATCH_TICK: Duration = Duration::from_secs(1);
 const LOCK_WAIT: Duration = Duration::from_secs(1);
 const ENGINE_WAIT: Duration = REPLY_WAIT.saturating_sub(Duration::from_secs(1));
 
@@ -203,6 +204,7 @@ impl Bound {
             state: Mutex::new(State {
                 next_id: 0,
                 conns: HashMap::new(),
+                watchers: HashMap::new(),
                 last_activity: Instant::now(),
                 last_get: None,
                 demand: Demand::default(),
@@ -297,6 +299,7 @@ struct Encoded {
 struct State {
     next_id: u64,
     conns: HashMap<u64, UnixStream>,
+    watchers: HashMap<u64, ViewDemand>,
     last_activity: Instant,
     last_get: Option<(Instant, ProcScope)>,
     demand: Demand,
@@ -383,7 +386,7 @@ impl<S: Source> Shared<S> {
         let spawned = thread::Builder::new()
             .name("pitwall-conn".into())
             .spawn(move || {
-                shared.serve_conn(stream);
+                shared.serve_conn(id, stream);
                 shared.leave(id);
             });
         if spawned.is_err() {
@@ -399,6 +402,7 @@ impl<S: Source> Shared<S> {
     fn leave(&self, id: u64) {
         let mut state = self.state();
         state.conns.remove(&id);
+        state.watchers.remove(&id);
         state.last_activity = Instant::now();
         self.count_clients(&state);
         self.update_demand(&mut state);
@@ -411,13 +415,25 @@ impl<S: Source> Shared<S> {
             .last_get
             .filter(|(at, _)| at.elapsed() < self.idle_exit())
             .map(|(_, scope)| scope);
+        let watchers = state.watchers.values();
+        let attention = if watchers.clone().any(|w| w.focused) {
+            Attention::Focused
+        } else if !state.watchers.is_empty() {
+            Attention::Unfocused
+        } else if recent_get.is_some() {
+            Attention::Polled
+        } else {
+            Attention::None
+        };
         let demand = Demand {
-            attention: match recent_get {
-                Some(_) => Attention::Polled,
-                None => Attention::None,
-            },
-            processes: recent_get.unwrap_or_default(),
-            usage_visible: false,
+            attention,
+            processes: watchers
+                .clone()
+                .map(|w| w.processes)
+                .chain(recent_get)
+                .max()
+                .unwrap_or_default(),
+            usage_visible: watchers.clone().any(|w| w.usage_visible),
         };
         if demand != state.demand {
             state.demand = demand;
@@ -425,7 +441,7 @@ impl<S: Source> Shared<S> {
         }
     }
 
-    fn serve_conn(&self, stream: UnixStream) {
+    fn serve_conn(self: &Arc<Self>, id: u64, stream: UnixStream) {
         let Ok(read_half) = stream.try_clone() else {
             return;
         };
@@ -454,6 +470,7 @@ impl<S: Source> Shared<S> {
                     let _ = writer.write_all(&bytes);
                 }
             }
+            Request::Watch { demand } => self.watch(id, writer, reader, demand),
             Request::Shutdown => {
                 self.stopping.store(true, Ordering::SeqCst);
                 self.wake();
@@ -461,7 +478,98 @@ impl<S: Source> Shared<S> {
                 let guard = lock_ignoring_poison(done);
                 let _ = cond.wait_timeout_while(guard, REPLY_WAIT, |done| !*done);
             }
+            Request::SetDemand { .. } => {
+                let _ = send(&mut writer, bad_request("set_demand needs a watch first"));
+            }
         }
+    }
+
+    fn watch(
+        self: &Arc<Self>,
+        id: u64,
+        writer: UnixStream,
+        mut reader: BufReader<UnixStream>,
+        demand: ViewDemand,
+    ) {
+        if reader.get_ref().set_read_timeout(None).is_err() {
+            return;
+        }
+        {
+            let mut state = self.state();
+            state.watchers.insert(id, demand);
+            self.update_demand(&mut state);
+        }
+        let writer = Arc::new(Mutex::new(writer));
+        let closed = Arc::new(AtomicBool::new(false));
+        let publisher = {
+            let shared = Arc::clone(self);
+            let writer = Arc::clone(&writer);
+            let closed = Arc::clone(&closed);
+            thread::Builder::new()
+                .name("pitwall-watch".into())
+                .spawn(move || shared.publish_to(id, &writer, &closed))
+        };
+        let Ok(publisher) = publisher else {
+            return;
+        };
+
+        loop {
+            match read_request(&mut reader) {
+                Ok(Some(Request::SetDemand { demand })) => {
+                    let mut state = self.state();
+                    state.watchers.insert(id, demand);
+                    self.update_demand(&mut state);
+                }
+                Ok(None) => break,
+                Ok(Some(_)) => {
+                    let mut writer = lock_ignoring_poison(&writer);
+                    let _ = send(
+                        &mut *writer,
+                        bad_request("only set_demand may follow watch"),
+                    );
+                    break;
+                }
+                Err(error) => {
+                    let mut writer = lock_ignoring_poison(&writer);
+                    let _ = send(&mut *writer, Response::Error { error });
+                    break;
+                }
+            }
+        }
+        closed.store(true, Ordering::SeqCst);
+        let _ = reader.get_ref().shutdown(Shutdown::Both);
+        let _ = publisher.join();
+    }
+
+    fn publish_to(&self, id: u64, writer: &Mutex<UnixStream>, closed: &AtomicBool) {
+        let mut seq = 0;
+        while !closed.load(Ordering::SeqCst) && !self.stopping.load(Ordering::SeqCst) {
+            let Some(scope) = self.state().watchers.get(&id).map(|w| w.processes) else {
+                break;
+            };
+            let next = if seq == 0 {
+                self.first_snapshot(scope)
+            } else {
+                self.source.wait_newer(seq, scope, WATCH_TICK)
+            };
+            let Some(mut snapshot) = next else {
+                continue;
+            };
+            let Some(now) = self.state().watchers.get(&id).map(|w| w.processes) else {
+                break;
+            };
+            if now != scope {
+                snapshot = self.source.latest(now);
+            }
+            seq = snapshot.seq;
+            let written = self
+                .encoded(snapshot, now)
+                .and_then(|bytes| lock_ignoring_poison(writer).write_all(&bytes));
+            if written.is_err() {
+                break;
+            }
+        }
+        let _ = lock_ignoring_poison(writer).shutdown(Shutdown::Both);
     }
 
     fn first_snapshot(&self, scope: ProcScope) -> Option<Arc<Snapshot>> {
