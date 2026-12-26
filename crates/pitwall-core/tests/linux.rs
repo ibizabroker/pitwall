@@ -10,8 +10,11 @@ use pitwall_core::platform::linux::battery::BatteryCollector;
 use pitwall_core::platform::linux::cpu::CpuCollector;
 use pitwall_core::platform::linux::memory::MemoryCollector;
 use pitwall_core::platform::linux::net::NetCollector;
-use pitwall_core::snapshot::{BatteryState, CoreClass, MemoryPressure, PressureLevel};
-use pitwall_core::units::{BytesPerSec, UnixMillis, Watts};
+use pitwall_core::platform::linux::sensors::SensorsCollector;
+use pitwall_core::snapshot::{
+    BatteryState, CoreClass, MemoryPressure, PowerQuality, PressureLevel,
+};
+use pitwall_core::units::{BytesPerSec, Celsius, Rpm, UnixMillis, Watts};
 
 const STAT_1: &str = include_str!("fixtures/linux-system/proc/stat.1");
 const STAT_2: &str = include_str!("fixtures/linux-system/proc/stat.2");
@@ -187,4 +190,99 @@ fn battery_skips_peripherals_and_mains() {
             empty_in_s: Some(10_800)
         }
     );
+}
+
+#[test]
+fn sensors_read_hwmon_and_rapl_power() {
+    let root = tempfile::tempdir().unwrap();
+    put(root.path(), "sys/class/hwmon/hwmon0/name", "coretemp\n");
+    put(
+        root.path(),
+        "sys/class/hwmon/hwmon0/temp1_label",
+        "Package id 0\n",
+    );
+    put(root.path(), "sys/class/hwmon/hwmon0/temp1_input", "64000\n");
+    put(root.path(), "sys/class/hwmon/hwmon1/name", "nvme\n");
+    put(
+        root.path(),
+        "sys/class/hwmon/hwmon1/temp1_label",
+        "Composite\n",
+    );
+    put(root.path(), "sys/class/hwmon/hwmon1/temp1_input", "70500\n");
+    put(
+        root.path(),
+        "sys/class/hwmon/hwmon1/temp2_input",
+        "-128000\n",
+    );
+    put(root.path(), "sys/class/hwmon/hwmon2/name", "thinkpad\n");
+    put(root.path(), "sys/class/hwmon/hwmon2/fan1_input", "2400\n");
+    let rapl = "sys/class/powercap/intel-rapl:0";
+    put(root.path(), &format!("{rapl}/name"), "package-0\n");
+    put(
+        root.path(),
+        &format!("{rapl}/max_energy_range_uj"),
+        "262143328850\n",
+    );
+    put(root.path(), &format!("{rapl}/energy_uj"), "1000000\n");
+    let mmio = "sys/class/powercap/intel-rapl-mmio:0";
+    put(root.path(), &format!("{mmio}/name"), "package-0\n");
+    put(
+        root.path(),
+        &format!("{mmio}/max_energy_range_uj"),
+        "262143328850\n",
+    );
+    put(root.path(), &format!("{mmio}/energy_uj"), "1000000\n");
+    let mut sensors = SensorsCollector::with_root(&DaemonSettings::default(), root.path());
+    let start = Instant::now();
+
+    let first = sample(&mut sensors, start).unwrap();
+    put(root.path(), &format!("{rapl}/energy_uj"), "13000000\n");
+    put(root.path(), &format!("{mmio}/energy_uj"), "13000000\n");
+    let second = sample(&mut sensors, start + Duration::from_secs(2)).unwrap();
+
+    assert!(!first.iter().any(|p| matches!(p, Partial::Power(_))));
+    let thermal = second.iter().find_map(|p| match p {
+        Partial::Thermal(t) => Some(t),
+        _ => None,
+    });
+    let thermal = thermal.expect("a Thermal partial");
+    assert_eq!(thermal.cpu, Some(Celsius(64.0)));
+    let hottest = thermal.hottest.as_ref().unwrap();
+    assert_eq!(
+        (hottest.label.as_str(), hottest.temp),
+        ("nvme Composite", Celsius(70.5))
+    );
+    let fans = second.iter().find_map(|p| match p {
+        Partial::Fans(f) => Some(f),
+        _ => None,
+    });
+    let fans = fans.expect("a Fans partial");
+    assert_eq!(
+        fans.fans
+            .iter()
+            .map(|f| (f.label.as_str(), f.rpm))
+            .collect::<Vec<_>>(),
+        [("thinkpad fan1", Rpm(2400))]
+    );
+    let power = second.iter().find_map(|p| match p {
+        Partial::Power(p) => Some(p),
+        _ => None,
+    });
+    let power = power.expect("a Power partial");
+    assert_eq!(power.quality, PowerQuality::Measured);
+    assert_eq!(power.cpu, Some(Watts(6.0)));
+    assert_eq!((power.ram, power.system, power.package), (None, None, None));
+}
+
+#[test]
+fn a_computer_without_batteries_or_sensors_is_unsupported() {
+    let root = tempfile::tempdir().unwrap();
+    put(root.path(), "sys/class/power_supply/AC/type", "Mains\n");
+    let settings = DaemonSettings::default();
+    let mut battery = BatteryCollector::with_root(&settings, root.path());
+    let mut sensors = SensorsCollector::with_root(&settings, root.path());
+
+    let unsupported = Err(CollectError::Unsupported);
+    assert_eq!(sample(&mut battery, Instant::now()), unsupported);
+    assert_eq!(sample(&mut sensors, Instant::now()), unsupported);
 }
