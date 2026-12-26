@@ -1,12 +1,17 @@
 pub mod battery;
 pub mod cpu;
 mod iokit;
+pub mod macmon;
 pub mod memory;
 pub mod net;
 pub mod procs;
 pub mod sockets;
 
+use std::sync::Arc;
+use std::thread::JoinHandle;
+
 use crate::collector::Collector;
+use crate::scheduler::{DemandCell, Inbox, LiveSettings};
 use crate::settings::DaemonSettings;
 
 pub fn collectors(settings: &DaemonSettings) -> Vec<Box<dyn Collector>> {
@@ -18,6 +23,14 @@ pub fn collectors(settings: &DaemonSettings) -> Vec<Box<dyn Collector>> {
         Box::new(procs::ProcsCollector::new(settings)),
         Box::new(sockets::SocketsCollector::new(settings)),
     ]
+}
+
+pub fn spawn_blocking(
+    inbox: Inbox,
+    demand: Arc<DemandCell>,
+    settings: Arc<LiveSettings>,
+) -> Vec<JoinHandle<()>> {
+    vec![macmon::spawn(inbox, demand, settings)]
 }
 
 #[cfg(test)]

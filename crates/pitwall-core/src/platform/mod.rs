@@ -5,12 +5,16 @@ pub mod macos;
 
 mod invocation;
 
+use std::sync::Arc;
+use std::thread::JoinHandle;
+
 #[cfg(target_os = "linux")]
 use linux as os;
 #[cfg(target_os = "macos")]
 use macos as os;
 
 use crate::collector::{AllowedEnv, Collector};
+use crate::scheduler::{DemandCell, Inbox, LiveSettings};
 use crate::settings::DaemonSettings;
 
 pub fn collectors(settings: &DaemonSettings) -> Vec<Box<dyn Collector>> {
@@ -21,6 +25,14 @@ pub fn collectors(settings: &DaemonSettings) -> Vec<Box<dyn Collector>> {
 
 pub fn process_env(pid: u32) -> Option<AllowedEnv> {
     os::procs::environment(pid)
+}
+
+pub fn spawn_blocking(
+    inbox: Inbox,
+    demand: Arc<DemandCell>,
+    settings: Arc<LiveSettings>,
+) -> Vec<JoinHandle<()>> {
+    os::spawn_blocking(inbox, demand, settings)
 }
 
 #[cfg(test)]

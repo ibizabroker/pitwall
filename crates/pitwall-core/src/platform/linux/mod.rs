@@ -8,7 +8,11 @@ pub mod procs;
 pub mod sensors;
 pub mod sockets;
 
+use std::sync::Arc;
+use std::thread::JoinHandle;
+
 use crate::collector::Collector;
+use crate::scheduler::{DemandCell, Inbox, LiveSettings};
 use crate::settings::DaemonSettings;
 
 pub fn collectors(settings: &DaemonSettings) -> Vec<Box<dyn Collector>> {
@@ -22,4 +26,12 @@ pub fn collectors(settings: &DaemonSettings) -> Vec<Box<dyn Collector>> {
         Box::new(procs::ProcsCollector::new(settings)),
         Box::new(sockets::SocketsCollector::new(settings)),
     ]
+}
+
+pub fn spawn_blocking(
+    _inbox: Inbox,
+    _demand: Arc<DemandCell>,
+    _settings: Arc<LiveSettings>,
+) -> Vec<JoinHandle<()>> {
+    Vec::new()
 }

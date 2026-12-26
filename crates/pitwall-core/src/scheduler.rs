@@ -1,10 +1,10 @@
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 use std::ops::ControlFlow;
-use std::sync::atomic::{AtomicU16, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU16, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
-use std::thread::{self, JoinHandle};
+use std::thread::{self, JoinHandle, Thread};
 use std::time::{Duration, Instant};
 
 use crate::assemble::{Assembler, Published};
@@ -24,6 +24,56 @@ pub enum Msg {
 
 pub type Inbox = Sender<Msg>;
 
+pub type LiveSettings = Mutex<DaemonSettings>;
+
+#[derive(Default)]
+pub struct DemandCell(AtomicU8);
+
+impl DemandCell {
+    const ALL_PROCESSES: u8 = 1 << 2;
+    const USAGE_VISIBLE: u8 = 1 << 3;
+
+    pub fn new(demand: Demand) -> Self {
+        let cell = Self::default();
+        cell.set(demand);
+        cell
+    }
+
+    pub fn set(&self, demand: Demand) {
+        let mut bits = match demand.attention {
+            Attention::None => 0,
+            Attention::Polled => 1,
+            Attention::Unfocused => 2,
+            Attention::Focused => 3,
+        };
+        if demand.processes == ProcScope::All {
+            bits |= Self::ALL_PROCESSES;
+        }
+        if demand.usage_visible {
+            bits |= Self::USAGE_VISIBLE;
+        }
+        self.0.store(bits, Ordering::Relaxed);
+    }
+
+    pub fn get(&self) -> Demand {
+        let bits = self.0.load(Ordering::Relaxed);
+        Demand {
+            attention: match bits & 0b11 {
+                0 => Attention::None,
+                1 => Attention::Polled,
+                2 => Attention::Unfocused,
+                _ => Attention::Focused,
+            },
+            processes: if bits & Self::ALL_PROCESSES != 0 {
+                ProcScope::All
+            } else {
+                ProcScope::SessionsOnly
+            },
+            usage_visible: bits & Self::USAGE_VISIBLE != 0,
+        }
+    }
+}
+
 const SAME_WAKE_WITHIN: Duration = Duration::from_millis(5);
 const PRIME_GAP: Duration = Duration::from_millis(250);
 
@@ -32,7 +82,12 @@ pub struct Engine;
 impl Engine {
     pub fn start(settings: DaemonSettings, saved: Option<(Store, Past)>) -> EngineHandle {
         let collectors = platform::collectors(&settings);
-        Self::start_with(&settings, host::detect(), collectors, saved)
+        let handle = Self::start_with(&settings, host::detect(), collectors, saved);
+        let live = &handle.shared.settings;
+        let blocking =
+            platform::spawn_blocking(handle.inbox(), handle.demand_cell(), Arc::clone(live));
+        lock(&handle.shared.blocking).extend(blocking.iter().map(|t| t.thread().clone()));
+        handle
     }
 
     pub fn start_with(
@@ -52,7 +107,10 @@ impl Engine {
         let shared = Arc::new(Shared {
             latest: Mutex::new(Arc::new(first)),
             published: Condvar::new(),
+            demand: Arc::new(DemandCell::default()),
+            settings: Arc::new(Mutex::new(settings.clone())),
             clients: AtomicU16::new(0),
+            blocking: Mutex::new(Vec::new()),
             scheduler: Mutex::new(None),
         });
         let scheduler = Scheduler {
@@ -80,7 +138,10 @@ impl Engine {
 struct Shared {
     latest: Mutex<Arc<Published>>,
     published: Condvar,
+    demand: Arc<DemandCell>,
+    settings: Arc<LiveSettings>,
     clients: AtomicU16,
+    blocking: Mutex<Vec<Thread>>,
     scheduler: Mutex<Option<JoinHandle<()>>>,
 }
 
@@ -121,6 +182,7 @@ impl EngineHandle {
     }
 
     pub fn configure(&self, settings: DaemonSettings) {
+        *lock(&self.shared.settings) = settings.clone();
         let _ = self.inbox.send(Msg::Settings(settings));
     }
 
@@ -130,6 +192,10 @@ impl EngineHandle {
 
     pub fn inbox(&self) -> Inbox {
         self.inbox.clone()
+    }
+
+    pub fn demand_cell(&self) -> Arc<DemandCell> {
+        Arc::clone(&self.shared.demand)
     }
 
     pub fn shutdown(&self) {
@@ -226,6 +292,9 @@ impl Scheduler {
             let (events, readings) = (self.assembler.events(), self.assembler.readings());
             store.finish(events, readings, UnixMillis::now());
         }
+        let Self { rx, shared, .. } = self;
+        drop(rx);
+        unpark(&shared);
     }
 
     fn handle(&mut self, msg: Msg) -> ControlFlow<()> {
@@ -237,12 +306,14 @@ impl Scheduler {
             Msg::Demand(demand) => {
                 let was_paused = self.demand.attention == Attention::None;
                 self.demand = demand;
+                self.shared.demand.set(demand);
                 self.prime = match demand.attention {
                     Attention::None => Prime::Done,
                     _ if was_paused => Prime::First,
                     _ => self.prime,
                 };
                 self.reschedule();
+                unpark(&self.shared);
                 if demand.attention == Attention::None {
                     self.save(true);
                 }
@@ -253,6 +324,7 @@ impl Scheduler {
                 }
                 self.assembler.configure(&settings);
                 self.reschedule();
+                unpark(&self.shared);
             }
             Msg::Shutdown => return ControlFlow::Break(()),
         }
@@ -352,6 +424,12 @@ impl Scheduler {
             let (events, readings) = (self.assembler.events(), self.assembler.readings());
             store.record(events, readings, UnixMillis::now(), flush);
         }
+    }
+}
+
+fn unpark(shared: &Shared) {
+    for thread in lock(&shared.blocking).iter() {
+        thread.unpark();
     }
 }
 
@@ -587,5 +665,57 @@ mod tests {
             next_due(due, second, due + Duration::from_secs(2)),
             due + Duration::from_secs(3)
         );
+    }
+
+    #[test]
+    fn a_blocking_source_wakes_to_the_new_settings() {
+        let settings = DaemonSettings::default();
+        let engine = Engine::start_with(&settings, host::detect(), Vec::new(), None);
+        let live = Arc::clone(&engine.shared.settings);
+        let (looked, first_look) = mpsc::channel();
+        let source = thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while lock(&live).live_checks && Instant::now() < deadline {
+                looked.send(()).unwrap();
+                thread::park_timeout(Duration::from_secs(5));
+            }
+            (lock(&live).clone(), Instant::now() < deadline)
+        });
+        lock(&engine.shared.blocking).push(source.thread().clone());
+        first_look.recv().unwrap();
+        thread::sleep(Duration::from_millis(100));
+
+        let next = DaemonSettings {
+            live_checks: false,
+            ..settings
+        };
+        engine.configure(next.clone());
+        assert_eq!(source.join().unwrap(), (next, true));
+        engine.shutdown();
+    }
+
+    #[test]
+    fn demand_cell_returns_the_demand_it_was_given() {
+        let cell = DemandCell::default();
+        assert_eq!(cell.get(), Demand::default());
+
+        for attention in [
+            Attention::None,
+            Attention::Polled,
+            Attention::Unfocused,
+            Attention::Focused,
+        ] {
+            for processes in [ProcScope::SessionsOnly, ProcScope::All] {
+                for usage_visible in [false, true] {
+                    let demand = Demand {
+                        attention,
+                        processes,
+                        usage_visible,
+                    };
+                    cell.set(demand);
+                    assert_eq!(cell.get(), demand);
+                }
+            }
+        }
     }
 }
