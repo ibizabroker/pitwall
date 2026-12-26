@@ -1,4 +1,8 @@
+pub mod cmd;
+
 use std::path::PathBuf;
+
+pub use cmd::{Attempt, Cmd, Patience};
 
 use crate::collector::AllowedEnv;
 use crate::snapshot::{Mux, TerminalApp, TerminalRef};
