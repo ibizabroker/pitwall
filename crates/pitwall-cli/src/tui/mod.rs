@@ -1,4 +1,5 @@
 pub mod actions;
+pub mod cost;
 pub mod graphics;
 pub mod history;
 pub mod screens;
