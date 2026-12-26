@@ -8,7 +8,7 @@ use crate::collector::{AccountInfo, CollectError, Collector, Ctx, Demand, Partia
 use crate::harness::{self, FileStamp, Homes, parse_timestamp};
 use crate::settings::DaemonSettings;
 use crate::snapshot::{
-    AccountId, ExtraUsage, Harness, Reading, ReadingSource, ResetTime, WindowKind,
+    AccountId, ExtraUsage, Harness, Reading, ReadingSource, ResetTime, TokenTotals, WindowKind,
 };
 use crate::units::{Percent, UnixMillis, Usd};
 
@@ -318,6 +318,126 @@ fn extra_usage(cached: CachedExtra) -> Option<ExtraUsage> {
 
 fn dollars(amount: f64) -> Option<Usd> {
     (amount.is_finite() && amount >= 0.0).then(|| Usd((amount * 1_000_000.0).round() as u64))
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct TranscriptParse {
+    cwd: Option<PathBuf>,
+    first_record_at: Option<UnixMillis>,
+    model: Option<String>,
+    tokens: TokenTotals,
+    last_message: Option<CountedMessage>,
+}
+
+#[derive(Clone, Debug)]
+struct CountedMessage {
+    id: String,
+    usage: TokenTotals,
+}
+
+#[derive(Deserialize)]
+struct Record {
+    #[serde(rename = "type")]
+    kind: Option<String>,
+    timestamp: Option<String>,
+    cwd: Option<PathBuf>,
+    #[serde(rename = "isSidechain")]
+    sidechain: Option<bool>,
+    #[serde(rename = "isMeta")]
+    meta: Option<bool>,
+    message: Option<Message>,
+}
+
+#[derive(Deserialize)]
+struct Message {
+    id: Option<String>,
+    model: Option<String>,
+    usage: Option<Usage>,
+}
+
+#[derive(Deserialize)]
+struct Usage {
+    input_tokens: Option<u64>,
+    output_tokens: Option<u64>,
+    cache_read_input_tokens: Option<u64>,
+    cache_creation_input_tokens: Option<u64>,
+    cache_creation: Option<CacheCreation>,
+}
+
+#[derive(Deserialize)]
+struct CacheCreation {
+    ephemeral_1h_input_tokens: Option<u64>,
+}
+
+const SYNTHETIC_MODEL: &str = "<synthetic>";
+
+impl TranscriptParse {
+    pub fn feed(&mut self, line: &str) {
+        let Ok(record) = serde_json::from_str::<Record>(line) else {
+            return;
+        };
+        let at = record.timestamp.as_deref().and_then(parse_timestamp);
+        if self.first_record_at.is_none() {
+            self.first_record_at = at;
+        }
+        if self.cwd.is_none() {
+            self.cwd = record.cwd.clone();
+        }
+        let main_thread = record.sidechain != Some(true) && record.meta != Some(true);
+        if let (Some("assistant"), Some(message)) = (record.kind.as_deref(), record.message) {
+            self.assistant(message, main_thread);
+        }
+    }
+
+    fn assistant(&mut self, message: Message, main_thread: bool) {
+        if let Some(usage) = message.usage {
+            let cache_write = usage.cache_creation_input_tokens.unwrap_or(0);
+            let for_an_hour = usage
+                .cache_creation
+                .and_then(|c| c.ephemeral_1h_input_tokens);
+            let usage = TokenTotals {
+                input: usage.input_tokens.unwrap_or(0),
+                output: usage.output_tokens.unwrap_or(0),
+                cache_read: usage.cache_read_input_tokens.unwrap_or(0),
+                cache_write,
+                cache_write_1h: for_an_hour.unwrap_or(0).min(cache_write),
+            };
+            let previous = match (&message.id, &mut self.last_message) {
+                (Some(id), Some(last)) if last.id == *id => {
+                    std::mem::replace(&mut last.usage, usage)
+                }
+                (Some(id), _) => {
+                    let id = id.clone();
+                    self.last_message = Some(CountedMessage { id, usage });
+                    TokenTotals::default()
+                }
+                (None, _) => TokenTotals::default(),
+            };
+            self.tokens = self.tokens.saturating_sub(previous).saturating_add(usage);
+        }
+        if !main_thread {
+            return;
+        }
+        if let Some(model) = message.model.filter(|model| model != SYNTHETIC_MODEL) {
+            self.model = Some(model);
+        }
+    }
+
+    pub fn tokens(&self) -> TokenTotals {
+        self.tokens
+    }
+
+    pub fn model(&self) -> Option<&str> {
+        self.model.as_deref()
+    }
+
+    pub fn cwd(&self) -> Option<&Path> {
+        self.cwd.as_deref()
+    }
+
+    pub fn first_record_at(&self) -> Option<UnixMillis> {
+        self.first_record_at
+    }
 }
 
 #[cfg(test)]

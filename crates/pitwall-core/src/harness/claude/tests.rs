@@ -129,3 +129,56 @@ fn a_key_in_an_unexpected_shape_does_not_hide_the_rest() {
     assert_eq!(facts.readings[0].window, WindowKind::ClaudeSevenDay);
     assert_eq!(facts.readings[0].reading.used, Percent::new(20.0));
 }
+
+const SESSION: &str = include_str!("../../../tests/fixtures/harness-claude/session.jsonl");
+
+fn parse(lines: &[&str]) -> TranscriptParse {
+    let mut parse = TranscriptParse::default();
+    for line in lines {
+        parse.feed(line);
+    }
+    parse
+}
+
+#[test]
+fn transcript_tokens_count_each_message_once() {
+    let parse = parse(&SESSION.lines().collect::<Vec<_>>());
+
+    let expected = TokenTotals {
+        input: 15,
+        output: 27,
+        cache_read: 2300,
+        cache_write: 340,
+        ..TokenTotals::default()
+    };
+    assert_eq!(parse.tokens(), expected);
+}
+
+#[test]
+fn cache_writes_kept_for_an_hour_are_counted_apart() {
+    let message = |id: &str, by_length: &str| {
+        format!(
+            r#"{{"type":"assistant","message":{{"id":"{id}","model":"m","usage":{{"cache_creation_input_tokens":50{by_length}}}}}}}"#
+        )
+    };
+    let lines = [
+        message(
+            "a",
+            r#","cache_creation":{"ephemeral_5m_input_tokens":20,"ephemeral_1h_input_tokens":30}"#,
+        ),
+        message("b", r#","cache_creation":{"ephemeral_1h_input_tokens":50}"#),
+        message("c", r#","cache_creation":null"#),
+        message("d", ""),
+    ];
+    let tokens = parse(&lines.each_ref().map(String::as_str)).tokens();
+    assert_eq!((tokens.cache_write, tokens.cache_write_1h), (200, 80));
+}
+
+#[test]
+fn transcript_keeps_last_real_model_first_cwd_and_first_time() {
+    let parse = parse(&SESSION.lines().collect::<Vec<_>>());
+
+    assert_eq!(parse.model(), Some("claude-sonnet-5-5"));
+    assert_eq!(parse.cwd(), Some(Path::new("/home/someone/repo")));
+    assert_eq!(parse.first_record_at(), Some(UnixMillis(1_766_224_800_000)));
+}
