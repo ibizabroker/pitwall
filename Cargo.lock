@@ -1146,6 +1146,7 @@ dependencies = [
  "miniz_oxide",
  "pitwall-core",
  "ratatui",
+ "rustix",
  "serde",
  "serde_json",
  "signal-hook",
