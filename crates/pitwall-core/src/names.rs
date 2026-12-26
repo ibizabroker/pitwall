@@ -1,4 +1,5 @@
 mod app;
+mod command;
 mod label;
 mod table;
 
@@ -29,12 +30,7 @@ const UNNAMED: &str = "Unnamed process";
 pub fn describe(process: &Process) -> ProcessLabel {
     let args = process.args.as_deref().unwrap_or_default();
     let words: Vec<&str> = args.split_whitespace().collect();
-    let program = Program::of(process);
-    let name = program.own();
-    app::helper(name, &words)
-        .or_else(|| table::any(name, &words))
-        .unwrap_or_else(|| fallback(name))
-        .show()
+    command::describe(Program::of(process).own(), &words).show()
 }
 
 pub fn program(process: &Process) -> String {

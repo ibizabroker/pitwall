@@ -770,6 +770,16 @@ mod tests {
     }
 
     #[test]
+    fn a_variable_in_a_shell_command_does_not_hide_what_it_runs() {
+        let row = row_started("/bin/sh", "sh", &["-c", "PORT=3 sleep 61; :"]);
+        let label = crate::names::describe(&row);
+        assert_eq!(
+            (label.title(), label.detail()),
+            ("Shell command", Some("sleep"))
+        );
+    }
+
+    #[test]
     fn arguments_too_long_to_read_whole_are_not_shown() {
         let program = std::env::current_exe().unwrap();
         let name = program.file_name().unwrap().to_str().unwrap();
