@@ -1,4 +1,5 @@
 pub mod claude;
+pub mod day;
 pub(crate) mod split;
 
 use std::ffi::OsString;

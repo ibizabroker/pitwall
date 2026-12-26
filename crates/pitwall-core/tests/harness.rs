@@ -4,7 +4,10 @@ use std::os::unix::fs::symlink;
 use std::path::Path;
 use std::process::Command;
 
-use pitwall_core::harness::{JsonlTail, identify, read_capped, read_changed, stamp};
+use pitwall_core::harness::day::local_midnight;
+use pitwall_core::harness::{
+    JsonlTail, identify, parse_timestamp, read_capped, read_changed, stamp,
+};
 use pitwall_core::snapshot::Harness;
 
 fn append(path: &Path, bytes: &str) {
@@ -216,5 +219,76 @@ fn helpers_wrappers_live_checks_and_other_programs_are_not_agents() {
     ];
     for (name, argv) in cases {
         assert_eq!(id(name, argv), None, "{name} {argv:?}");
+    }
+}
+
+const NESTED: &str = "PITWALL_TEST_IN_ZONE";
+
+const CASES: [(&str, &str, &str); 9] = [
+    (
+        "America/New_York",
+        "2026-12-21T17:00:00-05:00",
+        "2026-12-21T00:00:00-05:00",
+    ),
+    (
+        "America/New_York",
+        "2026-12-21T00:00:00-05:00",
+        "2026-12-21T00:00:00-05:00",
+    ),
+    (
+        "America/New_York",
+        "2026-12-20T23:59:59.999-05:00",
+        "2026-12-20T00:00:00-05:00",
+    ),
+    (
+        "America/New_York",
+        "2026-03-08T23:59:59-04:00",
+        "2026-03-08T00:00:00-05:00",
+    ),
+    (
+        "America/New_York",
+        "2026-11-01T23:59:59-05:00",
+        "2026-11-01T00:00:00-04:00",
+    ),
+    (
+        "Asia/Kathmandu",
+        "2026-06-10T00:10:00+05:45",
+        "2026-06-10T00:00:00+05:45",
+    ),
+    (
+        "America/Havana",
+        "2026-03-08T12:00:00-04:00",
+        "2026-03-08T01:00:00-04:00",
+    ),
+    (
+        "Australia/Lord_Howe",
+        "2026-04-05T20:00:00+10:30",
+        "2026-04-05T00:00:00+11:00",
+    ),
+    ("UTC", "2026-01-01T00:00:00Z", "2026-01-01T00:00:00Z"),
+];
+
+#[test]
+fn a_day_begins_at_local_midnight_in_every_zone() {
+    if let Ok(case) = std::env::var(NESTED) {
+        let (zone, at, midnight) = CASES[case.parse::<usize>().unwrap()];
+        let at = parse_timestamp(at).unwrap();
+        assert_eq!(
+            Some(local_midnight(at)),
+            parse_timestamp(midnight),
+            "{zone}"
+        );
+        return;
+    }
+    for (index, case) in CASES.iter().enumerate() {
+        let child = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "a_day_begins_at_local_midnight_in_every_zone"])
+            .env(NESTED, index.to_string())
+            .env("TZ", case.0)
+            .output()
+            .unwrap();
+        let output = String::from_utf8_lossy(&child.stdout);
+        assert!(child.status.success(), "{case:?}\n{output}");
+        assert!(output.contains("1 passed"), "{output}");
     }
 }
