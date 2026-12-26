@@ -98,15 +98,17 @@ pub struct View<'v, 't, 'a> {
     pub state: &'v State,
     pub world: &'v World<'a>,
     pub roomy: bool,
+    pub beside: bool,
 }
 
 impl View<'_, '_, '_> {
-    pub fn draw(self, ui: &mut Ui, area: Rect) {
+    pub fn draw(self, ui: &mut Ui, area: Rect, beside: &mut dyn FnMut(&mut Ui)) {
         let Self {
             entries,
             state,
             world,
             roomy,
+            beside: panelled,
         } = self;
         let tenth = f32::from(world.snapshot.host.logical_cores.max(1)) / 10.0;
         let scale = entries
@@ -127,6 +129,7 @@ impl View<'_, '_, '_> {
         }
         ui.rule(layout::right(layout::row(head, 1), 1).0);
         if lines.is_empty() {
+            beside(ui);
             let empty = "Nothing to show here. Try All, or clear the search.";
             ui.paragraph(frame(body), empty, Tone::Mute);
             return;
@@ -137,11 +140,28 @@ impl View<'_, '_, '_> {
             true => RowLayout::Spaced,
             false => RowLayout::OwnerBelow,
         };
-        let press = |id: &RowId| act(Msg::Unfold(id.clone()));
+        let press = |id: &RowId| {
+            let id = id.clone();
+            act(if panelled {
+                Msg::Press(id)
+            } else {
+                Msg::Pick(id)
+            })
+        };
+        let picked = lines
+            .iter()
+            .position(|line| state.picked().is_some_and(|id| line.entry.answers_to(id)));
         let fit = usize::from(body.height / pitch);
         let offset = scroll(ui, &lines, fit, &press);
         ui.hits.wheel(body, LIST);
-        ui.prefer(press(&lines[0].entry.id));
+        if picked.is_none() {
+            beside(ui);
+            let last = state.last.as_ref();
+            let last = lines
+                .iter()
+                .find(|line| last.is_some_and(|id| line.entry.answers_to(id)));
+            ui.prefer(press(&last.unwrap_or(&lines[0]).entry.id));
+        }
         let cells = Cells {
             columns: &columns,
             scale,
@@ -161,12 +181,17 @@ impl View<'_, '_, '_> {
                 let place = Place {
                     whole,
                     layout: rows_are,
+                    picked: picked == Some(index),
                     top: slot == 0,
                     bottom: usize::from(slot) + 1 == fit || index + 1 == lines.len(),
                 };
                 above = cells.row(ui, &place, line, action, above);
             } else {
                 ui.hits.press(Rect::default(), action);
+            }
+            if picked == Some(index) {
+                beside(ui);
+                ui.prefer(press(&line.entry.id));
             }
         }
         if lines.len() > fit {
@@ -240,6 +265,7 @@ enum RowLayout {
 struct Place {
     whole: Rect,
     layout: RowLayout,
+    picked: bool,
     top: bool,
     bottom: bool,
 }
@@ -258,6 +284,8 @@ impl Cells<'_, '_> {
         let touch = ui.touch(&action);
         let fill = if touch.hover || touch.pressed {
             Fill::Hover
+        } else if place.picked {
+            Fill::Raised
         } else {
             Fill::Card
         };
@@ -278,10 +306,17 @@ impl Cells<'_, '_> {
         }
         if touch.focus {
             ui.ring(marked);
+        } else if place.picked {
+            let mint = ui.theme.pen(Tone::Mint.bold());
+            ui.put(row.x, row.y, "▌", mint);
         }
         ui.hits.press(row, action);
         self.draw(ui, frame(layout::row(place.whole, 0)), line);
         let entry = &line.entry;
+        if entry.is_app() {
+            let arrow = layout::left(first, 3).0;
+            ui.hits.backdrop(arrow, act(Msg::Unfold(entry.id.clone())));
+        }
         if place.layout == RowLayout::OwnerBelow {
             let below = layout::left(frame(layout::row(place.whole, 1)), 2).1;
             let (owner, tone) = owner(entry.lead().owner);
