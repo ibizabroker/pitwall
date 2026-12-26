@@ -456,7 +456,10 @@ fn a_line_longer_than_one_read_does_not_stop_the_transcript_early() {
 
     let mut followed = Followed::from_top(path.as_path());
     for _ in 0..3 {
-        followed.refresh(&path, &mut Vec::new()).unwrap();
+        let mut budget = ReadBudget::new(ReadLimits::default(), false, 1);
+        followed
+            .refresh(&path, &mut budget, &mut Vec::new())
+            .unwrap();
     }
 
     assert!(followed.caught_up);
