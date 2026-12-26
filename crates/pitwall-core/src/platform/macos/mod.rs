@@ -3,6 +3,7 @@ pub mod cpu;
 mod iokit;
 pub mod memory;
 pub mod net;
+pub mod procs;
 
 use crate::collector::Collector;
 use crate::settings::DaemonSettings;
@@ -13,6 +14,7 @@ pub fn collectors(settings: &DaemonSettings) -> Vec<Box<dyn Collector>> {
         Box::new(memory::MemoryCollector::new(settings)),
         Box::new(net::NetCollector::new(settings)),
         Box::new(battery::BatteryCollector::new(settings)),
+        Box::new(procs::ProcsCollector::new(settings)),
     ]
 }
 
