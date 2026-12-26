@@ -33,7 +33,7 @@ jobs:
         os: >-
             ${{ fromJSON(github.event_name == 'pull_request'
             && '["macos-15", "ubuntu-24.04", "ubuntu-24.04-arm"]'
-            || '["macos-15", "macos-26", "xcode-27", "ubuntu-24.04", "ubuntu-24.04-arm"]') }}
+            || '["macos-26", "xcode-27", "ubuntu-24.04", "ubuntu-24.04-arm"]') }}
     steps:
       - uses: actions/checkout@v7.0.1
       - run: rustup toolchain install
