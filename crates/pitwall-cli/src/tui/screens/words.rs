@@ -1,3 +1,4 @@
+use pitwall_cli::clock::Clock;
 use pitwall_core::names::ProcessKind;
 use pitwall_core::snapshot::{
     Activity, Cost, CostBasis, Harness, Mux, Session, SessionState, TerminalApp, TerminalRef,
@@ -37,6 +38,15 @@ pub fn duration(ms: u64) -> String {
         60..1440 => format!("{} h {} min", minutes / 60, minutes % 60),
         1440..2880 => "1 day".into(),
         _ => format!("{} days", minutes / 1440),
+    }
+}
+
+pub fn moment(clock: Clock, at: UnixMillis, now: UnixMillis) -> String {
+    let time = clock.time(at);
+    match clock.day_name(at, now).as_str() {
+        "today" => format!("at {time}"),
+        day @ ("tomorrow" | "yesterday") => format!("{day} at {time}"),
+        day => format!("on {day} at {time}"),
     }
 }
 
