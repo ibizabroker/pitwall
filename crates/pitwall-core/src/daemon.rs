@@ -20,7 +20,7 @@ use crate::history::{self, Store};
 use crate::kill;
 use crate::protocol::{self, Envelope, PROTOCOL, ProtoError, Reply, Request, Response, ViewDemand};
 use crate::scheduler::{Engine, EngineHandle};
-use crate::settings::DaemonConfig;
+use crate::settings::{DaemonConfig, DaemonSettings, SavedSettings};
 use crate::snapshot::{ProcScope, SCHEMA, Snapshot};
 use crate::units::{Pid, UnixMillis};
 
@@ -65,7 +65,7 @@ pub trait Source: Send + Sync + 'static {
     fn latest(&self, scope: ProcScope) -> Arc<Snapshot>;
     fn wait_newer(&self, after: u64, scope: ProcScope, timeout: Duration) -> Option<Arc<Snapshot>>;
     fn set_demand(&self, demand: Demand);
-
+    fn configure(&self, settings: DaemonSettings);
     fn set_clients(&self, clients: u16);
     fn shutdown(&self);
 }
@@ -81,6 +81,10 @@ impl Source for EngineHandle {
 
     fn set_demand(&self, demand: Demand) {
         EngineHandle::set_demand(self, demand);
+    }
+
+    fn configure(&self, settings: DaemonSettings) {
+        EngineHandle::configure(self, settings);
     }
 
     fn set_clients(&self, clients: u16) {
@@ -159,7 +163,7 @@ impl Bound {
         let listener = UnixListener::bind(path)?;
         let socket = file_id(path)?;
         fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
-        write_pid_file(&lock)?;
+        write_pid_file(&lock, &config)?;
         let (wake_rx, wake_tx) = UnixStream::pair()?;
         wake_rx.set_nonblocking(true)?;
         wake_tx.set_nonblocking(true)?;
@@ -200,7 +204,7 @@ impl Bound {
         listener.set_nonblocking(true)?;
         let shared = Arc::new(Shared {
             source,
-            config,
+            config: Mutex::new(config),
             lock,
             state: Mutex::new(State {
                 next_id: 0,
@@ -262,10 +266,16 @@ fn ignored(signal: libc::c_int) -> io::Result<bool> {
     Ok(now.sa_sigaction == libc::SIG_IGN)
 }
 
-fn write_pid_file(mut file: &File) -> io::Result<()> {
+fn write_pid_file(mut file: &File, settings: &DaemonSettings) -> io::Result<()> {
     file.set_len(0)?;
     file.rewind()?;
-    writeln!(file, "{}", std::process::id())
+    let hash = settings.config_hash();
+    writeln!(file, "{}\n{hash}", std::process::id())
+}
+
+pub(crate) fn running_settings_hash(dir: &Path) -> Option<u64> {
+    let text = fs::read_to_string(dir.join("daemon.pid")).ok()?;
+    text.lines().nth(1)?.trim().parse().ok()
 }
 
 pub(crate) fn ensure_private_dir(dir: &Path) -> Result<(), DaemonError> {
@@ -287,7 +297,7 @@ pub(crate) fn ensure_private_dir(dir: &Path) -> Result<(), DaemonError> {
 
 struct Shared<S> {
     source: S,
-    config: DaemonConfig,
+    config: Mutex<DaemonConfig>,
     lock: File,
     state: Mutex<State>,
     cache: Mutex<[Option<Encoded>; 2]>,
@@ -321,10 +331,39 @@ impl<S: Source> Shared<S> {
     }
 
     fn idle_exit(&self) -> Duration {
-        self.config.idle_exit
+        lock_ignoring_poison(&self.config).idle_exit
+    }
+
+    fn configure(&self, next: SavedSettings) -> Response {
+        let interval = next.settings.interval;
+        if interval.is_zero() || interval > DaemonSettings::LONGEST {
+            return bad_request("the interval must be more than zero and at most 24h");
+        }
+        let mut config = lock_ignoring_poison(&self.config);
+        if next.file != config.saved.file {
+            return bad_request("this daemon follows another config file");
+        }
+        let read_at = config.saved.read_at;
+        let stale = next.read_at < read_at && read_at <= UnixMillis::now();
+        if stale || self.stopping.load(Ordering::SeqCst) {
+            return Response::Configured;
+        }
+        let changed = next.settings != config.saved.settings;
+        config.adopt(next);
+        if !changed {
+            return Response::Configured;
+        }
+        self.source.configure(config.settings.clone());
+        if let Err(err) = write_pid_file(&self.lock, &config) {
+            eprintln!("pitwall: daemon.pid: {err}");
+        }
+        drop(config);
+        *lock_ignoring_poison(&self.cache) = [None, None];
+        Response::Configured
     }
 
     fn release_pid_file(&self) -> io::Result<()> {
+        let _config = lock_ignoring_poison(&self.config);
         self.lock.unlock()
     }
 
@@ -504,6 +543,9 @@ impl<S: Source> Shared<S> {
                 };
                 let _ = send(&mut writer, body);
             }
+            Request::Configure { saved } => {
+                let _ = send(&mut writer, self.configure(saved));
+            }
             Request::Shutdown => {
                 self.stopping.store(true, Ordering::SeqCst);
                 self.wake();
@@ -626,7 +668,10 @@ impl<S: Source> Shared<S> {
         }
         let seq = snapshot.seq;
         let mut stamped = Arc::unwrap_or_clone(snapshot);
-        stamped.pitwall.config_hash = self.config.saved.settings.config_hash();
+        stamped.pitwall.config_hash = lock_ignoring_poison(&self.config)
+            .saved
+            .settings
+            .config_hash();
         let mut line = Vec::with_capacity(64 * 1024);
         send(
             &mut line,
