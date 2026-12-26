@@ -18,7 +18,8 @@ use super::screens::{
 use super::stopping::Stopped;
 use super::ui::hit::{HitMap, Memory, OnEdit, Pointer};
 use super::ui::{
-    Cols, Fill, Size, Tab, TextEdit, Theme, Tier, Tone, Ui, Underlay, layout, page_rows, tabs_width,
+    Cols, Fill, Kind, Size, Tab, TextEdit, Theme, Tier, Tone, Ui, Underlay, layout, page_rows,
+    tabs_width,
 };
 
 const PAGE: &str = "page";
@@ -372,6 +373,7 @@ impl Shell {
             },
             KeyCode::Esc => Action::Back,
             KeyCode::Char('q') if global => Action::Quit,
+            KeyCode::Char('/') if global => Action::Open(Overlay::Search),
             KeyCode::Char(',') if global => Action::Open(Overlay::Settings),
             KeyCode::Char(c @ '1'..='5') if global => {
                 Action::Go(View::ALL[usize::from(c as u8 - b'1')].0)
@@ -854,19 +856,25 @@ fn header(
     online: bool,
 ) {
     let narrow = ui.size.cols == Cols::Narrow;
+    let full = ui.size.cols >= Cols::Wide;
+    let (search, search_wide) = if full { ("/ Search", 13) } else { ("/", 4) };
     let links = [Tab {
         label: "Settings",
         badge: None,
         action: Action::Open(Overlay::Settings),
     }];
     let links_wide = 10;
-    let beside = chrome.header.width.saturating_sub(links_wide + 1);
+    let beside = chrome
+        .header
+        .width
+        .saturating_sub(links_wide + search_wide + 1);
     let brand = if narrow || beside >= 9 + tabs_width(like) {
         9
     } else {
         0
     };
     let (left, links_at) = layout::right(chrome.header, links_wide);
+    let (left, search_at) = layout::right(left, search_wide);
     let (brand_at, rest) = layout::left(left, brand);
     if narrow && !online && chrome.says.is_none() {
         ui.text(left, RECONNECTING, Tone::Mute);
@@ -895,6 +903,13 @@ fn header(
     } else if !covered {
         ui.tabs_like(chrome.footer, tabs, like, active);
     }
+    let search_at = layout::right(search_at, 1).0;
+    ui.button(
+        search_at,
+        search,
+        Kind::Plain,
+        Action::Open(Overlay::Search),
+    );
     ui.tabs(links_at, &links, on);
 }
 

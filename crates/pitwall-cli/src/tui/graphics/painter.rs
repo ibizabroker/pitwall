@@ -207,6 +207,7 @@ mod tests {
     }
 
     struct Seen<'a> {
+        page: char,
         plain: &'a Buffer,
         rich: &'a Buffer,
         images: &'a Model,
@@ -227,7 +228,7 @@ mod tests {
                     row: height / 2,
                     modifiers: KeyModifiers::NONE,
                 });
-                for page in "12345,".chars() {
+                for page in "12345?,/".chars() {
                     let _ = shell.on_event(key(KeyCode::Char(page)), Some(world));
                     for step in 0..3 {
                         let mut plain = Buffer::empty(area);
@@ -240,6 +241,7 @@ mod tests {
                         let scene = painter.compose(&rich, &shell.theme, &shell.under);
                         images.feed(&painter.graphics.as_mut().unwrap().frame(scene, None));
                         see(Seen {
+                            page,
                             plain: &plain,
                             rich: &rich,
                             images: &images,
@@ -268,6 +270,26 @@ mod tests {
                 );
             }
         });
+    }
+
+    #[test]
+    fn a_dialog_takes_away_the_images_of_the_page_it_dims() {
+        let mut dialogs = 0;
+        tour(true, |seen| {
+            let Rect { width, height, .. } = seen.rich.area;
+            if height >= 40 {
+                let mut header = (0..width).flat_map(|x| (0..2u16).map(move |y| (x, y)));
+                let shown = header.any(|(x, y)| seen.images.covers(x.into(), y.into()));
+                assert_eq!(
+                    shown,
+                    seen.page != '/',
+                    "{:?} at {width}x{height}",
+                    seen.page
+                );
+                dialogs += usize::from(seen.page == '/');
+            }
+        });
+        assert!(dialogs > 0);
     }
 
     #[test]

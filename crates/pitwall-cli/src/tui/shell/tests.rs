@@ -125,7 +125,7 @@ fn no_text_from_an_argument_is_on_any_screen() {
             ..*world
         };
         let mut rig = Rig::new(208, 72);
-        for key in ["1", "2", "3", "4", "5"] {
+        for key in ["1", "2", "3", "4", "5", "/", "n", "o"] {
             rig.keys(key, world);
             let screen = rig.draw(world).join("\n");
             assert!(!screen.contains("swordfish"), "after {key}:\n{screen}");
@@ -237,7 +237,7 @@ fn tab_and_arrows_move_the_focus_and_enter_presses_it() {
         rig.key(KeyCode::Up, world);
         rig.key(KeyCode::Enter, world);
         assert_eq!(rig.shell.page(), Screen::Tab(View::Agents));
-        for _ in 0..7 {
+        for _ in 0..8 {
             rig.key(KeyCode::Tab, world);
         }
         rig.key(KeyCode::BackTab, world);
@@ -253,6 +253,20 @@ fn tab_and_arrows_move_the_focus_and_enter_presses_it() {
 }
 
 #[test]
+fn typing_in_search_never_triggers_a_shortcut_and_esc_closes_it() {
+    with_world(|world| {
+        let mut rig = Rig::new(132, 40);
+        rig.draw(world);
+        rig.keys("/q3?", world);
+        assert_eq!(rig.shell.top(), Screen::Search);
+        assert!(rig.draw(world).join("\n").contains("/ q3?▏"));
+        assert_eq!(rig.key(KeyCode::Esc, world), Flow::Continue);
+        assert_eq!(rig.shell.top(), Screen::Tab(View::Machine));
+        assert_eq!(rig.key(KeyCode::Char('q'), world), Flow::Quit);
+    });
+}
+
+#[test]
 fn esc_on_processes_puts_the_chosen_row_down_and_stays_on_the_tab() {
     with_world(|world| {
         let mut rig = Rig::new(132, 40);
@@ -262,6 +276,22 @@ fn esc_on_processes_puts_the_chosen_row_down_and_stays_on_the_tab() {
         rig.key(KeyCode::Esc, world);
         assert!(!rig.draw(world).join("\n").contains("Stop it"));
         assert_eq!(rig.shell.top(), Screen::Tab(View::Processes));
+    });
+}
+
+#[test]
+fn typing_goes_to_the_dialogs_field_wherever_the_focus_is() {
+    with_world(|world| {
+        let mut rig = Rig::new(132, 40);
+        rig.draw(world);
+        rig.keys("/", world);
+        rig.key(KeyCode::Down, world);
+        rig.keys("jk x", world);
+        assert!(rig.draw(world).join("\n").contains("/ jk x▏"));
+        rig.key(KeyCode::Down, world);
+        rig.key(KeyCode::Backspace, world);
+        assert!(rig.draw(world).join("\n").contains("/ jk ▏"));
+        assert_eq!(rig.shell.top(), Screen::Search);
     });
 }
 
@@ -437,6 +467,27 @@ fn a_result_that_its_own_page_shows_is_read_there() {
     });
 }
 
+#[test]
+fn a_dialog_covers_the_tabs_and_a_click_outside_closes_it() {
+    with_world(|world| {
+        let mut rig = Rig::new(132, 40);
+        rig.keys("/", world);
+        rig.click("Limits", world);
+        assert_eq!(
+            rig.shell.top(),
+            Screen::Tab(View::Machine),
+            "closed, tab not taken"
+        );
+        rig.keys("/", world);
+        rig.click("Find an agent", world);
+        assert_eq!(
+            rig.shell.top(),
+            Screen::Search,
+            "a click inside keeps it open"
+        );
+    });
+}
+
 fn open_stop_for_a_live_session(rig: &mut Rig, world: &World) {
     let agent = world.snapshot.sessions[0].agent;
     rig.shell.apply(Action::Session(agent), world);
@@ -545,6 +596,41 @@ fn read(rig: &mut Rig, world: &World) {
 }
 
 #[test]
+fn how_a_stop_ended_waits_until_it_was_read() {
+    with_world(|world| {
+        let mut rig = Rig::new(132, 40);
+        let plan = confirm_stop(&mut rig, world);
+        rig.key(KeyCode::Esc, world);
+        rig.key(KeyCode::Char('/'), world);
+        let agent = world.snapshot.sessions[0].agent;
+        let other = actions::plan(world.me, world.snapshot, &[agent]).unwrap();
+        let codex = other.without(&plan.keys().into_iter().collect()).unwrap();
+        ended(&mut rig, &codex, Stage::Failed, "Codex is still running.");
+        ended(&mut rig, &codex, Stage::Done, "Stopped codex.");
+        ended(&mut rig, &plan, Stage::Failed, "node is still running.");
+        rig.shell.presented(Some(world));
+        assert!(rig.shell.ended.iter().all(|ended| ended.seen.0.is_none()));
+        rig.keys("no", world);
+        rig.key(KeyCode::Esc, world);
+        assert_eq!(
+            rig.shell.unread().count(),
+            2,
+            "the second try replaced the first"
+        );
+        for said in ["node is still running.", "Stopped codex."] {
+            assert!(rig.footer(world).contains(said), "the newest first");
+            glance(&mut rig, world);
+            rig.keys("1", world);
+            assert!(rig.footer(world).contains(said), "too quick to be read");
+            read(&mut rig, world);
+            rig.keys("2", world);
+        }
+        assert_eq!(rig.shell.unread().count(), 0);
+        assert!(rig.shell.ended.is_empty());
+    });
+}
+
+#[test]
 fn typing_in_a_page_puts_a_result_away_only_once_it_was_read() {
     with_world(|world| {
         let mut rig = Rig::new(132, 40);
@@ -571,7 +657,8 @@ fn only_time_in_sight_counts_as_reading() {
         ended(&mut rig, &plan, Stage::Failed, "node is still running.");
         assert!(!rig.footer(world).contains("Stopping "), "that is over");
         type Cover = fn(&mut Rig, &World);
-        let covers: [Cover; 3] = [
+        let covers: [Cover; 4] = [
+            |rig, _| rig.shell.layers.push(Overlay::Search.into()),
             |rig, _| rig.shell.notice = Some("Not saved.".into()),
             |rig, _| rig.shell.focused = false,
             |rig, world| drop(rig.resize(39, 12, world)),
@@ -789,12 +876,14 @@ fn what_follows_letters_in_a_batch_acts_on_what_they_left() {
     });
 }
 
-fn field_after(keys: &[KeyEvent], world: &World) -> String {
-    let events: Vec<Event> = keys.iter().copied().map(Event::Key).collect();
-    let shown = ends_on('3', &events, true, world);
-    let (before, _) = shown.split_once('▏').expect("the cursor");
-    let (_, text) = before.rsplit_once("/ ").expect("a field");
-    text.to_owned()
+fn fields_after(keys: &[KeyEvent], world: &World) -> [String; 2] {
+    ['3', '/'].map(|open| {
+        let events: Vec<Event> = keys.iter().copied().map(Event::Key).collect();
+        let shown = ends_on(open, &events, true, world);
+        let (before, _) = shown.split_once('▏').expect("the cursor");
+        let (_, text) = before.rsplit_once("/ ").expect("a field");
+        text.to_owned()
+    })
 }
 
 fn typed(text: &str) -> Vec<KeyEvent> {
@@ -810,13 +899,13 @@ fn ctrl_u_clears_a_field_and_ctrl_w_takes_the_last_word() {
             let mut keys = typed(text);
             keys.push(key);
             keys.extend(typed("x"));
-            field_after(&keys, world)
+            fields_after(&keys, world)
         };
-        assert_eq!(after("two words", ctrl('u')), "x");
-        assert_eq!(after("two words", ctrl('w')), "two x");
-        assert_eq!(after("two words  ", ctrl('w')), "two x");
-        assert_eq!(after("één ñandú", ctrl('w')), "één x");
-        assert_eq!(after("", ctrl('w')), "x");
+        assert_eq!(after("two words", ctrl('u')), ["x"; 2]);
+        assert_eq!(after("two words", ctrl('w')), ["two x"; 2]);
+        assert_eq!(after("two words  ", ctrl('w')), ["two x"; 2]);
+        assert_eq!(after("één ñandú", ctrl('w')), ["één x"; 2]);
+        assert_eq!(after("", ctrl('w')), ["x"; 2]);
     });
 }
 
@@ -833,7 +922,7 @@ fn other_shortcuts_do_nothing_in_a_field() {
             let known = |c: &char| modifiers == KeyModifiers::CONTROL && "cuw".contains(*c);
             let others = ('a'..='z').chain('0'..='9').filter(|c| !known(c));
             keys.extend(others.map(|c| KeyEvent::new(KeyCode::Char(c), modifiers)));
-            assert_eq!(field_after(&keys, world), "node", "{modifiers:?}");
+            assert_eq!(fields_after(&keys, world), ["node"; 2], "{modifiers:?}");
         }
     });
 }
@@ -850,7 +939,7 @@ fn characters_made_with_option_or_altgr_go_in() {
         for modifiers in held {
             let key = |c| KeyEvent::new(KeyCode::Char(c), modifiers);
             let keys: Vec<KeyEvent> = made.chars().map(key).collect();
-            assert_eq!(field_after(&keys, world), made, "{modifiers:?}");
+            assert_eq!(fields_after(&keys, world), [made; 2], "{modifiers:?}");
         }
     });
 }
@@ -1127,7 +1216,7 @@ fn every_size_paints_every_cell_and_keeps_the_footer_on_the_last_row() {
     with_world(|world| {
         for (width, height) in [(40, 12), (56, 40), (80, 24), (208, 72)] {
             let mut rig = Rig::new(width, height);
-            for key in "12345,".chars() {
+            for key in "12345?,/".chars() {
                 rig.keys(&key.to_string(), world);
                 rig.draw(world);
                 if key == ',' {
@@ -1258,9 +1347,16 @@ fn events_count_as_seen_only_when_the_user_could_see_them() {
         let first = arrive(&mut rig);
         assert_eq!(seen(&rig), Some(first), "on the open tab");
 
+        rig.keys("/", world);
+        arrive(&mut rig);
+        assert_eq!(seen(&rig), Some(first), "a dialog covers the tab");
+        rig.key(KeyCode::Esc, world);
+        let second = arrive(&mut rig);
+        assert_eq!(seen(&rig), Some(second));
+
         rig.shell.on_event(Event::FocusLost, Some(world));
         arrive(&mut rig);
-        assert_eq!(seen(&rig), Some(first), "another window is in front");
+        assert_eq!(seen(&rig), Some(second), "another window is in front");
         rig.shell.on_event(Event::FocusGained, Some(world));
         let third = arrive(&mut rig);
         assert_eq!(seen(&rig), Some(third), "the user came back");
@@ -1320,8 +1416,8 @@ fn the_header_stays_where_it_is_when_agents_start_and_stop_waiting() {
         };
         for width in (40..=60).chain(78..=90).chain([100, 119, 120, 132, 208]) {
             let calm = places(width, 0);
-            assert!(calm.iter().all(Option::is_some), "{width}: {calm:?}");
-
+            assert!(calm[1..].iter().all(Option::is_some), "{width}: {calm:?}");
+            assert_eq!(calm[0].is_some(), !(80..82).contains(&width), "{width}");
             for waiting in [1, 7, 12, 99, 150] {
                 assert_eq!(places(width, waiting), calm, "{width} with {waiting}");
             }

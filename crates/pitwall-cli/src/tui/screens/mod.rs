@@ -3,6 +3,7 @@ pub mod agents;
 pub mod limits;
 pub mod machine;
 pub mod processes;
+pub mod search;
 pub mod session;
 pub mod settings;
 pub mod stop;
@@ -42,6 +43,8 @@ impl View {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Overlay {
+    Search,
+
     Settings,
 }
 
@@ -49,6 +52,7 @@ pub enum Overlay {
 pub enum Screen {
     Tab(View),
     Session,
+    Search,
     Stop,
 
     Settings,
@@ -56,13 +60,15 @@ pub enum Screen {
 
 impl Screen {
     pub fn is_dialog(self) -> bool {
-        self == Self::Stop
+        matches!(self, Self::Search | Self::Stop)
     }
 }
 
 impl From<Overlay> for Screen {
     fn from(overlay: Overlay) -> Self {
         match overlay {
+            Overlay::Search => Self::Search,
+
             Overlay::Settings => Self::Settings,
         }
     }
@@ -137,6 +143,7 @@ pub struct Screens {
     pub limits: limits::State,
     pub activity: activity::State,
     pub session: session::State,
+    pub search: search::State,
     pub stop: stop::State,
 
     pub settings: settings::State,
@@ -151,6 +158,7 @@ impl Screens {
             Screen::Tab(View::Limits) => limits::demand(&self.limits),
             Screen::Tab(View::Activity) => activity::demand(&self.activity),
             Screen::Session => session::demand(&self.session),
+            Screen::Search => search::demand(&self.search),
             Screen::Stop => stop::demand(&self.stop),
 
             Screen::Settings => settings::demand(&self.settings),
@@ -165,6 +173,7 @@ impl Screens {
             Screen::Tab(View::Limits) => limits::draw(ui, area, &self.limits, world),
             Screen::Tab(View::Activity) => activity::draw(ui, area, &self.activity, world),
             Screen::Session => session::draw(ui, area, &self.session, world),
+            Screen::Search => search::draw(ui, area, &self.search, world),
             Screen::Stop => stop::draw(ui, area, &self.stop, world),
 
             Screen::Settings => settings::draw(ui, area, &self.settings, world),
@@ -179,6 +188,7 @@ impl Screens {
             Screen::Tab(View::Limits) => Action::Limits(limits::Msg::Shown),
             Screen::Tab(View::Activity) => Action::Activity(activity::Msg::Shown),
             Screen::Session => Action::OneSession(session::Msg::Shown),
+            Screen::Search => Action::Search(search::Msg::Shown),
             Screen::Stop => Action::StopDialog(stop::Msg::Shown),
 
             Screen::Settings => Action::Settings(settings::Msg::Shown),
@@ -193,6 +203,7 @@ impl Screens {
             Action::Limits(msg) => limits::update(&mut self.limits, msg, world),
             Action::Activity(msg) => activity::update(&mut self.activity, msg, world),
             Action::OneSession(msg) => session::update(&mut self.session, msg, world),
+            Action::Search(msg) => search::update(&mut self.search, msg, world),
             Action::StopDialog(msg) => stop::update(&mut self.stop, msg, world),
 
             Action::Settings(msg) => settings::update(&mut self.settings, msg, world),
