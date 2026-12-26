@@ -32,7 +32,7 @@ A pitwall that is already running keeps its background helper, and a build with 
 
 ## Check your change
 
-Run these before you open a pull request.
+CI runs these on every pull request.
 
 ```sh
 cargo fmt --all --check
