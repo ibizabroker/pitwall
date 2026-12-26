@@ -1,21 +1,24 @@
 use pitwall_cli::clock::Clock;
+use pitwall_core::snapshot::{Account, LiveCheckError, LiveCheckState, Os};
 use pitwall_core::units::UnixMillis;
 use ratatui::layout::Rect;
 
 use super::model::Limit;
 use super::{GAP, Msg};
 use crate::tui::actions::Action;
-use crate::tui::screens::World;
 use crate::tui::screens::words::{self};
-use crate::tui::ui::{List, Surface, Tone, Ui, layout, text};
+use crate::tui::screens::{Overlay, World};
+use crate::tui::ui::{Kind, List, Surface, Tone, Ui, layout, text};
 
 const EVEN_PACE: &str = "The tick marks an even pace.";
+const SETTINGS: &str = "Open Settings";
 
 type Says = (String, Tone);
 
 enum Card {
     Limits,
     Extra(Vec<(String, String)>),
+    Fresh { says: Vec<Says>, settings: bool },
 }
 
 pub struct Side<'a> {
@@ -44,6 +47,8 @@ impl<'a> Side<'a> {
         if !extra.is_empty() {
             rest.push(Card::Extra(extra));
         }
+        let (says, settings) = freshness(world);
+        rest.push(Card::Fresh { says, settings });
         Self {
             limits,
             rest,
@@ -87,7 +92,9 @@ impl<'a> Side<'a> {
         let rows = |width: u16| {
             let limits = limits.map(move |limit| self.limit_rows(limit, width));
             let rest = self.cards(listed);
-            let rest = rest.into_iter().map(move |card| card.rows(list_rows));
+            let rest = rest
+                .into_iter()
+                .map(move |card| card.rows(width, list_rows));
             limits.chain(rest).collect::<Vec<u16>>()
         };
         for rows in rows(columns[0].width) {
@@ -150,6 +157,7 @@ impl<'a> Side<'a> {
                         ui.text(layout::right(line, width + 1).0, name, Tone::Mute);
                     }
                 }
+                Card::Fresh { says, settings } => fresh(ui, at, says, *settings),
             }
         }
     }
@@ -207,10 +215,14 @@ impl<'a> Side<'a> {
 }
 
 impl Card {
-    fn rows(&self, list_rows: u16) -> u16 {
+    fn rows(&self, width: u16, list_rows: u16) -> u16 {
         match self {
             Card::Limits => list_rows,
             Card::Extra(lines) => 3 + u16::try_from(lines.len()).unwrap_or(0),
+            Card::Fresh { says, settings } => {
+                let rows = says.iter().map(|(says, _)| words::rows(says, width - 4));
+                3 + rows.sum::<u16>() + if *settings { 2 } else { 0 }
+            }
         }
     }
 }
@@ -218,6 +230,105 @@ impl Card {
 fn paragraph(ui: &mut Ui, area: Rect, says: &str, tone: Tone) -> u16 {
     let width = words::settle(says, area.width);
     ui.paragraph(Rect { width, ..area }, says, tone)
+}
+
+fn fresh(ui: &mut Ui, area: Rect, says: &[Says], settings: bool) {
+    let inner = ui.card(area, Surface::Card);
+    ui.text(
+        layout::row(inner, 0),
+        "How fresh is this?",
+        Tone::Ink.bold(),
+    );
+    let mut rest = layout::top(inner, 1).1;
+    for (says, tone) in says {
+        let rows = paragraph(ui, rest, says, *tone);
+        rest = layout::top(rest, rows).1;
+    }
+    if settings {
+        let link = layout::left(layout::bottom(inner, 1).1, text::width(SETTINGS)).0;
+        ui.button(link, SETTINGS, Kind::Link, Action::Open(Overlay::Settings));
+    }
+}
+
+fn freshness(world: &World) -> (Vec<Says>, bool) {
+    let (now, usage) = (world.now(), &world.snapshot.usage);
+    let limits = super::model::limits(world.snapshot);
+    let newest = limits
+        .iter()
+        .filter_map(|l| Some(l.reading()?.observed_at.0));
+    let mut says = Vec::new();
+    if let Some(newest) = newest.max() {
+        let age = words::duration(now.0.saturating_sub(newest));
+        says.push((format!("Read {age} ago."), Tone::Ink));
+    }
+    if !world.config.daemon.live_checks {
+        let text = "Checks are off, so this is only what the agents wrote down themselves.";
+        says.push((text.into(), Tone::Mute));
+        return (says, true);
+    }
+    let checked: Vec<&Account> = usage
+        .iter()
+        .filter(|a| !matches!(a.live_check, LiveCheckState::Off | LiveCheckState::Unknown))
+        .collect();
+    let running = |a: &&Account| matches!(a.live_check, LiveCheckState::Running { .. });
+    let next = checked.iter().filter_map(|a| match a.live_check {
+        LiveCheckState::Scheduled { next_at } => Some(next_at.0),
+        _ => None,
+    });
+    if checked.iter().any(running) {
+        says.push(("Checking now.".into(), Tone::Mute));
+    } else if let Some(next) = next.min() {
+        let text = format!(
+            "Next check in {}.",
+            words::duration(next.saturating_sub(now.0))
+        );
+        says.push((text, Tone::Mute));
+    }
+    for account in &checked {
+        let LiveCheckState::Failed { next_at, error, .. } = &account.live_check else {
+            continue;
+        };
+        let agent = words::agent_name(account.id.harness);
+        let twins = checked
+            .iter()
+            .filter(|a| a.id.harness == account.id.harness);
+        let agent = match twins.count() {
+            0 | 1 => agent.to_string(),
+            _ => format!("{agent} ({})", account.label),
+        };
+        let wait = words::duration(next_at.0.saturating_sub(now.0));
+        let text = format!("{} Next try in {wait}.", failure(&agent, *error));
+        says.push((text, Tone::Flag));
+    }
+    let mut agents: Vec<&str> = Vec::new();
+    for account in &checked {
+        let agent = words::agent_name(account.id.harness);
+        if !agents.contains(&agent) {
+            agents.push(agent);
+        }
+    }
+    if !agents.is_empty() {
+        let own: Vec<String> = agents.iter().map(|agent| format!("{agent}'s")).collect();
+        let here = match world.snapshot.host.os {
+            Os::Macos => "this Mac",
+            Os::Linux | Os::Unknown => "this computer",
+        };
+        let text = format!("A check runs {} own command on {here}.", own.join(" and "));
+        says.push((text, Tone::Mute));
+    }
+    (says, false)
+}
+
+fn failure(agent: &str, error: LiveCheckError) -> String {
+    match error {
+        LiveCheckError::CliMissing => format!("{agent}'s command was not found."),
+        LiveCheckError::Timeout => format!("{agent} did not answer in time."),
+        LiveCheckError::ServedFromCache => format!("{agent} had nothing newer."),
+        LiveCheckError::NotLoggedIn => format!("{agent} is not signed in."),
+        LiveCheckError::BadOutput | LiveCheckError::Unknown => {
+            format!("{agent} gave an answer pitwall can't read.")
+        }
+    }
 }
 
 fn extra(world: &World, clock: Clock) -> Vec<(String, String)> {
@@ -242,13 +353,20 @@ fn extra(world: &World, clock: Clock) -> Vec<(String, String)> {
     lines
 }
 
-pub fn nothing_yet(ui: &mut Ui, area: Rect) {
+pub fn nothing_yet(ui: &mut Ui, area: Rect, world: &World) {
+    let (mut says, settings) = freshness(world);
     let how =
         "Limits come from Claude Code and Codex. Use one of them once and its limits show up here.";
+    says.insert(0, (how.into(), Tone::Ink));
     let width = area.width.min(76);
+    let rows = says
+        .iter()
+        .map(|(says, _)| words::rows(says, width - 4))
+        .sum::<u16>();
+    let rows = 3 + rows + if settings { 2 } else { 0 };
     let at = Rect {
         width,
-        ..layout::top(area, 3 + words::rows(how, width - 4)).0
+        ..layout::top(area, rows).0
     };
     let inner = ui.card(at, Surface::Card);
     ui.text(
@@ -256,5 +374,13 @@ pub fn nothing_yet(ui: &mut Ui, area: Rect) {
         "Where do limits come from?",
         Tone::Ink.bold(),
     );
-    paragraph(ui, layout::top(inner, 1).1, how, Tone::Ink);
+    let mut rest = layout::top(inner, 1).1;
+    for (says, tone) in &says {
+        let rows = paragraph(ui, rest, says, *tone);
+        rest = layout::top(rest, rows).1;
+    }
+    if settings {
+        let link = layout::left(layout::bottom(inner, 1).1, text::width(SETTINGS)).0;
+        ui.button(link, SETTINGS, Kind::Link, Action::Open(Overlay::Settings));
+    }
 }
