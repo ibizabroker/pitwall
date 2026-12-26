@@ -946,6 +946,31 @@ fn a_lost_daemon_shows_a_quiet_line_and_keeps_the_last_snapshot_on_screen() {
 }
 
 #[test]
+fn a_save_that_fails_after_settings_was_left_is_still_told() {
+    with_world(|world| {
+        let mut rig = Rig::new(132, 40);
+        let shown = |rig: &mut Rig| rig.draw(world).join("\n");
+        rig.draw(world);
+        rig.shell.apply(Action::Open(Overlay::Settings), world);
+        rig.shell.saved(Saving::Busy, Some(world));
+        rig.shell.apply(Action::Go(View::Machine), world);
+        rig.shell.apply(Action::Open(Overlay::Settings), world);
+        assert!(shown(&mut rig).contains("Saving…"), "it still goes on");
+
+        rig.shell.apply(Action::Go(View::Machine), world);
+        rig.shell
+            .saved(Saving::Failed("the disk is full".into()), Some(world));
+        assert!(shown(&mut rig).contains("the disk is full"));
+        rig.shell.saved(Saving::Done, Some(world));
+        assert!(shown(&mut rig).contains("the disk is full"), "unread");
+        rig.shell
+            .saved(Saving::Failed("the disk is full".into()), Some(world));
+        rig.shell.apply(Action::Open(Overlay::Settings), world);
+        assert!(shown(&mut rig).contains("the disk is full"));
+    });
+}
+
+#[test]
 fn the_header_stays_where_it_is_when_agents_start_and_stop_waiting() {
     with_world(|world| {
         let asked = world.snapshot.waiting()[0].clone();

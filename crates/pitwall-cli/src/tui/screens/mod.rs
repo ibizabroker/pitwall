@@ -1,6 +1,7 @@
 pub mod agents;
 pub mod machine;
 pub mod session;
+pub mod settings;
 pub mod stop;
 #[cfg(test)]
 pub mod testing;
@@ -131,6 +132,8 @@ pub struct Screens {
     pub agents: agents::State,
     pub session: session::State,
     pub stop: stop::State,
+
+    pub settings: settings::State,
 }
 
 impl Screens {
@@ -144,7 +147,7 @@ impl Screens {
             Screen::Session => session::demand(&self.session),
             Screen::Stop => stop::demand(&self.stop),
 
-            Screen::Settings => Demand::SESSIONS,
+            Screen::Settings => settings::demand(&self.settings),
         }
     }
 
@@ -158,7 +161,7 @@ impl Screens {
             Screen::Session => session::draw(ui, area, &self.session, world),
             Screen::Stop => stop::draw(ui, area, &self.stop, world),
 
-            Screen::Settings => not_ready(ui, area),
+            Screen::Settings => settings::draw(ui, area, &self.settings, world),
         }
     }
 
@@ -172,7 +175,7 @@ impl Screens {
             Screen::Session => Action::OneSession(session::Msg::Shown),
             Screen::Stop => Action::StopDialog(stop::Msg::Shown),
 
-            Screen::Settings => Action::Nothing,
+            Screen::Settings => Action::Settings(settings::Msg::Shown),
         }
     }
 
@@ -183,6 +186,7 @@ impl Screens {
             Action::OneSession(msg) => session::update(&mut self.session, msg, world),
             Action::StopDialog(msg) => stop::update(&mut self.stop, msg, world),
 
+            Action::Settings(msg) => settings::update(&mut self.settings, msg, world),
             shell => return Err(shell),
         })
     }
@@ -191,7 +195,7 @@ impl Screens {
 fn not_ready(ui: &mut Ui, area: Rect) {
     ui.text(
         layout::row(area, 0),
-        "This page is not ready yet.",
+        "This tab is not ready yet.",
         Tone::Mute,
     );
 }
