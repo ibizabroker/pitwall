@@ -5,3 +5,4 @@ pub mod snapshot;
 pub mod units;
 
 pub use settings::{DaemonConfig, DaemonSettings, SavedSettings, ViewSettings};
+pub use snapshot::{SCHEMA, Snapshot};
