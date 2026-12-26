@@ -9,10 +9,11 @@ use ratatui::layout::Rect;
 
 use super::{Demand, World};
 use crate::tui::actions::Action;
-use crate::tui::ui::{Tone, Ui};
-use rows::{By, Query, RowId, Sort};
+use crate::tui::ui::{Ui, layout};
+use rows::{By, Query, RowId, Show, Sort};
 
 pub struct State {
+    show: Show,
     sort: Sort,
     open: BTreeSet<RowId>,
 }
@@ -20,6 +21,7 @@ pub struct State {
 impl Default for State {
     fn default() -> Self {
         Self {
+            show: Show::All,
             sort: Sort::first(By::Processor),
             open: BTreeSet::new(),
         }
@@ -29,6 +31,7 @@ impl Default for State {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Msg {
     Shown,
+    Show(Show),
     Sort(By),
     Unfold(RowId),
 }
@@ -62,6 +65,7 @@ impl State {
 
     fn query(&self, world: &World) -> Query<'_> {
         Query {
+            show: self.show,
             sort: self.sort(world),
             open: &self.open,
         }
@@ -78,12 +82,14 @@ pub fn draw(ui: &mut Ui, area: Rect, state: &State, world: &World) {
     let items = rows::items(world, world.me);
     let groups = rows::group(&items);
     let area = ui.at_least(area, if area.width < 60 { 20 } else { 14 });
-    let headline = head::Headline::of(state, &groups, world);
-    let entries = rows::sorted(groups, state.sort(world));
+    let headline = head::Headline::of(state, &groups, &items, world);
+    let entries = state.query(world).pick(groups);
     let notes: Vec<&str> = headline.notes.iter().map(String::as_str).collect();
     let roomy = ui.size.height >= 36;
     let notes = &notes[..notes.len().min(if ui.size.height >= 28 { 2 } else { 1 })];
-    let body = ui.headline(area, &headline.title, Tone::Ink, notes);
+    let body = ui.headline(area, &headline.title, headline.tone, notes);
+    let used = head::controls(ui, body, state, &items, roomy);
+    let body = layout::top(body, used + 1).1;
     let view = table::View {
         entries,
         state,
@@ -96,6 +102,7 @@ pub fn draw(ui: &mut Ui, area: Rect, state: &State, world: &World) {
 pub fn update(state: &mut State, msg: Msg, world: &World) -> Option<Action> {
     match msg {
         Msg::Shown => {}
+        Msg::Show(show) => state.show = show,
         Msg::Sort(by) => state.sort = state.sort(world).press(by),
         Msg::Unfold(id) => state.unfold(id),
     }

@@ -127,7 +127,7 @@ impl View<'_, '_, '_> {
         }
         ui.rule(layout::right(layout::row(head, 1), 1).0);
         if lines.is_empty() {
-            let empty = "Nothing to show here.";
+            let empty = "Nothing to show here. Try All, or clear the search.";
             ui.paragraph(frame(body), empty, Tone::Mute);
             return;
         }

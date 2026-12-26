@@ -186,6 +186,19 @@ fn a_desktop_app_named_like_an_agent_does_not_swallow_it() {
 }
 
 #[test]
+fn the_filters_say_how_many_and_show_only_those() {
+    let mut rig = Rig::new(128, 35);
+    rig.click("Leftovers 1");
+    assert!(rig.text().contains("1 process left running"));
+    assert!(rig.text().contains("Left by blog"));
+    assert_eq!(rig.names().len(), 1);
+    rig.click("Using a port 3");
+    assert_eq!(rig.names().len(), 3);
+    rig.click("From agents 6");
+    assert_eq!(rig.names().len(), 6);
+}
+
+#[test]
 fn a_heading_sorts_and_a_second_click_reverses_it() {
     let mut rig = Rig::new(128, 35);
     assert!(rig.text().contains("Processor ▼"));
