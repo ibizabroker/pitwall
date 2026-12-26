@@ -3,7 +3,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, UNIX_EPOCH};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use serde::Deserialize;
 
@@ -24,6 +24,24 @@ const TRANSCRIPT_HORIZON: Duration = Duration::from_secs(24 * 60 * 60);
 const FULL_SCAN: Duration = Duration::from_secs(60);
 const FILE_TIME_STEP: Duration = Duration::from_secs(2);
 const CONFIG_CAP: u64 = 32 * 1024 * 1024;
+const PRIMING_DIVISOR: u64 = 4;
+
+#[derive(Clone, Copy)]
+pub struct ReadLimits {
+    pub at_least: u64,
+    pub at_most: u64,
+    pub time: Duration,
+}
+
+impl Default for ReadLimits {
+    fn default() -> Self {
+        Self {
+            at_least: 64 * 1024 * 1024,
+            at_most: 256 * 1024 * 1024,
+            time: Duration::from_millis(500),
+        }
+    }
+}
 
 pub struct ClaudeReader {
     interval: Duration,
@@ -31,6 +49,8 @@ pub struct ClaudeReader {
     accounts: HashMap<PathBuf, AccountState>,
     midnight: Option<UnixMillis>,
     buf: Vec<u8>,
+    limits: ReadLimits,
+    priming: bool,
 }
 
 struct AccountState {
@@ -65,28 +85,88 @@ impl ClaudeReader {
             accounts: HashMap::new(),
             midnight: None,
             buf: Vec::new(),
+            limits: ReadLimits::default(),
+            priming: false,
         }
     }
 
-    fn read_transcripts(&mut self, cutoff: UnixMillis) -> bool {
+    pub fn with_limits(mut self, limits: ReadLimits) -> Self {
+        self.limits = limits;
+        self
+    }
+
+    fn read_transcripts(&mut self, cutoff: UnixMillis, budget: &mut ReadBudget) -> bool {
+        let mut finished_newest: Vec<(bool, Option<UnixMillis>, PathBuf, PathBuf)> = Vec::new();
+        for (dir, account) in &self.accounts {
+            for (path, session) in &account.sessions {
+                finished_newest.push((
+                    session.ready(),
+                    harness::stamp(path).ok().map(|s| s.mtime),
+                    path.clone(),
+                    dir.clone(),
+                ));
+            }
+        }
+        finished_newest.sort_unstable_by(|a, b| b.cmp(a));
         let mut changed = false;
-        for account in self.accounts.values_mut() {
-            account.sessions.retain(|path, session| {
-                let keep = match session.refresh(path, &mut self.buf) {
-                    Ok(fresh) => {
-                        changed |= fresh;
-                        let horizon = TRANSCRIPT_HORIZON.as_millis() as u64;
-                        session.forget_before(UnixMillis(cutoff.0.saturating_sub(horizon)));
-                        let last_write = session.main.last_write();
-                        last_write.is_some_and(|at| at >= cutoff)
-                    }
-                    Err(_) => false,
-                };
-                changed |= !keep;
-                keep
-            });
+        for (_, _, path, dir) in finished_newest {
+            let Some(account) = self.accounts.get_mut(&dir) else {
+                continue;
+            };
+            let Some(session) = account.sessions.get_mut(&path) else {
+                continue;
+            };
+            let keep = match session.refresh(&path, budget, &mut self.buf) {
+                Ok(fresh) => {
+                    changed |= fresh;
+                    let horizon = TRANSCRIPT_HORIZON.as_millis() as u64;
+                    session.forget_before(UnixMillis(cutoff.0.saturating_sub(horizon)));
+                    let last_write = session.main.last_write();
+                    last_write.is_some_and(|at| at >= cutoff)
+                }
+                Err(_) => false,
+            };
+            if !keep {
+                changed = true;
+                account.sessions.remove(&path);
+            }
         }
         changed
+    }
+}
+
+struct ReadBudget {
+    limits: ReadLimits,
+    passed: u64,
+    read: u64,
+    started: Option<Instant>,
+}
+
+impl ReadBudget {
+    fn new(mut limits: ReadLimits, priming: bool, accounts: u64) -> Self {
+        if priming {
+            limits.at_least /= PRIMING_DIVISOR;
+            limits.at_most = 0;
+        }
+        limits.at_least *= accounts;
+        Self {
+            limits,
+            passed: 0,
+            read: 0,
+            started: None,
+        }
+    }
+
+    fn is_left(&self) -> bool {
+        let in_time = self
+            .started
+            .is_none_or(|at| at.elapsed() < self.limits.time);
+        self.passed < self.limits.at_least || (self.read < self.limits.at_most && in_time)
+    }
+
+    fn spend(&mut self, passed: u64, capped: bool) {
+        self.passed += passed;
+        self.read += if capped { JsonlTail::MAX_READ } else { passed };
     }
 }
 
@@ -103,8 +183,13 @@ impl Collector for ClaudeReader {
         self.interval = interval;
     }
 
+    fn set_priming(&mut self, priming: bool) {
+        self.priming = priming;
+    }
+
     fn sample(&mut self, ctx: &Ctx, out: &mut Vec<Partial>) -> Result<(), CollectError> {
         let ids = self.homes.accounts(Harness::ClaudeCode, ctx.agent_dirs);
+        let mut budget = ReadBudget::new(self.limits, self.priming, ids.len() as u64);
         let before = self.accounts.len();
         self.accounts
             .retain(|dir, _| ids.iter().any(|id| &id.dir == dir));
@@ -128,7 +213,7 @@ impl Collector for ClaudeReader {
             }
             state.find_transcripts(ctx.wall, cutoff);
         }
-        transcripts_changed |= self.read_transcripts(cutoff);
+        transcripts_changed |= self.read_transcripts(cutoff, &mut budget);
         self.buf = Vec::new();
 
         if accounts_changed {
@@ -281,8 +366,13 @@ impl SessionFiles {
         }
     }
 
-    fn refresh(&mut self, path: &Path, buf: &mut Vec<u8>) -> io::Result<bool> {
-        let mut changed = self.main.refresh(path, buf)?;
+    fn refresh(
+        &mut self,
+        path: &Path,
+        budget: &mut ReadBudget,
+        buf: &mut Vec<u8>,
+    ) -> io::Result<bool> {
+        let mut changed = self.main.refresh(path, budget, buf)?;
         let dir = path.with_extension("").join("subagents");
         let mtime = dir_mtime(&dir);
         if self.subagent_scan != Some(mtime) {
@@ -296,7 +386,7 @@ impl SessionFiles {
             }
         }
         self.subagents
-            .retain(|file, followed| match followed.refresh(file, buf) {
+            .retain(|file, followed| match followed.refresh(file, budget, buf) {
                 Ok(fresh) => {
                     changed |= fresh;
                     true
@@ -324,7 +414,12 @@ impl Followed {
         self.stamp.map(|stamp| stamp.mtime)
     }
 
-    fn refresh(&mut self, path: &Path, buf: &mut Vec<u8>) -> io::Result<bool> {
+    fn refresh(
+        &mut self,
+        path: &Path,
+        budget: &mut ReadBudget,
+        buf: &mut Vec<u8>,
+    ) -> io::Result<bool> {
         let stamp = harness::stamp(path)?;
         if self.caught_up && Some(stamp) == self.stamp {
             return Ok(false);
@@ -337,11 +432,24 @@ impl Followed {
         if !self.stamp.is_none_or(only_appended) {
             *self = Self::from_top(path);
         }
+        let was_caught_up = self.caught_up;
         self.stamp = Some(stamp);
-        let parse = &mut self.parse;
-        self.tail.read_lines(buf, |line| parse.feed(line))?;
-        self.caught_up = !self.tail.capped();
-        Ok(true)
+        self.caught_up = false;
+        let mut read = false;
+        while budget.is_left() {
+            budget.started.get_or_insert_with(Instant::now);
+            let start = self.tail.offset();
+            let parse = &mut self.parse;
+            let lines = self.tail.read_lines(buf, |line| parse.feed(line))?;
+            let passed = self.tail.offset().saturating_sub(start);
+            budget.spend(passed, self.tail.capped());
+            read |= lines > 0 || self.tail.capped();
+            if !self.tail.behind() || (lines == 0 && !self.tail.capped()) {
+                self.caught_up = true;
+                break;
+            }
+        }
+        Ok(was_caught_up || self.caught_up || read)
     }
 }
 

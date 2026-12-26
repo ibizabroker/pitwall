@@ -1,10 +1,11 @@
-use std::fs::{self, File, FileTimes};
+use std::fs::{self, File, FileTimes, OpenOptions};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
 use pitwall_core::collector::{Ctx, Partial, Tail, TranscriptState};
 use pitwall_core::harness::Homes;
-use pitwall_core::harness::claude::ClaudeReader;
+use pitwall_core::harness::claude::{ClaudeReader, ReadLimits};
 use pitwall_core::snapshot::Harness;
 use pitwall_core::units::UnixMillis;
 use pitwall_core::{Collector, DaemonSettings};
@@ -12,7 +13,19 @@ use pitwall_core::{Collector, DaemonSettings};
 const PROMPT: &str = r#"{"type":"user","timestamp":"2026-01-05T09:00:00Z","cwd":"/work/app","message":{"content":"go"}}"#;
 
 fn reader() -> ClaudeReader {
-    ClaudeReader::new(&DaemonSettings::default(), Homes::default())
+    ClaudeReader::new(&DaemonSettings::default(), Homes::default()).with_limits(limits(
+        0,
+        16,
+        Duration::MAX,
+    ))
+}
+
+fn limits(at_least_mib: u64, at_most_mib: u64, time: Duration) -> ReadLimits {
+    ReadLimits {
+        at_least: at_least_mib << 20,
+        at_most: at_most_mib << 20,
+        time,
+    }
 }
 
 struct Account {
@@ -90,6 +103,11 @@ fn message(id: &str, stop: &str, input: u64, content: &str) -> String {
     format!(
         r#"{{"type":"assistant","message":{{"id":"{id}","model":"model-{id}","stop_reason":"{stop}","content":[{content}],"usage":{{"input_tokens":{input}}}}}}}"#
     )
+}
+
+fn append(path: &Path, line: &str) {
+    let mut file = OpenOptions::new().append(true).open(path).unwrap();
+    writeln!(file, "{line}").unwrap();
 }
 
 fn call(id: &str) -> String {
@@ -194,4 +212,101 @@ fn a_session_counts_its_subagents_of_any_age() {
 
     account.sample_until_read("mine");
     assert_eq!(account.row("mine").tokens.input, 11);
+}
+
+#[test]
+fn many_finished_sessions_with_much_to_add_are_spread_over_samples() {
+    let mut account = Account::new();
+    let ids: Vec<String> = (0..12).map(|n| format!("s{n}")).collect();
+    for id in &ids {
+        account.write(id, &[message("a", "end_turn", 1, "")]);
+    }
+    for id in &ids {
+        account.sample_until_read(id);
+    }
+
+    for id in &ids {
+        append(&account.path(id), &result("t", 5 << 20));
+        append(&account.path(id), &message("b", "end_turn", 10, ""));
+    }
+    account.sample();
+    let reading = |account: &Account| ids.iter().filter(|id| account.row(id).reading).count();
+    assert!(reading(&account) >= 4, "one sample read nearly all 60 MiB");
+    for id in &ids {
+        account.sample_until_read(id);
+        assert_eq!(account.row(id).tokens.input, 11);
+    }
+}
+
+#[test]
+fn a_sample_reads_less_while_a_viewer_waits_for_the_first_snapshot() {
+    let mut account = Account::new();
+    account.reader = ClaudeReader::new(&DaemonSettings::default(), Homes::default())
+        .with_limits(limits(64, 256, Duration::MAX));
+    account.write("s", &long_transcript(120));
+    let mut read_by_one_sample = |priming| {
+        let before = account.rows.first().map_or(0, |row| row.tokens.input);
+        account.reader.set_priming(priming);
+        account.sample();
+        account.row("s").tokens.input - before
+    };
+    assert!(read_by_one_sample(true) <= 32);
+    assert!(read_by_one_sample(false) >= 70);
+}
+
+#[test]
+fn accounts_share_what_one_sample_reads_and_finished_sessions_come_first() {
+    let (mut account, other) = (Account::new(), Account::new());
+    let done = other.write("done", &[message("a", "end_turn", 1, "")]);
+    account.sample_with(&[&other], UnixMillis::now());
+    append(&done, &message("b", "end_turn", 1, ""));
+    account.write("long", &long_transcript(40));
+    other.write("long2", &long_transcript(40));
+    account.sample_with(&[&other], UnixMillis::now());
+    assert_eq!(account.row("done").tokens.input, 2);
+    assert!(!account.row("done").reading);
+    let read = account.row("long").tokens.input + account.row("long2").tokens.input;
+    assert!((1..=16).contains(&read), "read {read} MiB");
+}
+
+#[test]
+fn a_slow_computer_reads_on_by_as_much_as_without_a_time_limit() {
+    let slow = ReadLimits {
+        time: Duration::ZERO,
+        ..ReadLimits::default()
+    };
+    for line_mib in [1, 9] {
+        let mut account = Account::new();
+        account.reader =
+            ClaudeReader::new(&DaemonSettings::default(), Homes::default()).with_limits(slow);
+        let mut lines = vec![PROMPT.to_owned()];
+        for turn in 0..108 / line_mib {
+            let id = format!("m{turn}");
+            lines.push(message(&id, "tool_use", 1, &call(&id)));
+            lines.push(result(&id, line_mib << 20));
+        }
+        account.write("s", &lines);
+        account.sample();
+        assert!(account.row("s").reading);
+        let read = account.row("s").tokens.input as usize * line_mib;
+        assert!(read >= 64, "read {read} MiB of {line_mib} MiB lines");
+    }
+}
+
+#[test]
+fn a_sample_out_of_time_stops_after_one_read_and_the_next_goes_on() {
+    let mut account = Account::new();
+    account.reader = ClaudeReader::new(&DaemonSettings::default(), Homes::default())
+        .with_limits(limits(0, 256, Duration::ZERO));
+    account.write("s", &long_transcript(40));
+    let mut read = 0;
+    for _ in 0..2 {
+        account.sample();
+        let row = account.row("s");
+        assert!(row.reading);
+        assert!((1..=16).contains(&(row.tokens.input - read)));
+        read = row.tokens.input;
+    }
+    account.sample_until_read("s");
+    assert_eq!(account.row("s").tokens.input, 40);
 }
