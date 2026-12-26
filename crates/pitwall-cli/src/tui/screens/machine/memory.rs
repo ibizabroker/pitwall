@@ -7,13 +7,13 @@ use super::super::words;
 use super::mix;
 use super::panel::{Need, Panels, Rows, SIDE_MIN, WHO, list, list_and_side, list_rows};
 use super::trend::Trend;
-use super::users::{Resource, most};
+use super::users::{Leftovers, Resource, most};
 use super::verdict::memory_level;
 use crate::tui::ui::text::width;
-use crate::tui::ui::{Fill, Surface, Tone, Ui, layout};
+use crate::tui::ui::{Fill, Kind, Surface, Tone, Ui, layout};
 
-const TREND_WIDTH: u16 = 25;
-const TREND_ROWS: u16 = 8;
+const FIX_WIDTH: u16 = 25;
+const FIX_ROWS: u16 = 8;
 const LEVEL_ROWS: u16 = 12;
 
 fn gigabytes(bytes: Bytes) -> f64 {
@@ -213,10 +213,49 @@ fn legend(ui: &mut Ui, area: Rect, parts: &[Part], total: Bytes) {
     }
 }
 
+fn fix_words(left: &Leftovers) -> (String, String) {
+    let count = left.count;
+    let what = if count == 1 { "leftover" } else { "leftovers" };
+    (
+        format!("Stop {} {what}", words::whole(count)),
+        format!("Free up {}", words::memory(left.memory)),
+    )
+}
+
+fn fix_sentence(ui: &mut Ui, at: Rect, left: &Leftovers, what: String) {
+    let from = format!("{what} from {}", left.from);
+    let fits = width(&from) <= at.width;
+    ui.text(at, if fits { &from } else { &what }, Tone::Mute);
+}
+
+fn fix_card(ui: &mut Ui, area: Rect, left: &Leftovers, urgent: bool) {
+    let inner = ui.card(area, Surface::Raised);
+    let title = if urgent {
+        "Quickest fix"
+    } else {
+        "Not needed any more?"
+    };
+    let (what, label) = fix_words(left);
+    ui.text(layout::row(inner, 0), title, Tone::Ink.bold());
+    fix_sentence(ui, layout::row(inner, 1), left, what);
+    let button = layout::left(layout::bottom(inner, 3).1, 30).0;
+    ui.button(button, &label, Kind::Main, left.ask.clone());
+}
+
+fn fix_line(ui: &mut Ui, area: Rect, left: &Leftovers) {
+    let (what, label) = fix_words(left);
+    let (text, button) = layout::right(area, width(&label) + 4);
+    ui.button(button, &label, Kind::Main, left.ask.clone());
+    let text = layout::right(text, 2).0;
+    let middle = layout::row(text, area.height / 2);
+    fix_sentence(ui, middle, left, what);
+}
+
 impl Panels<'_> {
     pub fn memory_need(&self, memory: &Memory, width: u16, lead: bool) -> Need {
         let inner = width.saturating_sub(4);
-        let short = 2 + 2 + legend_rows(inner, parts(memory).len());
+        let fix = if self.leftovers.is_some() { 4 } else { 0 };
+        let short = 2 + 2 + legend_rows(inner, parts(memory).len()) + fix;
         let users = list_rows(most(self.users, Resource::Memory).len());
         let full = short.max(2 + 1 + 1 + 2 + 3) + 1 + users;
         let least = match (lead, inner >= SIDE_MIN) {
@@ -266,16 +305,16 @@ impl Panels<'_> {
         memory_bar(ui, bar, &parts, memory.total);
         let legend_at = rows.take(legend_rows(area.width.saturating_sub(4), parts.len()));
         legend(ui, legend_at, &parts, memory.total);
-        let side = wide && rows.left() > TREND_ROWS;
+        let side = wide && rows.left() > FIX_ROWS;
         if side {
             ui.rule(rows.take(1));
-            if rows.left() > TREND_ROWS + 4 {
+            if rows.left() > FIX_ROWS + 4 {
                 rows.take(1);
             }
             let column = if area.width >= 110 {
                 area.width / 3
             } else {
-                TREND_WIDTH
+                FIX_WIDTH
             };
             list_and_side(
                 ui,
@@ -283,12 +322,22 @@ impl Panels<'_> {
                 column,
                 |ui, at| list(ui, at, self, Resource::Memory, WHO),
                 |ui, at| {
-                    if at.height >= 7 {
-                        self.memory_trend(ui, layout::top(at, LEVEL_ROWS).0, memory);
+                    let mut at = Rows(at);
+                    if let Some(left) = self.leftovers {
+                        fix_card(ui, at.take(FIX_ROWS), left, urgent);
+                        at.take(1);
+                    }
+                    if at.left() >= 7 {
+                        self.memory_trend(ui, layout::top(at.0, LEVEL_ROWS).0, memory);
                     }
                 },
             );
             return;
+        }
+        if let Some(left) = self.leftovers {
+            rows.take(u16::from(rows.left() > 1));
+            let tall = if rows.left() >= 3 { 3 } else { 1 };
+            fix_line(ui, rows.take(tall), left);
         }
         if rows.left() >= 4 {
             rows.take(1);

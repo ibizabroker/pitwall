@@ -6,7 +6,7 @@ use pitwall_core::snapshot::{Os, ProcKey, Process, Session, SessionState, Snapsh
 use pitwall_core::units::{Bytes, Cores};
 
 use super::super::{View, World, words};
-use crate::tui::actions::Action;
+use crate::tui::actions::{self, Action};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Resource {
@@ -18,6 +18,7 @@ pub struct User {
     pub name: String,
     pub kind: String,
     pub open: Action,
+    pub leftover: bool,
     cpu: Cores,
     memory: Bytes,
 }
@@ -43,6 +44,37 @@ impl User {
     }
 }
 
+pub struct Leftovers {
+    pub ask: Action,
+    pub count: usize,
+    pub memory: Bytes,
+    pub from: String,
+    keys: Vec<ProcKey>,
+}
+
+pub fn leftovers(world: &World) -> Option<Leftovers> {
+    let snapshot = world.snapshot;
+    let roots: Vec<ProcKey> = snapshot.orphans().iter().map(|p| p.key).collect();
+    let plan = actions::plan(world.me, snapshot, &roots).filter(|plan| !plan.live_agent())?;
+    let keys = plan.keys();
+    let left_some =
+        |s: &&Session| is_ended(s) && s.descendants.iter().any(|key| keys.contains(key));
+    let sessions = snapshot.sessions.iter().filter(left_some);
+    let mut projects: Vec<String> = sessions.map(words::session_name).collect();
+    projects.sort();
+    projects.dedup();
+    Some(Leftovers {
+        ask: Action::AskStop(roots),
+        count: keys.len(),
+        memory: plan.frees(),
+        from: match &projects[..] {
+            [only] => only.clone(),
+            many => format!("{} projects", many.len()),
+        },
+        keys,
+    })
+}
+
 pub fn is_ended(session: &Session) -> bool {
     matches!(session.state, SessionState::Ended { .. })
 }
@@ -61,6 +93,7 @@ fn session_kind(session: &Session, world: &World) -> String {
 #[derive(PartialEq, Eq, Hash)]
 enum Group {
     Session(ProcKey),
+    Leftovers,
     App(String),
 }
 
@@ -108,19 +141,21 @@ fn named(process: &Process, os: Os, hash: u64) -> Named {
     }
 }
 
-pub fn users(world: &World, names: &mut Names) -> Vec<User> {
+pub fn users(world: &World, leftovers: Option<&Leftovers>, names: &mut Names) -> Vec<User> {
     let snapshot = world.snapshot;
     let mut owner = HashMap::new();
     for session in snapshot.sessions.iter().filter(|s| !is_ended(s)) {
         owner.insert(session.agent, session);
         owner.extend(session.descendants.iter().map(|key| (*key, session)));
     }
+    let left = leftovers.map_or(&[][..], |left| &left.keys);
     let mut found: HashMap<Group, User> = HashMap::new();
     for process in &snapshot.processes.rows {
         let new = |name, kind: &str, open| User {
             name,
             kind: kind.to_string(),
             open,
+            leftover: false,
             cpu: Cores(0.0),
             memory: Bytes(0),
         };
@@ -135,6 +170,11 @@ pub fn users(world: &World, names: &mut Names) -> Vec<User> {
                         Action::Go(View::Agents),
                     )
                 })
+        } else if let Some(left) = leftovers.filter(|_| left.contains(&process.key)) {
+            found.entry(Group::Leftovers).or_insert_with(|| User {
+                leftover: true,
+                ..new("Leftovers".into(), &left.from, left.ask.clone())
+            })
         } else {
             let Named { name, kind, .. } = names.of(process, snapshot.host.os);
             let user = found

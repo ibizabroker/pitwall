@@ -2,7 +2,8 @@ use std::sync::Arc;
 
 use pitwall_core::Snapshot;
 use pitwall_core::snapshot::{
-    CoreClass, CoreClassUsage, MemoryPressure, PressureLevel, ProcKey, ProcScope, Process, System,
+    CoreClass, CoreClassUsage, MemoryPressure, PressureLevel, ProcKey, ProcScope, Process,
+    SessionState, System,
 };
 use pitwall_core::units::{Bytes, Celsius, Cores, Percent, Pid, UnixMillis};
 use ratatui::layout::Rect;
@@ -51,6 +52,11 @@ fn heat(snapshot: &mut Snapshot, degrees: f32) {
 
 fn busy(snapshot: &mut Snapshot, percent: f32) {
     snapshot.system.cpu.as_mut().unwrap().usage = Percent::new(percent);
+}
+
+fn without_leftovers(snapshot: &mut Snapshot) {
+    Arc::make_mut(&mut snapshot.sessions)
+        .retain(|session| !matches!(session.state, SessionState::Ended { .. }));
 }
 
 fn view(snapshot: &Snapshot, width: u16, height: u16) -> Bench {
@@ -186,6 +192,27 @@ fn a_row_opens_the_agents_or_the_processes() {
         line.unwrap().contains("1.5 GB"),
         "the app and its helpers together"
     );
+}
+
+#[test]
+fn freeing_memory_is_offered_only_when_something_was_left_behind() {
+    let mut mac = calm();
+    let leftover = mac.orphans()[0].key;
+    for (width, height) in [(208, 72), (132, 40), (100, 30), (80, 24)] {
+        let screen = view(&mac, width, height);
+        let ask = Some(Action::AskStop(vec![leftover]));
+        assert_eq!(click(&screen, "Free up 200 MB"), ask, "at {width}x{height}");
+        let seen = screen
+            .lines()
+            .iter()
+            .position(|line| line.contains("Free up"));
+        assert!(
+            seen.unwrap() < usize::from(height) - 3,
+            "in sight at {width}x{height}"
+        );
+    }
+    without_leftovers(&mut mac);
+    assert!(!view(&mac, 132, 40).text().contains("Free up"));
 }
 
 #[test]
@@ -327,7 +354,7 @@ fn a_process_that_becomes_another_program_gets_its_new_name() {
             config: &config,
             me: 501,
         };
-        let users = users::users(&world, &mut names);
+        let users = users::users(&world, None, &mut names);
         users.into_iter().map(|user| user.name).collect()
     };
     let mut mac = calm();
@@ -376,6 +403,52 @@ fn full_memory_is_a_problem_even_when_the_system_does_not_judge_it() {
     memory.pressure = MemoryPressure::Unknown;
     memory.used = Bytes(memory.total.0 / 100 * 99);
     assert_eq!(title(&linux), "Memory is almost full");
+}
+
+#[test]
+fn freeing_memory_counts_all_that_stops_with_a_leftover() {
+    let mut mac = calm();
+    let leftover = mac.orphans()[0].key;
+    let mut child = process(9200, "node", 0.0, 100);
+    (child.ppid, child.key.start) = (leftover.pid, leftover.start + 1);
+    mac.processes.rows.push(child);
+    mac.processes.rows.sort_by_key(|row| row.key);
+    let screen = view(&mac, 208, 72);
+    assert!(screen.text().contains("Stop 2 leftovers"));
+    let ask = Some(Action::AskStop(vec![leftover]));
+    assert_eq!(click(&screen, "Free up 300 MB"), ask);
+    assert_eq!(click(&screen, "Leftovers "), ask, "the row asks the same");
+}
+
+#[test]
+fn freeing_memory_is_not_offered_when_it_would_stop_an_agent_or_nothing() {
+    let mut mac = calm();
+    let leftover = mac.orphans()[0].key;
+    let agent = mac.sessions[0].agent;
+    let rows = &mut mac.processes.rows;
+    let running = rows.iter_mut().find(|row| row.key == agent).unwrap();
+    let before = running.ppid;
+    running.ppid = leftover.pid;
+    assert!(agent.start >= leftover.start, "a child starts later");
+    assert!(!view(&mac, 132, 40).text().contains("Free up"));
+    let rows = &mut mac.processes.rows;
+    rows.iter_mut().find(|row| row.key == agent).unwrap().ppid = before;
+    let theirs = rows.iter_mut().find(|row| row.key == leftover).unwrap();
+    theirs.uid = 0;
+    assert!(!view(&mac, 132, 40).text().contains("Free up"));
+}
+
+#[test]
+fn a_leftover_that_keeps_the_processor_busy_is_not_behind_see_it() {
+    let mut mac = calm();
+    let leftover = mac.orphans()[0].key;
+    let rows = &mut mac.processes.rows;
+    rows.iter_mut().find(|row| row.key == leftover).unwrap().cpu = Cores(9.0);
+    let screen = view(&mac, 132, 40);
+    assert!(screen.text().contains("Leftovers are using the most"));
+    assert!(!screen.text().contains("See it"));
+    let ask = Some(Action::AskStop(vec![leftover]));
+    assert_eq!(click(&screen, "Stop them"), ask);
 }
 
 #[test]

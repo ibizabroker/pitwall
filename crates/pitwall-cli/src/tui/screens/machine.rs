@@ -121,10 +121,12 @@ impl Subject {
 pub fn draw(ui: &mut Ui, area: Rect, state: &State, world: &World) {
     let system = &world.snapshot.system;
     let (body, Verdict { trouble, tone, .. }) = headline(ui, area, world);
-    let users = users::users(world, &mut state.names.borrow_mut());
+    let leftovers = users::leftovers(world);
+    let users = users::users(world, leftovers.as_ref(), &mut state.names.borrow_mut());
     let panels = Panels {
         world,
         users: &users,
+        leftovers: leftovers.as_ref(),
     };
     let mut subjects = vec![Subject::Memory, Subject::Processor];
     if let Some(trouble) = trouble {

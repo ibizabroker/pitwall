@@ -116,7 +116,11 @@ impl Panels<'_> {
         let Some(first) = most.first().filter(|_| everything) else {
             return;
         };
-        let (says, label) = (" is using the most", "See it");
+        let (says, label) = if first.leftover {
+            (" are using the most", "Stop them")
+        } else {
+            (" is using the most", "See it")
+        };
         let (text_at, _) = layout::right(line, width(label) + 2);
         let name = text::fit(&first.name, text_at.width.saturating_sub(width(says)));
         let text = format!("{name}{says}");
