@@ -1,3 +1,4 @@
+use std::cmp::{Ordering, Reverse};
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use pitwall_core::names::{self, ProcessKind, ProcessLabel};
@@ -29,6 +30,30 @@ pub enum By {
     Disk,
     Started,
     Pid,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Sort {
+    pub by: By,
+    pub ascending: bool,
+}
+
+impl Sort {
+    pub fn first(by: By) -> Self {
+        let ascending = matches!(by, By::Name | By::Owner | By::Port | By::Pid);
+        Self { by, ascending }
+    }
+
+    pub fn press(self, by: By) -> Self {
+        if self.by == by {
+            Self {
+                ascending: !self.ascending,
+                ..self
+            }
+        } else {
+            Self::first(by)
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -136,13 +161,6 @@ pub struct Entry<'t, 'a> {
     pub started: UnixMillis,
 }
 
-fn disk(process: &Process) -> Option<u64> {
-    match (process.disk_read, process.disk_write) {
-        (None, None) => None,
-        (read, write) => Some(read.map_or(0, |r| r.0) + write.map_or(0, |w| w.0)),
-    }
-}
-
 impl<'t, 'a> Entry<'t, 'a> {
     fn new(id: RowId, mut items: Vec<&'t Item<'a>>) -> Self {
         items.sort_by_key(|item| (item.process.started_at, item.process.key));
@@ -192,11 +210,66 @@ impl<'t, 'a> Entry<'t, 'a> {
             .iter()
             .find_map(|item| item.ports.first().copied())
     }
+
+    fn rank(&self, by: By) -> Rank {
+        let number = |value: f64| Rank::Number(value);
+        match by {
+            By::Name => Rank::Text(format!(
+                "{} {}",
+                self.name().to_lowercase(),
+                self.detail().unwrap_or_default()
+            )),
+            By::Owner => Rank::Text(self.lead().owner.text().to_lowercase()),
+            By::Processor => number(f64::from(self.cpu.0)),
+            By::Memory => number(self.mem.0 as f64),
+            By::Port => self
+                .port()
+                .map_or(Rank::Missing, |p| number(f64::from(p.port))),
+            By::Power => self.power.map_or(Rank::Missing, |w| number(f64::from(w.0))),
+            By::Disk => self.disk.map_or(Rank::Missing, |d| number(d.0 as f64)),
+            By::Started => number(self.started.0 as f64),
+            By::Pid => number(f64::from(self.lead().process.key.pid.0)),
+        }
+    }
 }
 
-fn by_processor<'t, 'a>(mut entries: Vec<Entry<'t, 'a>>) -> Vec<Entry<'t, 'a>> {
-    entries.sort_by(|a, b| b.cpu.0.total_cmp(&a.cpu.0).then_with(|| a.id.cmp(&b.id)));
-    entries
+fn disk(process: &Process) -> Option<u64> {
+    match (process.disk_read, process.disk_write) {
+        (None, None) => None,
+        (read, write) => Some(read.map_or(0, |r| r.0) + write.map_or(0, |w| w.0)),
+    }
+}
+
+enum Rank {
+    Text(String),
+    Number(f64),
+    Missing,
+}
+
+impl Rank {
+    fn compare(&self, other: &Self, ascending: bool) -> Ordering {
+        let order = match (self, other) {
+            (Self::Text(a), Self::Text(b)) => a.cmp(b),
+            (Self::Number(a), Self::Number(b)) => a.total_cmp(b),
+            (Self::Missing, Self::Missing) => return Ordering::Equal,
+            (Self::Missing, _) => return Ordering::Greater,
+            (_, Self::Missing) => return Ordering::Less,
+            _ => return Ordering::Equal,
+        };
+        if ascending { order } else { order.reverse() }
+    }
+}
+
+pub fn sorted<'t, 'a>(entries: Vec<Entry<'t, 'a>>, sort: Sort) -> Vec<Entry<'t, 'a>> {
+    let mut ranked: Vec<(Rank, Entry)> = entries
+        .into_iter()
+        .map(|entry| (entry.rank(sort.by), entry))
+        .collect();
+    ranked.sort_by(|(a, left), (b, right)| {
+        let order = a.compare(b, sort.ascending);
+        order.then_with(|| left.id.cmp(&right.id))
+    });
+    ranked.into_iter().map(|(_, entry)| entry).collect()
 }
 
 pub fn group<'t, 'a>(items: &'t [Item<'a>]) -> Vec<Entry<'t, 'a>> {
@@ -212,8 +285,15 @@ pub fn group<'t, 'a>(items: &'t [Item<'a>]) -> Vec<Entry<'t, 'a>> {
         };
         groups.entry(id).or_default().push(item);
     }
-    let groups = groups.into_iter();
-    by_processor(groups.map(|(id, items)| Entry::new(id, items)).collect())
+    groups
+        .into_iter()
+        .map(|(id, items)| Entry::new(id, items))
+        .collect()
+}
+
+pub struct Query<'q> {
+    pub sort: Sort,
+    pub open: &'q BTreeSet<RowId>,
 }
 
 pub struct Line<'t, 'a> {
@@ -222,12 +302,13 @@ pub struct Line<'t, 'a> {
     pub open: bool,
 }
 
-pub fn lines<'t, 'a>(entries: Vec<Entry<'t, 'a>>, unfolded: &BTreeSet<RowId>) -> Vec<Line<'t, 'a>> {
+pub fn lines<'t, 'a>(entries: Vec<Entry<'t, 'a>>, query: &Query) -> Vec<Line<'t, 'a>> {
     let mut lines = Vec::new();
     for entry in entries {
-        let open = entry.is_app() && unfolded.contains(&entry.id);
+        let open = entry.is_app() && query.open.contains(&entry.id);
         let inside = if open {
-            by_processor(entry.items.iter().copied().map(Entry::one).collect())
+            let ones = entry.items.iter().copied().map(Entry::one).collect();
+            sorted(ones, query.sort)
         } else {
             Vec::new()
         };
@@ -243,4 +324,18 @@ pub fn lines<'t, 'a>(entries: Vec<Entry<'t, 'a>>, unfolded: &BTreeSet<RowId>) ->
         }));
     }
     lines
+}
+
+pub fn most<'e, 't, 'a>(
+    entries: &'e [Entry<'t, 'a>],
+    by: By,
+    count: usize,
+) -> Vec<&'e Entry<'t, 'a>> {
+    let mut top: Vec<&Entry> = entries.iter().collect();
+    match by {
+        By::Memory => top.sort_by_key(|entry| Reverse(entry.mem)),
+        _ => top.sort_by(|a, b| b.cpu.0.total_cmp(&a.cpu.0)),
+    }
+    top.truncate(count);
+    top
 }

@@ -1,11 +1,11 @@
 use pitwall_core::units::{BytesPerSec, UnixMillis};
 use ratatui::layout::Rect;
 
-use super::rows::{self, By, Entry, Line, Owner, RowId};
+use super::rows::{self, By, Entry, Line, Owner, RowId, Sort};
 use super::{Msg, State, act, measures_power};
 use crate::tui::actions::Action;
 use crate::tui::screens::{World, words};
-use crate::tui::ui::{Fill, Slim, Surface, Tone, Ui, layout};
+use crate::tui::ui::{Fill, Slim, Surface, Tone, Ui, layout, text};
 
 const LIST: &str = "processes";
 const GAP: u16 = 2;
@@ -113,7 +113,7 @@ impl View<'_, '_, '_> {
             .iter()
             .map(|entry| entry.cpu.0)
             .fold(tenth, f32::max);
-        let lines = rows::lines(entries, &state.open);
+        let lines = rows::lines(entries, &state.query(world));
 
         let pitch = if roomy { 2 } else { 1 };
         let rows = u16::try_from(lines.len().max(1)).unwrap_or(u16::MAX);
@@ -121,8 +121,9 @@ impl View<'_, '_, '_> {
         let inner = ui.card(layout::top(area, height).0, Surface::Card);
         let (head, body) = layout::top(inner, 2);
         let columns = columns(frame(head).width, measures_power(world));
+        let sort = state.sort(world);
         for column in &columns {
-            heading(ui, column.in_row(frame(layout::row(head, 0))), column);
+            heading(ui, column.in_row(frame(layout::row(head, 0))), column, sort);
         }
         ui.rule(layout::right(layout::row(head, 1), 1).0);
         if lines.is_empty() {
@@ -205,12 +206,28 @@ fn halves(ui: &mut Ui, line: Rect, upper: Fill, lower: Fill) {
     }
 }
 
-fn heading(ui: &mut Ui, area: Rect, column: &Column) {
-    if column.is_text() {
-        ui.text(area, column.title, Tone::Mute);
+fn heading(ui: &mut Ui, area: Rect, column: &Column, sort: Sort) {
+    let action = act(Msg::Sort(column.by));
+    let on = sort.by == column.by;
+    let arrow = match (on, sort.ascending) {
+        (false, _) => "",
+        (true, true) => " ▲",
+        (true, false) => " ▼",
+    };
+    let label = format!("{}{arrow}", column.title);
+    let pen = if on || ui.touch(&action).hover {
+        Tone::Ink.bold()
     } else {
-        ui.right(area, column.title, Tone::Mute);
-    }
+        Tone::Mute.into()
+    };
+    let width = text::width(&label);
+    let at = if column.is_text() {
+        layout::left(area, width).0
+    } else {
+        layout::right(area, width).1
+    };
+    ui.text(at, &label, pen);
+    ui.target(area, action);
 }
 
 #[derive(Clone, Copy, PartialEq)]
