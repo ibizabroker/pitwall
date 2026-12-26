@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
+<rect width="512" height="512" rx="112" fill="#0e1a16"/>
+<g transform="translate(256 256) rotate(-14) scale(0.92) translate(-252.66 -248.18)">
+<path fill="#f4d35e" fill-rule="evenodd" d="M256 122L322 122C358 122 372 110 406 110C450 110 474 152 474 208C474 276 456 340 430 372C411 395 383 398 359 391C339 385 322 380 296 380L256 380L216 380C190 380 173 385 153 391C129 398 101 395 82 372C56 340 38 276 38 208C38 152 62 110 106 110C140 110 154 122 190 122L256 122ZM386 210C386 178 430 178 430 214C430 254 421 291 407 322C396 345 364 335 371 309C377 287 386 258 386 210ZM126 210C126 178 82 178 82 214C82 254 91 291 105 322C116 345 148 335 141 309C135 287 126 258 126 210Z"/>
+<rect x="156" y="142" width="32" height="32" rx="16" fill="#0e1a16"/>
+<rect x="198" y="142" width="32" height="32" rx="16" fill="#0e1a16"/>
+<rect x="240" y="142" width="32" height="32" rx="16" fill="#0e1a16"/>
+<rect x="282" y="142" width="32" height="32" rx="16" fill="#0e1a16"/>
+<rect x="324" y="142" width="32" height="32" rx="16" fill="#0e1a16"/>
+<rect x="156" y="190" width="200" height="132" rx="30" fill="#0e1a16"/>
+<rect x="176" y="208" width="160" height="40" rx="20" fill="#2a4438"/>
+<rect x="176" y="208" width="120" height="40" rx="20" fill="#86d9ab"/>
+<rect x="176" y="264" width="160" height="40" rx="20" fill="#2a4438"/>
+<rect x="176" y="264" width="72" height="40" rx="20" fill="#f4d35e"/>
+</g>
+</svg>

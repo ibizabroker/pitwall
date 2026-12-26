@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>pitwall: watch your machine like a race engineer</title>
+  <meta name="description" content="See your programs, memory, heat and ports, what coding agents left running, and the agents themselves. Manage everything through pitwall. It runs on macOS, and on Linux as an experiment.">
+  <meta property="og:title" content="pitwall: watch your machine like a race engineer">
+  <meta property="og:description" content="See your programs, memory, heat and ports, what coding agents left running, and the agents themselves. Manage everything through pitwall.">
+  <meta property="og:url" content="https://ibizabroker.github.io/pitwall/">
+  <meta property="og:type" content="website">
+  <meta name="theme-color" content="#86d9ab">
+  <link rel="icon" href="pitwall-small.svg" type="image/svg+xml">
+  <link rel="preload" href="fonts/archivo.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="preload" href="fonts/jetbrains-mono.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="stylesheet" href="css/base.css">
+  <link rel="stylesheet" href="css/track.css">
+  <link rel="stylesheet" href="css/app.css">
+  <link rel="stylesheet" href="css/screens.css">
+  <link rel="stylesheet" href="css/dialog.css">
+  <script type="module" src="js/main.js"></script>
+</head>
+<body>
+  <main>
+    <div id="track"></div>
+    <div id="strip"></div>
+    <div id="app-root" class="page"></div>
+    <noscript><p class="page">This page is an interactive demo, so it needs JavaScript. You can still read about pitwall on GitHub.</p></noscript>
+  </main>
+  <footer class="page foot">
+    <p>pitwall is free, for macOS. Linux support is experimental. This demo uses made-up data.</p>
+    <a class="foot-link" href="https://github.com/ibizabroker/pitwall">See it on GitHub</a>
+  </footer>
+  <div id="dialog"></div>
+</body>
+</html>
