@@ -6,6 +6,7 @@ pub mod net;
 mod nvml;
 pub mod procs;
 pub mod sensors;
+pub mod sockets;
 
 use crate::collector::Collector;
 use crate::settings::DaemonSettings;
@@ -19,5 +20,6 @@ pub fn collectors(settings: &DaemonSettings) -> Vec<Box<dyn Collector>> {
         Box::new(sensors::SensorsCollector::new(settings)),
         Box::new(nvml::NvmlCollector::new(settings)),
         Box::new(procs::ProcsCollector::new(settings)),
+        Box::new(sockets::SocketsCollector::new(settings)),
     ]
 }
