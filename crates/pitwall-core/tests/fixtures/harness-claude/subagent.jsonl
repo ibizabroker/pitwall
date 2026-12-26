@@ -1,0 +1,2 @@
+{"type":"user","sessionId":"11111111-2222-4333-8444-555555555555","agentId":"a1","isSidechain":true,"timestamp":"2025-12-20T10:01:00.000Z","message":{"role":"user","content":"search the repo"}}
+{"type":"assistant","sessionId":"11111111-2222-4333-8444-555555555555","agentId":"a1","isSidechain":true,"timestamp":"2025-12-20T10:01:02.000Z","message":{"id":"msg_s1","model":"claude-haiku-5-5","stop_reason":"end_turn","content":[{"type":"text","text":"done"}],"usage":{"input_tokens":100,"output_tokens":50,"cache_read_input_tokens":0,"cache_creation_input_tokens":2000}}}
