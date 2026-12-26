@@ -1,11 +1,12 @@
 use std::fs::{self, File, FileTimes, OpenOptions};
 use std::io::Write;
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
 use pitwall_core::collector::{Ctx, Partial, Tail, TranscriptClaim, TranscriptState};
 use pitwall_core::harness::Homes;
-use pitwall_core::harness::claude::{ClaudeReader, ReadLimits};
+use pitwall_core::harness::claude::{ClaudeReader, ReadLimits, SavedReads};
 use pitwall_core::snapshot::Harness;
 use pitwall_core::units::{UnixMillis, Usd};
 use pitwall_core::{Collector, DaemonSettings};
@@ -13,8 +14,8 @@ use pitwall_core::{Collector, DaemonSettings};
 const PROMPT: &str = r#"{"type":"user","timestamp":"2026-01-05T09:00:00Z","cwd":"/work/app","message":{"content":"go"}}"#;
 const TURN_END: &str = r#"{"type":"system","subtype":"turn_duration"}"#;
 
-fn reader() -> ClaudeReader {
-    ClaudeReader::new(&DaemonSettings::default(), Homes::default()).with_limits(limits(
+fn reader(saved: SavedReads) -> ClaudeReader {
+    ClaudeReader::resume(&DaemonSettings::default(), Homes::default(), saved).with_limits(limits(
         0,
         16,
         Duration::MAX,
@@ -46,10 +47,31 @@ impl Account {
         Self {
             _tmp: tmp,
             dir,
-            reader: reader(),
+            reader: reader(SavedReads::default()),
             rows: Vec::new(),
             claims: Vec::new(),
         }
+    }
+
+    fn start(&mut self) {
+        let state = self.state_dir();
+        if !state.exists() {
+            fs::DirBuilder::new().mode(0o700).create(&state).unwrap();
+        }
+        self.reader = reader(SavedReads::open(&state));
+    }
+
+    fn stop(&mut self) {
+        self.reader = reader(SavedReads::default());
+    }
+
+    fn restart(&mut self) {
+        self.stop();
+        self.start();
+    }
+
+    fn state_dir(&self) -> PathBuf {
+        self.dir.with_file_name("state")
     }
 
     fn path(&self, id: &str) -> PathBuf {
@@ -440,6 +462,24 @@ fn a_session_counts_its_subagents_of_any_age() {
 }
 
 #[test]
+fn final_totals_stay_final_when_a_restart_meets_new_lines() {
+    let mut account = Account::new();
+    account.start();
+    let path = account.write("done", &[message("a", "end_turn", 1, "")]);
+    account.sample_until_read("done");
+    account.stop();
+
+    append(&path, &message("b", "end_turn", 10, ""));
+    set_age(&path, 1);
+    account.write("long", &long_transcript(40));
+    account.start();
+    account.sample();
+    assert!(account.row("long").reading, "the long one used the budget");
+    assert!(!account.row("done").reading);
+    assert_eq!(account.row("done").tokens.input, 11);
+}
+
+#[test]
 fn many_finished_sessions_with_much_to_add_are_spread_over_samples() {
     let mut account = Account::new();
     let ids: Vec<String> = (0..12).map(|n| format!("s{n}")).collect();
@@ -534,4 +574,128 @@ fn a_sample_out_of_time_stops_after_one_read_and_the_next_goes_on() {
     }
     account.sample_until_read("s");
     assert_eq!(account.row("s").tokens.input, 40);
+}
+
+#[test]
+fn a_restart_goes_on_from_the_saved_place() {
+    let mut account = Account::new();
+    account.restart();
+    let path = account.write("s", &long_transcript(40));
+    account.sample();
+    assert!(account.row("s").reading, "one sample cannot read it all");
+    account.sample_until_read("s");
+    assert_eq!(account.row("s").tokens.input, 40);
+
+    append(&path, &message("m39", "end_turn", 5, ""));
+    append(&path, &message("new", "end_turn", 7, ""));
+    account.restart();
+    account.sample();
+    let row = account.row("s");
+    assert!(!row.reading, "only the new lines were left to read");
+    assert_eq!(row.tokens.input, 39 + 5 + 7);
+    assert_eq!(row.tail, Tail::TurnEnded);
+}
+
+#[test]
+fn a_restart_keeps_what_was_used_today() {
+    let now = "2026-01-05T12:05:00Z";
+    let wall = UnixMillis(1_767_614_701_000);
+    let mut account = Account::new();
+    account.start();
+    let earlier = dated("old", "2026-01-02T12:00:00Z", 100);
+    let path = account.write("s", &[earlier, dated("a", now, 2), dated("b", now, 3)]);
+    account.sample_at(wall);
+
+    append(&path, &dated("b", now, 5));
+    append(&path, &dated("c", now, 7));
+    account.restart();
+    account.sample_at(wall);
+    let row = account.row("s");
+    assert_eq!(row.tokens.input, 100 + 2 + 5 + 7);
+    assert_eq!(row.today.as_ref().unwrap().tokens.input, 2 + 5 + 7);
+}
+
+#[test]
+fn a_restart_reads_a_file_that_is_not_the_saved_one_from_the_top() {
+    type Change = fn(&Path, String);
+    let changes: [(&str, Change); 3] = [
+        ("replaced", |path, text| {
+            let new = path.with_extension("new");
+            fs::write(&new, text + &"\n".repeat(200)).unwrap();
+            fs::rename(new, path).unwrap();
+        }),
+        ("rewritten", |path, text| {
+            fs::write(path, text + &"\n".repeat(200)).unwrap();
+        }),
+        ("truncated", |path, text| fs::write(path, text).unwrap()),
+    ];
+    for (name, change) in changes {
+        let mut account = Account::new();
+        account.restart();
+        let old = [PROMPT.to_owned(), message("old", "end_turn", 100_000, "")];
+        let path = account.write("s", &old);
+        account.sample_until_read("s");
+
+        change(&path, message("n", "end_turn", 3, "") + "\n");
+        account.restart();
+        account.sample_until_read("s");
+        assert_eq!(account.row("s").tokens.input, 3, "{name}");
+    }
+}
+
+#[test]
+fn a_file_rewritten_between_samples_is_read_from_the_top() {
+    let mut account = Account::new();
+    account.start();
+    let old = [PROMPT.to_owned(), message("old", "end_turn", 100_000, "")];
+    let path = account.write("s", &old);
+    account.sample_until_read("s");
+
+    fs::write(&path, message("n", "end_turn", 3, "") + &"\n".repeat(400)).unwrap();
+    account.sample_until_read("s");
+    assert_eq!(account.row("s").tokens.input, 3);
+    account.restart();
+    account.sample_until_read("s");
+    assert_eq!(account.row("s").tokens.input, 3);
+}
+
+#[test]
+fn saved_reads_are_private_and_hold_no_conversation() {
+    let mut account = Account::new();
+    account.restart();
+    let said = r#"{"type":"text","text":"SECRET answer"}"#;
+    let run = r#"{"type":"tool_use","id":"t","name":"Bash","input":{"command":"SECRET command"}}"#;
+    let lines = [
+        PROMPT.replace("go", "SECRET prompt"),
+        message("a", "tool_use", 9, &format!("{said},{run}")),
+        result("t", 1).replace(r#""x""#, r#""SECRET output""#),
+        message("b", "tool_use", 9, &run.replace(r#""t""#, r#""u""#)),
+    ];
+    assert!(lines.iter().all(|line| line.contains("SECRET")));
+    account.write("s", &lines);
+    account.sample_until_read("s");
+
+    account.stop();
+    let file = account.state_dir().join("transcripts.jsonl");
+    let saved = fs::read_to_string(&file).unwrap();
+    assert!(saved.contains("model-a"));
+    assert!(!saved.contains("SECRET"));
+    assert_eq!(file.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+}
+
+#[test]
+fn what_was_saved_by_other_rules_is_not_used() {
+    let mut account = Account::new();
+    account.restart();
+    account.write("s", &long_transcript(40));
+    account.sample_until_read("s");
+
+    account.stop();
+    let file = account.state_dir().join("transcripts.jsonl");
+    let saved = fs::read_to_string(&file).unwrap();
+    let (_, entries) = saved.split_once('\n').unwrap();
+    fs::write(&file, format!("rules 0123456789abcdef\n{entries}")).unwrap();
+    account.start();
+    account.sample();
+    assert!(account.row("s").reading);
 }

@@ -1,4 +1,4 @@
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::collector::{OwnCost, OwnToday};
 use crate::harness::day::RecentUsage;
@@ -6,7 +6,7 @@ use crate::harness::split::{ModelUse, Prompt, Split};
 use crate::snapshot::TokenTotals;
 use crate::units::{UnixMillis, Usd};
 
-#[derive(Clone, Debug, Default)]
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
 pub struct OwnTotal {
     marks: Vec<Mark>,
     since: Split,
@@ -16,7 +16,7 @@ pub struct OwnTotal {
     odd: bool,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Serialize, Deserialize, Clone, Copy, Debug)]
 struct Mark {
     usd: Usd,
     start: u64,

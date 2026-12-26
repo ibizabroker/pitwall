@@ -15,15 +15,21 @@ use std::sync::Arc;
 use std::time::UNIX_EPOCH;
 
 use memchr::memchr;
+use serde::{Deserialize, Serialize};
 
 use crate::collector::{AllowedEnv, Collector};
+use crate::harness::claude::SavedReads;
 use crate::settings::DaemonSettings;
 use crate::snapshot::{AccountId, Harness};
 use crate::units::UnixMillis;
 
-pub fn collectors(settings: &DaemonSettings) -> Vec<Box<dyn Collector>> {
+pub fn collectors(settings: &DaemonSettings, reads: SavedReads) -> Vec<Box<dyn Collector>> {
     vec![
-        Box::new(claude::ClaudeReader::new(settings, Homes::of_this_user())),
+        Box::new(claude::ClaudeReader::resume(
+            settings,
+            Homes::of_this_user(),
+            reads,
+        )),
         Box::new(codex::CodexReader::new(settings, Homes::of_this_user())),
         Box::new(opencode::OpenCodeReader::new(settings)),
     ]
@@ -322,7 +328,7 @@ fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
     era * 146_097 + day_of_era - 719_468
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FileStamp {
     pub dev: u64,
     pub inode: u64,
@@ -407,7 +413,7 @@ fn too_large(cap: u64) -> io::Error {
     )
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Place {
     offset: u64,
     hash: u64,
@@ -474,6 +480,17 @@ impl JsonlTail {
 
     pub fn offset(&self) -> u64 {
         self.offset
+    }
+
+    pub fn resume_at(path: impl Into<Arc<Path>>, place: Place) -> Self {
+        Self {
+            place: Some(place),
+            ..Self::resume(path, place.offset)
+        }
+    }
+
+    pub fn place(&self) -> Option<Place> {
+        self.place.filter(|_| !self.skipping)
     }
 
     pub fn still_fits(&self) -> bool {

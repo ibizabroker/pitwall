@@ -9,7 +9,8 @@ use std::time::{Duration, Instant};
 
 use crate::assemble::{Assembler, Published};
 use crate::collector::{Attention, CollectError, Collector, Ctx, Demand, Partial};
-use crate::history::{Past, Store};
+use crate::harness::claude::SavedReads;
+use crate::history::{self, Past, Store};
 use crate::platform;
 use crate::settings::DaemonSettings;
 use crate::snapshot::{Host, ProcScope, SelfCost, Snapshot};
@@ -81,7 +82,12 @@ pub struct Engine;
 
 impl Engine {
     pub fn start(settings: DaemonSettings, saved: Option<(Store, Past)>) -> EngineHandle {
-        let collectors = platform::collectors(&settings);
+        let reads = match &saved {
+            Some((store, _)) => SavedReads::open(store.dir()),
+            None => history::state_dir()
+                .map_or_else(Default::default, |dir| SavedReads::read_only(&dir)),
+        };
+        let collectors = platform::collectors(&settings, reads);
         let handle = Self::start_with(&settings, host::detect(), collectors, saved);
         let live = &handle.shared.settings;
         let blocking =

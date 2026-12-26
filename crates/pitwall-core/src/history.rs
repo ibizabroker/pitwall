@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions, TryLockError};
-use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
+use std::io::{self, BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::thread;
@@ -96,6 +96,10 @@ impl Store {
             eprintln!("pitwall: history: {err}");
         }
         Ok((store, past))
+    }
+
+    pub fn dir(&self) -> &Path {
+        &self.dir
     }
 
     pub fn record(
@@ -353,7 +357,7 @@ fn encode(records: &[Record]) -> io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
-fn private_dir(dir: &Path) -> io::Result<()> {
+pub(crate) fn private_dir(dir: &Path) -> io::Result<()> {
     daemon::ensure_private_dir(dir).map_err(|err| match err {
         DaemonError::Io(err) => err,
         _ => io::Error::new(
@@ -383,15 +387,23 @@ fn lock(dir: &Path) -> io::Result<File> {
     }
 }
 
-fn replace(path: &Path, bytes: &[u8]) -> io::Result<()> {
+pub(crate) fn replace(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    replace_with(path, |out| out.write_all(bytes))
+}
+
+pub(crate) fn replace_with(
+    path: &Path,
+    write: impl FnOnce(&mut BufWriter<File>) -> io::Result<()>,
+) -> io::Result<()> {
     let part = path.with_extension(format!("{}.part", std::process::id()));
     let written = private_file()
         .write(true)
         .truncate(true)
         .open(&part)
-        .and_then(|mut file| {
-            file.write_all(bytes)?;
-            file.sync_all()
+        .and_then(|file| {
+            let mut out = BufWriter::new(file);
+            write(&mut out)?;
+            out.into_inner()?.sync_all()
         })
         .and_then(|()| fs::rename(&part, path));
     if written.is_err() {

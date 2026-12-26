@@ -37,7 +37,7 @@ pub struct ModelUse {
     pub tokens: TokenTotals,
 }
 
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
 pub struct Split(Vec<ModelUse>);
 
 impl Split {
