@@ -76,6 +76,7 @@ name = "pitwall-core"
 version = "0.0.0"
 dependencies = [
  "libc",
+ "memchr",
  "serde",
  "serde_json",
  "tempfile",

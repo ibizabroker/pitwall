@@ -1,10 +1,26 @@
-use std::fs;
-use std::io::ErrorKind;
+use std::fs::{self, OpenOptions};
+use std::io::{ErrorKind, Write};
 use std::os::unix::fs::symlink;
+use std::path::Path;
 use std::process::Command;
 
-use pitwall_core::harness::{identify, read_capped, read_changed, stamp};
+use pitwall_core::harness::{JsonlTail, identify, read_capped, read_changed, stamp};
 use pitwall_core::snapshot::Harness;
+
+fn append(path: &Path, bytes: &str) {
+    let mut file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .unwrap();
+    file.write_all(bytes.as_bytes()).unwrap();
+}
+
+fn read(tail: &mut JsonlTail) -> std::io::Result<Vec<String>> {
+    let mut lines = Vec::new();
+    tail.read_lines(&mut Vec::new(), |line| lines.push(line.to_owned()))?;
+    Ok(lines)
+}
 
 #[test]
 fn read_capped_returns_the_bytes_under_the_cap() {
@@ -28,6 +44,7 @@ fn symlinks_and_non_files_are_refused() {
     assert!(read_capped(&link, 1024).is_err());
     assert!(stamp(&link).is_err());
     assert!(read_capped(dir.path(), 1024).is_err());
+    assert!(read(&mut JsonlTail::new(link)).is_err());
 
     let fifo = dir.path().join("fifo.json");
     let made = Command::new("mkfifo").arg(&fifo).status().unwrap();
@@ -50,6 +67,77 @@ fn read_changed_skips_a_file_with_the_same_stamp() {
     let (second, bytes) = read_changed(&path, 1024, Some(first)).unwrap().unwrap();
     assert_eq!(bytes, b"three");
     assert_ne!(second, first);
+}
+
+#[test]
+fn tail_returns_only_complete_new_lines() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("rollout.jsonl");
+    append(&path, "{\"n\":1}\n{\"n\":2}\r\n{\"n\":");
+    let mut tail = JsonlTail::new(path.clone());
+    assert_eq!(read(&mut tail).unwrap(), ["{\"n\":1}", "{\"n\":2}"]);
+    assert!(read(&mut tail).unwrap().is_empty());
+
+    append(&path, "3}\n\n{\"n\":4}\n");
+    assert_eq!(read(&mut tail).unwrap(), ["{\"n\":3}", "{\"n\":4}"]);
+    assert_eq!(tail.offset(), fs::metadata(&path).unwrap().len());
+    assert!(!tail.behind());
+}
+
+#[test]
+fn tail_starts_over_when_the_file_is_replaced_or_truncated() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("session.jsonl");
+    append(&path, "{\"old\":1}\n{\"old\":2}\n");
+    let mut tail = JsonlTail::new(path.clone());
+    assert_eq!(read(&mut tail).unwrap().len(), 2);
+
+    fs::write(&path, "{\"new\":1}\n").unwrap();
+    assert_eq!(read(&mut tail).unwrap(), ["{\"new\":1}"]);
+
+    let next = dir.path().join("next.jsonl");
+    append(&next, "{\"swapped\":1}\n{\"swapped\":2}\n");
+    fs::rename(&next, &path).unwrap();
+    assert_eq!(
+        read(&mut tail).unwrap(),
+        ["{\"swapped\":1}", "{\"swapped\":2}"]
+    );
+}
+
+#[test]
+fn tail_skips_a_line_longer_than_one_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("huge.jsonl");
+    let huge = "x".repeat(JsonlTail::MAX_READ as usize + 10);
+    append(&path, &format!("{huge}\n{{\"n\":1}}\n"));
+    let mut tail = JsonlTail::new(path);
+    let mut lines = Vec::new();
+    for _ in 0..4 {
+        lines.extend(read(&mut tail).unwrap());
+    }
+    assert_eq!(lines, ["{\"n\":1}"]);
+}
+
+#[test]
+fn tail_returns_lines_that_straddle_read_chunks_whole() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("long.jsonl");
+    let lines: Vec<String> = (0..24)
+        .map(|n| format!("{{\"n\":{n},\"pad\":\"{}\"}}", "p".repeat(n * 23_003)))
+        .collect();
+    append(&path, &(lines.join("\n") + "\n"));
+    let mut tail = JsonlTail::new(path.clone());
+    assert_eq!(read(&mut tail).unwrap(), lines);
+    assert_eq!(tail.offset(), fs::metadata(&path).unwrap().len());
+}
+
+#[test]
+fn a_line_that_is_not_utf8_is_returned_with_its_bad_bytes_replaced() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("session.jsonl");
+    fs::write(&path, b"caf\xc3\xa9\nbad \xff\xc3 end\nlast\n").unwrap();
+    let lines = read(&mut JsonlTail::new(&*path)).unwrap();
+    assert_eq!(lines, ["caf\u{e9}", "bad \u{fffd}\u{fffd} end", "last"]);
 }
 
 fn id(name: &str, argv: &[&str]) -> Option<Harness> {
