@@ -55,7 +55,7 @@ pub fn draw(ui: &mut Ui, area: Rect, state: &State, world: &World) {
     let picked = state.picked.as_ref();
     let shown = limits.iter().find(|limit| Some(&limit.key) == picked);
     let Some(shown) = shown.or(trouble).or(model::fullest(&limits)) else {
-        cards::nothing_yet(ui, body);
+        cards::nothing_yet(ui, body, world);
         return;
     };
     let others = limits.iter().filter(|limit| limit.key != shown.key);

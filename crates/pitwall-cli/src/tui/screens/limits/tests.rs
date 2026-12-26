@@ -1,9 +1,9 @@
-use pitwall_core::Snapshot;
 use pitwall_core::snapshot::{
-    Forecast, ForecastOutcome, LiveCheckState, Pace, Reading, ReadingSource, ResetTime, UsagePoint,
-    UsageWindow, WindowKind, WindowState,
+    Forecast, ForecastOutcome, LiveCheckError, LiveCheckState, Pace, Reading, ReadingSource,
+    ResetTime, UsagePoint, UsageWindow, WindowKind, WindowState,
 };
 use pitwall_core::units::{Percent, UnixMillis};
+use pitwall_core::{DaemonConfig, DaemonSettings, Snapshot};
 
 use super::*;
 use crate::config::Config;
@@ -280,6 +280,7 @@ fn renewed_and_old_readings_never_pass_for_the_present() {
         &text,
         &[
             "No limit is about to run out",
+            "Read 1 h 20 min ago",
             "Renewed yesterday at 2:42 PM. Nothing read since.",
         ],
     );
@@ -369,6 +370,49 @@ fn accounts_of_one_agent_are_told_apart() {
             "Claude 5 hours (claude-work)",
         ],
     );
+}
+
+#[test]
+fn the_freshness_card_says_when_the_next_check_comes_and_what_went_wrong() {
+    let mut snapshot = with(vec![week()]);
+    let text = reads(&snapshot);
+    let os = "this Mac.";
+    assert_says(
+        &text,
+        &[
+            "Read under a minute ago. Next check in under a minute.",
+            "A check runs Claude's own command on",
+            os,
+        ],
+    );
+    let mut usage = snapshot.usage.to_vec();
+    usage[0].live_check = LiveCheckState::Failed {
+        next_at: UnixMillis(NOW + 30 * 60_000),
+        failures: 1,
+        error: LiveCheckError::NotLoggedIn,
+    };
+    snapshot.usage = usage.into();
+    let text = reads(&snapshot);
+    assert_says(&text, &["Claude is not signed in. Next try in 30 min."]);
+}
+
+#[test]
+fn with_checks_off_the_card_leads_to_settings() {
+    let off = DaemonSettings {
+        live_checks: false,
+        ..DaemonSettings::default()
+    };
+    let mut config = Config::default();
+    config.daemon = DaemonConfig::new(off, None, UnixMillis(0));
+    let snapshot = with(vec![week()]);
+    let mut bench = Bench::new(132, 64);
+    on(&snapshot, &config, |world| {
+        let area = Rect::new(0, 0, 132, 60);
+        bench.draw(Size::of(136, 64), |ui| draw(ui, area, &state(), world));
+    });
+    assert_says(&words_of(&bench), &["Checks are off"]);
+    let settings = Action::Open(crate::tui::screens::Overlay::Settings);
+    assert!(bench.hits.order().contains(&&settings));
 }
 
 #[test]
