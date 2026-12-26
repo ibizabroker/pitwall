@@ -1,6 +1,8 @@
+mod card;
 mod gauge;
 pub mod hit;
 pub mod layout;
+mod list;
 pub mod seam;
 mod slim;
 #[cfg(test)]
@@ -14,8 +16,10 @@ use ratatui::style::{Color, Modifier, Style};
 
 use crate::tui::actions::Action;
 
+pub use card::Surface;
 pub use hit::{HitMap, Memory, Pointer, Touch};
 pub use layout::{Cols, Size};
+pub use list::List;
 pub use seam::{Corner, Tier, Underlay};
 pub use slim::Slim;
 pub use theme::{Fill, Pen, Theme, Tone};
