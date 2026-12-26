@@ -22,6 +22,7 @@ libc = "0.2.192"
 miniz_oxide = { version = "0.8.9", default-features = false, features = ["with-alloc"] }
 pitwall-core = { version = "0.0.0", path = "../pitwall-core" }
 ratatui = "0.30.2"
+rustix = { version = "1.1.6", features = ["event", "stdio"] }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 signal-hook = "0.3.18"
