@@ -1,8 +1,10 @@
+mod app;
 mod label;
 mod table;
 
 use crate::snapshot::Process;
 
+pub use app::app_name;
 pub use label::ProcessLabel;
 use label::{Label, Own, Program, Text};
 
@@ -29,7 +31,8 @@ pub fn describe(process: &Process) -> ProcessLabel {
     let words: Vec<&str> = args.split_whitespace().collect();
     let program = Program::of(process);
     let name = program.own();
-    table::any(name, &words)
+    app::helper(name, &words)
+        .or_else(|| table::any(name, &words))
         .unwrap_or_else(|| fallback(name))
         .show()
 }

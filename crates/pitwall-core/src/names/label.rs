@@ -98,6 +98,11 @@ impl<'n> Label<'n> {
         }
     }
 
+    pub fn detail(self, detail: impl Into<Text<'n>>) -> Self {
+        let detail = Some(detail.into());
+        Self { detail, ..self }
+    }
+
     pub fn show(self) -> ProcessLabel {
         ProcessLabel {
             title: self.title.show(),
