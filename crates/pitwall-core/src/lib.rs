@@ -1,8 +1,10 @@
 #![warn(clippy::print_stdout)]
 
+pub mod collector;
 pub mod settings;
 pub mod snapshot;
 pub mod units;
 
+pub use collector::{Collector, Partial};
 pub use settings::{DaemonConfig, DaemonSettings, SavedSettings, ViewSettings};
 pub use snapshot::{SCHEMA, Snapshot};
