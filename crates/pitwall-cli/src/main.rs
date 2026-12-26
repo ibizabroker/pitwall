@@ -1,4 +1,5 @@
 mod daemon_cmd;
+mod json;
 
 use std::process::ExitCode;
 
@@ -14,6 +15,8 @@ use pitwall_cli::{Result, config};
 struct Cli {
     #[command(flatten)]
     config: config::ConfigArgs,
+    #[command(flatten)]
+    json: json::JsonArgs,
     #[command(subcommand)]
     command: Option<Command>,
 }
@@ -28,6 +31,7 @@ fn run(cli: Cli) -> Result {
     let config = config::load(&cli.config)?;
     match cli.command {
         Some(Command::Daemon(args)) => daemon_cmd::run(&args, config),
+        None if cli.json.json => json::run(&cli.json, &config),
         None => Ok(Cli::command().print_help()?),
     }
 }
