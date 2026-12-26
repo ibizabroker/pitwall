@@ -1,7 +1,7 @@
 use std::mem::MaybeUninit;
 use std::sync::Arc;
 
-use crate::harness::split::Prompt;
+use crate::harness::split::{Prompt, Split};
 use crate::snapshot::TokenTotals;
 use crate::units::UnixMillis;
 
@@ -97,6 +97,24 @@ impl RecentUsage {
         self.slices.shrink_to(self.slices.len() * 2);
     }
 
+    pub fn around(&self, at: UnixMillis) -> Option<Split> {
+        self.split_since(UnixMillis(at.0 - at.0 % SLICE_MS))
+    }
+
+    pub fn after(&self, at: UnixMillis) -> Option<Split> {
+        self.split_since(UnixMillis(at.0.next_multiple_of(SLICE_MS)))
+    }
+
+    fn split_since(&self, at: UnixMillis) -> Option<Split> {
+        let mut split = Split::default();
+        for (model, prompt, used) in self.since(at)? {
+            if let Some(model) = model {
+                split.replace(model, prompt, TokenTotals::default(), used);
+            }
+        }
+        Some(split)
+    }
+
     pub fn since(
         &self,
         midnight: UnixMillis,
@@ -149,6 +167,23 @@ mod tests {
         assert_eq!(total_since(&usage, 48 * HOUR), Some(1000));
         assert_eq!(total_since(&usage, 23 * HOUR), Some(1116), "moved west");
         assert_eq!(total_since(&usage, 72 * HOUR), Some(0));
+    }
+
+    #[test]
+    fn use_close_to_a_moment_is_in_around_and_not_in_after() {
+        let mut usage = RecentUsage::default();
+        let minute = |minutes: u64| UnixMillis(minutes * 60_000);
+        for (at, tokens) in [(5, 1), (12, 10), (20, 100)] {
+            let used = input(tokens);
+            let none = TokenTotals::default();
+            usage.replace(Some(minute(at)), Some("m"), Prompt::Short, none, used);
+        }
+        let total = |split: Option<Split>| -> u64 {
+            let used = split.unwrap().summing_to(TokenTotals::default(), None);
+            used.iter().map(|used| used.tokens.input).sum()
+        };
+        assert_eq!(total(usage.around(minute(10))), 111);
+        assert_eq!(total(usage.after(minute(10))), 100);
     }
 
     #[test]

@@ -7,7 +7,7 @@ use pitwall_core::collector::{Ctx, Partial, Tail, TranscriptClaim, TranscriptSta
 use pitwall_core::harness::Homes;
 use pitwall_core::harness::claude::{ClaudeReader, ReadLimits};
 use pitwall_core::snapshot::Harness;
-use pitwall_core::units::UnixMillis;
+use pitwall_core::units::{UnixMillis, Usd};
 use pitwall_core::{Collector, DaemonSettings};
 
 const PROMPT: &str = r#"{"type":"user","timestamp":"2026-01-05T09:00:00Z","cwd":"/work/app","message":{"content":"go"}}"#;
@@ -126,6 +126,10 @@ fn message(id: &str, stop: &str, input: u64, content: &str) -> String {
     )
 }
 
+fn dated(id: &str, at: &str, input: u64) -> String {
+    message(id, "end_turn", input, "").replacen('{', &format!(r#"{{"timestamp":"{at}","#), 1)
+}
+
 fn append(path: &Path, line: &str) {
     let mut file = OpenOptions::new().append(true).open(path).unwrap();
     writeln!(file, "{line}").unwrap();
@@ -221,6 +225,101 @@ fn the_first_sample_knows_the_state_while_the_totals_are_still_being_read() {
         .map(|used| used.tokens.input)
         .sum();
     assert_eq!(split, 45);
+}
+
+#[test]
+fn claude_codes_own_total_is_not_used_for_a_conversation_and_its_branch() {
+    let total = |usd: f64, start: u64| {
+        format!(
+            r#"{{"type":"cost-state","sessionId":"s","totalCostUSD":{usd},"startTime":{start},"hasUnknownModelCost":false}}"#
+        )
+    };
+    let mut account = Account::new();
+    let conversation = |usd| {
+        vec![
+            PROMPT.to_owned(),
+            message("a", "end_turn", 1, ""),
+            total(usd, 7),
+        ]
+    };
+    account.write("parent", &conversation(2.0));
+    let later = PROMPT.replace("09:00:00", "10:00:00");
+    account.write("other", &[later, total(0.5, 8)]);
+    account.sample_until_read("parent");
+    let own = |account: &Account, id| account.row(id).own_cost.as_ref().map(|own| own.usd);
+    assert_eq!(own(&account, "parent"), Some(Usd(2_000_000)));
+
+    account.write("branch", &conversation(3.0));
+    account.sample_until_read("branch");
+    assert_eq!(own(&account, "parent"), None);
+    assert_eq!(own(&account, "branch"), None);
+    assert_eq!(own(&account, "other"), Some(Usd(500_000)));
+}
+
+#[test]
+fn a_branch_is_recognised_when_its_parent_has_no_total_yet() {
+    const NINE: u64 = 1_767_603_600_000;
+    let total = |start: u64| {
+        format!(
+            r#"{{"type":"cost-state","totalCostUSD":3.0,"startTime":{start},"hasUnknownModelCost":false}}"#
+        )
+    };
+    let mut account = Account::new();
+    let begun = |time: &str| {
+        let prompt = PROMPT.replace("09:00:00", time);
+        vec![prompt, message("a", "end_turn", 1, "")]
+    };
+    let branch = [begun("09:00:00"), vec![total(NINE - 1000)]].concat();
+    account.write("branch", &branch);
+    account.write("newer", &begun("09:30:00"));
+    account.write("older", &begun("08:30:00"));
+    let elsewhere = account.dir.join("projects/-work-other");
+    fs::create_dir(&elsewhere).unwrap();
+    let text = begun("09:00:00").join("\n") + "\n";
+    fs::write(elsewhere.join("elsewhere.jsonl"), text).unwrap();
+    let late = [begun("08:45:00"), vec![total(NINE - 60_000)]].concat();
+    account.write("late", &late);
+    for id in ["newer", "older", "elsewhere", "late", "branch"] {
+        account.sample_until_read(id);
+    }
+    assert!(account.row("branch").own_cost.is_some());
+    assert_eq!(account.row("late").own_cost, None, "it misses earlier use");
+
+    let parent = account.write("parent", &begun("09:00:00"));
+    account.sample_until_read("parent");
+    assert_eq!(account.row("branch").own_cost, None);
+    append(&parent, &total(NINE + 60_000));
+    account.sample_until_read("parent");
+    assert_eq!(account.row("branch").own_cost, None, "resumed later");
+}
+
+#[test]
+fn a_subagents_use_after_the_own_total_is_kept_for_as_long_as_it_counts() {
+    const NINE: u64 = 1_767_603_600_000;
+    const DAY: u64 = 24 * 3_600_000;
+    let start = NINE - 1000;
+    let total = format!(
+        r#"{{"type":"cost-state","totalCostUSD":3.0,"startTime":{start},"hasUnknownModelCost":false}}"#
+    );
+    let mut account = Account::new();
+    let later = dated("a", "2026-01-05T10:00:00Z", 3);
+    let path = account.write("s", &[PROMPT.to_owned(), total, later]);
+    account.claim(1, "s");
+    let subagents = path.with_extension("").join("subagents");
+    fs::create_dir_all(&subagents).unwrap();
+    let before = dated("b", "2026-01-05T09:00:00Z", 100);
+    let after = dated("c", "2026-01-05T10:30:00Z", 10);
+    fs::write(
+        subagents.join("agent-x.jsonl"),
+        format!("{before}\n{after}\n"),
+    )
+    .unwrap();
+    for wall in [NINE + DAY / 12, NINE + 4 * DAY] {
+        account.sample_at(UnixMillis(wall));
+        let own = account.row("s").own_cost.as_ref().unwrap();
+        let since: u64 = own.since.iter().map(|used| used.tokens.input).sum();
+        assert_eq!(since, 13, "at {wall}");
+    }
 }
 
 #[test]

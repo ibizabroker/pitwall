@@ -64,6 +64,11 @@ impl Split {
         }
     }
 
+    pub fn is_empty(&self) -> bool {
+        let none = TokenTotals::default();
+        self.0.iter().all(|used| used.tokens == none)
+    }
+
     pub fn add(&mut self, other: &Self) {
         for used in &other.0 {
             self.replace(
