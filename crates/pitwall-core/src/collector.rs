@@ -1,4 +1,5 @@
 use std::fmt;
+use std::net::IpAddr;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -81,6 +82,7 @@ pub enum Partial {
     Battery(Option<Battery>),
     Network(Network),
     Processes(ProcessSample),
+    Listeners(Vec<Listener>),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -97,6 +99,13 @@ pub struct AgentProc {
     pub cwd: PathBuf,
     pub config_dir: Option<PathBuf>,
     pub terminal: Option<TerminalRef>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Listener {
+    pub port: u16,
+    pub addr: IpAddr,
+    pub owner: ProcKey,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
