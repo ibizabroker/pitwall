@@ -8,9 +8,10 @@ use pitwall_core::{DaemonConfig, DaemonSettings, Snapshot};
 use super::*;
 use crate::config::Config;
 use crate::tui::History;
+use crate::tui::graphics::Mark;
 use crate::tui::screens::testing::{fixture, sweep};
-use crate::tui::ui::Size;
 use crate::tui::ui::testing::Bench;
+use crate::tui::ui::{Size, Tier, Underlay};
 
 const HOUR: u64 = 3_600_000;
 const DAY: u64 = 24 * HOUR;
@@ -152,6 +153,8 @@ fn a_week_that_runs_out_is_the_headline_and_says_what_to_do() {
             "Around 2:45 PM, if you keep going at this pace.",
             "It renews on Sunday at 8:12 PM, 5 days later.",
             "Claude week 43% used",
+            "Now, 43%",
+            "No Claude until it renews",
             "To make it last, use Claude about one sixth as much as you have so far.",
             "You used 43% in the first 18 hours. What is left comes to about 9% a day.",
             "Fine. It lasts until it renews at 5:51 PM, in 3 h 9 min.",
@@ -280,11 +283,12 @@ fn renewed_and_old_readings_never_pass_for_the_present() {
         &text,
         &[
             "No limit is about to run out",
-            "Read 1 h 20 min ago",
+            "18%. Read 1 h 20 min ago",
+            "Dotted: not recorded",
             "Renewed yesterday at 2:42 PM. Nothing read since.",
         ],
     );
-    assert!(!text.contains("43%"), "{text}");
+    assert!(!text.contains("Now,") && !text.contains("43%"), "{text}");
     let text = reads(&with(vec![renewed]));
     assert_says(&text, &["Your limits have renewed"]);
 }
@@ -327,6 +331,7 @@ fn a_time_rounded_past_midnight_belongs_to_the_next_day() {
     };
     let text = reads(&with(vec![late]));
     assert_says(&text, &["runs out on Wednesday Around 12 AM"]);
+    assert_says(&text, &["Runs out Wednesday, 12 AM"]);
 }
 
 #[test]
@@ -350,10 +355,41 @@ fn a_window_of_unknown_length_shows_only_what_was_read() {
     let (reading, pace, forecast) = known(&mut window);
     (reading.resets_at, *pace, *forecast) = (None, None, None);
     let text = reads(&with(vec![window]));
-    assert_says(&text, &["Claude limit 20% used"]);
-    for unknown in ["Even pace", "Renews"] {
+    assert_says(&text, &["Claude limit 20% used", "Now, 20%"]);
+    for unknown in ["Even pace", "Renews", "Dashed"] {
         assert!(!text.contains(unknown), "{text}");
     }
+}
+
+#[test]
+fn the_day_labels_follow_the_users_clock_when_it_changes() {
+    const BACK: u64 = 1_793_523_600_000;
+    let clock = Clock(|at| {
+        if at < 1_793_523_600 {
+            -7 * 3600
+        } else {
+            -8 * 3600
+        }
+    });
+    let mut window = week();
+    window.history.clear();
+    let (reading, _, forecast) = known(&mut window);
+    *forecast = None;
+    reading.observed_at = UnixMillis(BACK + 6 * HOUR);
+    reading.resets_at = Some(ResetTime::Reported {
+        at: UnixMillis(BACK + 3 * DAY),
+    });
+    let mut snapshot = with(vec![window]);
+    snapshot.taken_at = UnixMillis(BACK + 6 * HOUR);
+    let state = State {
+        picked: None,
+        clock,
+    };
+    let text = words_of(&screen(&snapshot, &state, 160));
+    assert_says(
+        &text,
+        &["Thu Fri Sat Sun Mon Tue", "Renews Wednesday, 1 AM"],
+    );
 }
 
 #[test]
@@ -429,4 +465,72 @@ fn a_page_with_too_many_cards_lists_every_limit() {
     let bench = screen(&snapshot, &state(), 76);
     let limit = |action: &&&Action| matches!(action, Action::Limits(Msg::Show(_)));
     assert_eq!(bench.hits.order().iter().filter(limit).count(), 31);
+}
+
+#[test]
+fn an_image_shows_the_same_moments_as_the_cells_and_leaves_the_labels_out() {
+    let snapshot = with(vec![week(), five_hours()]);
+    let mut bench = Bench::new(200, 64);
+    bench.tier = Tier::Rich;
+    on(&snapshot, &Config::default(), |world| {
+        bench.draw(Size::of(204, 64), |ui| {
+            draw(ui, Rect::new(0, 0, 200, 60), &state(), world);
+        });
+    });
+    let plot = bench.under.iter().find_map(|under| match under {
+        Underlay::Plot { area, marks } => Some((*area, marks)),
+        _ => None,
+    });
+    let (area, marks) = plot.expect("the big chart is an image");
+    let red = bench.theme.pen(Tone::Red).fg.unwrap();
+    let out = marks.iter().find_map(|mark| match mark {
+        Mark::Dot { at, color } if *color == red => Some(*at),
+        _ => None,
+    });
+    let gone = (18.5 + 24.0) / (7.0 * 24.0);
+    let (x, y) = out.expect("the moment it runs out is marked");
+    assert!((x - gone).abs() < 0.001 && y == 1.0, "{x} {y}");
+
+    let covered = |x: u16, y: u16| {
+        let covers = |under: &Underlay| matches!(under, Underlay::Cover { area } if area.contains((x, y).into()));
+        bench.under.iter().any(covers)
+    };
+    let mut words = String::new();
+    for (x, y) in area.positions().map(|at| (at.x, at.y)) {
+        let symbol = bench.buf[(x, y)].symbol();
+        assert!(symbol == " " || covered(x, y), "{symbol:?} at {x},{y}");
+        words.push_str(symbol);
+    }
+    for label in ["Runs out tomorrow, 2:45 PM", "Now, 43%", "Even pace"] {
+        assert!(words.contains(label), "{label}");
+    }
+}
+
+#[test]
+fn an_image_stays_the_same_while_only_the_clock_moves() {
+    let mut window = five_hours();
+    let WindowState::Known { reading, .. } = &mut window.state else {
+        unreachable!()
+    };
+    reading.resets_at = None;
+    let mut snapshot = with(vec![window]);
+    let mut seen: Vec<Vec<Mark>> = Vec::new();
+    for second in 0..60 {
+        snapshot.taken_at = UnixMillis(NOW + second * 1000);
+        let mut bench = Bench::new(200, 64);
+        bench.tier = Tier::Rich;
+        on(&snapshot, &Config::default(), |world| {
+            bench.draw(Size::of(204, 64), |ui| {
+                draw(ui, Rect::new(0, 0, 200, 60), &state(), world);
+            });
+        });
+        let marks = bench.under.into_iter().find_map(|under| match under {
+            Underlay::Plot { marks, .. } => Some(marks),
+            _ => None,
+        });
+        seen.extend(marks);
+    }
+    assert_eq!(seen.len(), 60);
+    seen.dedup();
+    assert!(seen.len() <= 6, "{} images in a minute", seen.len());
 }
