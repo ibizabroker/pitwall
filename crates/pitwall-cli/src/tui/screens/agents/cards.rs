@@ -98,6 +98,10 @@ impl Cards {
         }
     }
 
+    pub fn per_row(&self) -> usize {
+        self.per_row
+    }
+
     pub fn band_rows(&self) -> u16 {
         let bands = self.carded.div_ceil(self.per_row.max(1)) as u16;
         let note = self.note_at(Spot::Card);

@@ -1,7 +1,11 @@
 mod cards;
 mod empty;
+mod extras;
+mod panel;
 mod table;
 pub(super) mod who;
+
+use std::cell::Cell;
 
 use pitwall_core::snapshot::ProcKey;
 use pitwall_core::units::UnixMillis;
@@ -10,7 +14,7 @@ use ratatui::layout::Rect;
 use super::{Demand, World, words};
 use crate::tui::actions::Action;
 use crate::tui::errands::{About, News};
-use crate::tui::ui::{Cols, Tone, Ui, layout};
+use crate::tui::ui::{Cols, Tone, Touch, Ui, layout};
 use who::{Agents, Who};
 
 const RESULT_STAYS_MS: u64 = 60_000;
@@ -18,6 +22,8 @@ const WARM_UP_MS: u64 = 600_000;
 
 #[derive(Default)]
 pub struct State {
+    picked: Cell<Option<ProcKey>>,
+    touched: Cell<[Option<ProcKey>; 2]>,
     jumped: Option<Jumped>,
 }
 
@@ -39,6 +45,7 @@ pub enum Msg {
     Shown,
     Told(News),
     CloseResult,
+    Program { program: ProcKey, agent: ProcKey },
 }
 
 pub fn demand(_state: &State) -> Demand {
@@ -49,6 +56,8 @@ pub fn update(state: &mut State, msg: Msg, world: &World) -> Option<Action> {
     match msg {
         Msg::Shown => {
             state.jumped.take_if(|jumped| !jumped.busy);
+            state.picked.set(Agents::of(world).busiest(world));
+            state.touched.take();
         }
         Msg::Told(news) => {
             let About::Jump(agent) = news.about;
@@ -60,6 +69,7 @@ pub fn update(state: &mut State, msg: Msg, world: &World) -> Option<Action> {
             });
         }
         Msg::CloseResult => state.jumped = None,
+        Msg::Program { agent, .. } => return Some(Action::Session(agent)),
     }
     None
 }
@@ -91,13 +101,73 @@ pub fn draw(ui: &mut Ui, area: Rect, state: &State, world: &World) {
     let least = table::least(agents.running.len());
     let body = ui.at_least(body, (cards.rows() + spaced(least)).max(1) - 1);
 
-    let (bands, rest) = layout::top(body, cards.band_rows());
+    let side = ui.size.cols == Cols::Large;
+    let split = |area: Rect| {
+        let thirds = layout::columns(area, 3, 2);
+        let main = layout::left(area, thirds[1].right() - area.x).0;
+        (main, thirds[2])
+    };
+    let (full, main, right) = if !side {
+        (body, body, Rect::default())
+    } else if cards.per_row() < 3 {
+        let (main, right) = split(body);
+        (main, main, right)
+    } else {
+        let below = layout::top(body, cards.band_rows()).1;
+        let (main, right) = split(below);
+        (body, main, right)
+    };
+    let (bands, rest) = layout::top(full, cards.band_rows());
     cards.draw_bands(ui, bands, &agents, world);
-    let main = cards.draw_rest(ui, rest, &agents, world);
+    let main = Rect {
+        y: rest.y,
+        height: rest.height,
+        ..main
+    };
+    let main = cards.draw_rest(ui, main, &agents, world);
 
+    let shown = shown(ui, state, &agents);
+    let picked = shown.filter(|_| side).map(|who| who.session.agent);
     let table_rows = table::rows(ui, main.height + 1, agents.running.len());
-    let at = layout::top(main, table_rows).0;
-    table::draw(ui, at, &agents.running, world);
+    let (at, rest) = layout::top(main, spaced(table_rows));
+    table::draw(
+        ui,
+        layout::top(at, table_rows).0,
+        &agents.running,
+        picked,
+        world,
+    );
+
+    if side {
+        let used = shown.map_or(0, |who| panel::draw(ui, right, who, world));
+        extras::lately(ui, layout::top(right, spaced(used)).1, &agents, world);
+    }
+    extras::programs(ui, rest, &agents, world);
+}
+
+fn shown<'w, 'a>(ui: &Ui, state: &State, agents: &'w Agents<'a>) -> Option<&'w Who<'a>> {
+    let touch = |who: &Who| {
+        let agent = who.session.agent;
+        [Action::Session(agent), go_to(agent)].map(|action| ui.touch(&action))
+    };
+    let on = |wanted: fn(&Touch) -> bool| {
+        let mut all = agents.all();
+        let who = all.find(|who| touch(who).iter().any(wanted));
+        who.map(|who| who.session.agent)
+    };
+    let now = [on(|touch| touch.hover), on(|touch| touch.focus)];
+    let before = state.touched.replace(now);
+    let moved = now
+        .into_iter()
+        .zip(before)
+        .find(|(now, was)| now.is_some() && now != was);
+    if let Some((agent, _)) = moved {
+        state.picked.set(agent);
+    }
+    let picked = state.picked.get().and_then(|agent| agents.find(agent));
+    picked
+        .or_else(|| agents.running.first())
+        .or_else(|| agents.waiting.first())
 }
 
 fn headline(ui: &mut Ui, area: Rect, agents: &Agents, world: &World) -> Rect {
