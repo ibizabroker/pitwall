@@ -1,3 +1,4 @@
+mod ending;
 mod records;
 
 use std::collections::{HashMap, HashSet};
@@ -9,6 +10,7 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use serde::Deserialize;
 
+use self::ending::Ending;
 use self::records::ProcessRecords;
 use crate::collector::{
     AccountInfo, CollectError, Collector, Ctx, DayUsage, Demand, ModelUse, Partial, ReadingUpdate,
@@ -70,6 +72,7 @@ struct AccountState {
 struct SessionFiles {
     session_id: String,
     main: Followed,
+    ending: Option<Ending>,
     subagent_scan: Option<Option<UnixMillis>>,
     subagents: HashMap<Arc<Path>, Box<Followed>>,
 }
@@ -339,22 +342,22 @@ impl AccountState {
         self.sessions.iter().filter_map(move |(path, session)| {
             let main = &session.main.parse;
             let subagents = session.subagents.values().map(|f| &f.parse);
+            let (head, state, tail) = match &session.ending {
+                Some(ending) => (ending.head(), ending.state(), ending.tail()),
+                None => (main, main, main.tail()),
+            };
             Some(TranscriptState {
                 account: self.id.clone(),
                 session_id: session.session_id.clone(),
                 path: path.clone(),
-                cwd: main.cwd().map(Path::to_path_buf),
-                first_record_at: main.first_record_at(),
+                cwd: head.cwd().map(Path::to_path_buf),
+                first_record_at: head.first_record_at(),
                 last_write: session.main.last_write()?,
-                tail: if session.main.caught_up {
-                    main.tail()
-                } else {
-                    Tail::Unknown
-                },
-                tail_at: main.tail_at(),
+                tail,
+                tail_at: state.tail_at(),
                 tokens: session_tokens(main, subagents.clone()),
                 tokens_by_model: session_tokens_by_model(main, subagents.clone()),
-                model: main.model().map(str::to_owned),
+                model: state.model().map(str::to_owned),
                 reported_cost: None,
                 own_cost: None,
                 reading: !session.ready(),
@@ -379,6 +382,7 @@ impl SessionFiles {
         Some(Self {
             session_id,
             main: Followed::from_top(path),
+            ending: None,
             subagent_scan: None,
             subagents: HashMap::new(),
         })
@@ -402,6 +406,11 @@ impl SessionFiles {
         buf: &mut Vec<u8>,
     ) -> io::Result<bool> {
         let mut changed = self.main.refresh(path, budget, buf)?;
+        if self.main.caught_up {
+            self.ending = None;
+        } else {
+            changed |= Ending::refresh(&mut self.ending, path, buf)?;
+        }
         let dir = path.with_extension("").join("subagents");
         let mtime = dir_mtime(&dir);
         if self.subagent_scan != Some(mtime) {
@@ -724,6 +733,7 @@ pub struct TranscriptParse {
     last: Last,
     last_at: Option<UnixMillis>,
     main_message: Option<String>,
+    settled: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -944,6 +954,7 @@ impl TranscriptParse {
             return;
         }
         if message.id.is_some() && message.id != self.main_message {
+            self.settled |= self.main_message.is_some();
             self.main_message = message.id;
             self.pending.clear();
         }
@@ -1000,6 +1011,7 @@ impl TranscriptParse {
         if !tool_results {
             self.pending.clear();
             self.started.clear();
+            self.settled = true;
         }
         self.last = Last::Prompt;
         true
@@ -1009,6 +1021,7 @@ impl TranscriptParse {
         self.pending.clear();
         self.started.clear();
         self.last = last;
+        self.settled = true;
     }
 
     fn local_command(&mut self) -> bool {

@@ -435,14 +435,25 @@ impl JsonlTail {
     const CHUNK: u64 = 256 << 10;
 
     pub fn new(path: impl Into<Arc<Path>>) -> Self {
+        Self::resume(path, 0)
+    }
+
+    pub fn resume(path: impl Into<Arc<Path>>, offset: u64) -> Self {
         Self {
             path: path.into(),
-            offset: 0,
+            offset,
             place: None,
             file: None,
             len: 0,
             skipping: false,
             capped: false,
+        }
+    }
+
+    pub fn resume_mid_line(path: impl Into<Arc<Path>>, offset: u64) -> Self {
+        Self {
+            skipping: offset > 0,
+            ..Self::resume(path, offset.saturating_sub(1))
         }
     }
 
@@ -629,6 +640,26 @@ mod tests {
         ] {
             assert_eq!(parse_timestamp(bad), None, "{bad}");
         }
+    }
+
+    #[test]
+    fn resuming_mid_line_starts_at_the_next_whole_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.jsonl");
+        fs::write(&path, "one\ntwo\nthree\npart").unwrap();
+        let from = |offset| {
+            let mut lines = Vec::new();
+            JsonlTail::resume_mid_line(path.clone(), offset)
+                .read_lines(&mut Vec::new(), |line| lines.push(line.to_owned()))
+                .unwrap();
+            lines
+        };
+
+        assert_eq!(from(0), ["one", "two", "three"]);
+        assert_eq!(from(1), ["two", "three"]);
+        assert_eq!(from(4), ["two", "three"]);
+        assert_eq!(from(5), ["three"]);
+        assert!(from(15).is_empty());
     }
 
     #[test]
