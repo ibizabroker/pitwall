@@ -42,8 +42,17 @@ static INDEX: LazyLock<Index> = LazyLock::new(|| {
 
 const VERB_SPAN: usize = 8;
 
+pub(super) fn tool(word: &str, rest: &[&str]) -> Option<Label<'static>> {
+    let verb = verb(&TOOLS, word, rest);
+    exact(&TOOLS, word, verb).map(|(row, name)| label(row, name.into(), verb))
+}
+
 pub(super) fn tool_name(word: &str) -> Option<&'static str> {
     exact(&TOOLS, word, None).map(|(_, name)| name)
+}
+
+pub(super) fn listed_name(word: &str) -> Option<&'static str> {
+    listing(&TOOLS, word).next().map(|(_, known)| known)
 }
 
 pub(super) fn app(name: Own<'_>) -> Option<Label<'_>> {

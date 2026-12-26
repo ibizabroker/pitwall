@@ -1,6 +1,6 @@
 use pitwall_core::Snapshot;
 use pitwall_core::names::ProcessKind::{
-    Agent, App, Browser, Build, DevServer, Editor, Mcp, Other, Shell, System,
+    Agent, App, Browser, Build, DevServer, Editor, Mcp, Other, Shell, System, TestRunner,
 };
 use pitwall_core::names::{ProcessKind, app_name, describe, program};
 use pitwall_core::settings::ViewSettings;
@@ -262,6 +262,49 @@ fn the_three_agents_are_named_however_they_were_started() {
 }
 
 #[test]
+fn tool_servers_are_told_apart_from_other_programs() {
+    check(&[
+        (
+            "npx",
+            "-y @modelcontextprotocol/server-github",
+            Mcp,
+            "Agent tool server",
+            "",
+        ),
+        (
+            "node",
+            "/x/node_modules/@playwright/mcp/cli.js",
+            Mcp,
+            "Agent tool server",
+            "",
+        ),
+        (
+            "uvx",
+            "mcp-server-git --repository /tmp/demo",
+            Mcp,
+            "Agent tool server",
+            "",
+        ),
+        (
+            "python3.12",
+            "-m mcp_server_time",
+            Mcp,
+            "Agent tool server",
+            "",
+        ),
+        (
+            "node",
+            "mcp-server.js --stdio",
+            Mcp,
+            "Agent tool server",
+            "",
+        ),
+        ("node", "test-mcp-client.js", Other, "Node", ""),
+        ("weather-mcp", "", Mcp, "Agent tool server", "weather-mcp"),
+    ]);
+}
+
+#[test]
 fn shells_and_wrappers_are_helpers_named_by_what_they_run() {
     let snapshot = "-c source /home/a/.claude/shell-snapshots/snapshot-zsh-1.sh && \
                     eval 'npm run dev' && pwd";
@@ -293,7 +336,178 @@ fn shells_and_wrappers_are_helpers_named_by_what_they_run() {
             "containerd",
         ),
         ("sudo", "qemu-hunter2", Shell, "Helper command", "sudo"),
+        ("npx", "qemu-system-arm", App, "Virtual machine", ""),
         ("ugrep", "-rn needle .", Shell, "Searching files", "ugrep"),
+    ]);
+}
+
+#[test]
+fn dev_servers_are_recognised_through_node_python_and_ruby() {
+    check(&[
+        (
+            "node",
+            "/p/demo/node_modules/.bin/next dev",
+            DevServer,
+            "Dev server",
+            "Next.js",
+        ),
+        (
+            "next-server",
+            "(v15.0.0)",
+            DevServer,
+            "Dev server",
+            "Next.js",
+        ),
+        (
+            "node",
+            "/p/demo/node_modules/vite/bin/vite.js --port 5173",
+            DevServer,
+            "Dev server",
+            "Vite",
+        ),
+        (
+            "node",
+            "/p/demo/node_modules/astro/astro.js dev",
+            DevServer,
+            "Dev server",
+            "Astro",
+        ),
+        (
+            "node",
+            "/p/node_modules/.bin/remix vite:dev",
+            DevServer,
+            "Dev server",
+            "Remix",
+        ),
+        (
+            "node",
+            "/p/node_modules/.bin/react-native start",
+            DevServer,
+            "App server",
+            "Metro",
+        ),
+        (
+            "node",
+            "/p/node_modules/webpack/bin/webpack.js serve",
+            DevServer,
+            "Dev server",
+            "Webpack",
+        ),
+        ("ruby", "bin/rails server", DevServer, "Dev server", "Rails"),
+        (
+            "Python",
+            "manage.py runserver 8000",
+            DevServer,
+            "Dev server",
+            "Django",
+        ),
+        (
+            "python3",
+            "-m uvicorn app:main --reload",
+            DevServer,
+            "Web server",
+            "uvicorn",
+        ),
+        ("python", "-m flask run", DevServer, "Dev server", "Flask"),
+        (
+            "python3",
+            "-m http.server 9000",
+            DevServer,
+            "Web server",
+            "http.server",
+        ),
+    ]);
+}
+
+#[test]
+fn package_managers_are_named_by_the_script_they_run() {
+    check(&[
+        ("npm", "run dev", DevServer, "Dev server", "npm run dev"),
+        ("node", "(vitest 1)", TestRunner, "Tests", "vitest"),
+        ("pnpm", "dev", DevServer, "Dev server", "pnpm dev"),
+        (
+            "yarn",
+            "test:unit --watch",
+            TestRunner,
+            "Tests",
+            "yarn test",
+        ),
+        ("bun", "run build", Build, "Build", "bun run build"),
+        ("npm", "run seed", Other, "Project script", "npm"),
+        ("npm", "ci", Build, "Installing packages", "npm"),
+        (
+            "node",
+            "/usr/lib/node_modules/npm/bin/npm-cli.js run lint",
+            Build,
+            "Code check",
+            "npm run lint",
+        ),
+        ("npx", "--yes vitest@2 run", TestRunner, "Tests", "vitest"),
+        ("uv", "run pytest -q", TestRunner, "Tests", "pytest"),
+        ("npx", "some-package", Other, "npx", ""),
+        ("pipx", "run black", Build, "Code check", "black"),
+        ("yarn", "--version", Other, "Package manager", "yarn"),
+    ]);
+}
+
+#[test]
+fn tests_and_builds_are_recognised() {
+    check(&[
+        (
+            "node",
+            "/p/node_modules/jest/bin/jest.js",
+            TestRunner,
+            "Tests",
+            "jest",
+        ),
+        ("python", "-m pytest tests", TestRunner, "Tests", "pytest"),
+        (
+            "cargo",
+            "test --workspace",
+            TestRunner,
+            "Tests",
+            "cargo test",
+        ),
+        ("go", "test ./...", TestRunner, "Tests", "go test"),
+        (
+            "node",
+            "/p/node_modules/.bin/playwright test",
+            TestRunner,
+            "Browser tests",
+            "Playwright",
+        ),
+        (
+            "cargo",
+            "build --release",
+            Build,
+            "Rust build",
+            "cargo build",
+        ),
+        (
+            "rustc",
+            "--crate-name demo",
+            Build,
+            "Rust compiler",
+            "rustc",
+        ),
+        (
+            "node",
+            "/p/node_modules/typescript/bin/tsc -p .",
+            Build,
+            "Type check",
+            "tsc",
+        ),
+        ("esbuild", "--service=0.25.0", Build, "Build", "esbuild"),
+        ("make", "all", Build, "Build", "make"),
+        (
+            "xcodebuild",
+            "-scheme Demo",
+            Build,
+            "Xcode build",
+            "xcodebuild",
+        ),
+        ("java", "", Other, "java", ""),
+        ("rust-analyzer", "", Editor, "Code helper", "rust-analyzer"),
     ]);
 }
 
@@ -306,6 +520,86 @@ fn databases_containers_and_git_are_named() {
         ("docker", "compose up -d", App, "Docker", "compose"),
         ("com.docker.backend", "", App, "Docker", ""),
         ("git", "-C /p/demo status", App, "Git", "status"),
+    ]);
+}
+
+#[test]
+fn a_runner_names_a_known_tool_whatever_it_does() {
+    check(&[
+        ("npx", "ng build", Other, "ng", ""),
+        ("npm", "exec ng build", Other, "ng", ""),
+        ("uv", "run flask --app x", Other, "flask", ""),
+        ("uv", "run hunter2 --app x", Other, "uv", ""),
+        ("npx", "ng* build", Other, "npx", ""),
+    ]);
+}
+
+#[test]
+fn a_users_own_script_is_not_taken_for_the_tool_it_is_named_after() {
+    check(&[
+        ("node", "/srv/sort.js", Other, "Node", ""),
+        ("node", "/srv/screen.js", Other, "Node", ""),
+        ("node", "/srv/build/serve.js", Other, "Node", ""),
+        ("python3", "scripts/make.py", Other, "Python", ""),
+        ("python3", "-c print(1)", Other, "Python", ""),
+        ("python3", "-ic secret.py", Other, "Python", ""),
+        ("node", "-pe secret.js", Other, "Node", ""),
+        ("node", "", Other, "Node", ""),
+    ]);
+}
+
+#[test]
+fn monorepo_flags_do_not_hide_the_script() {
+    check(&[
+        (
+            "npm",
+            "run --workspace web dev",
+            DevServer,
+            "Dev server",
+            "npm run dev",
+        ),
+        (
+            "npm",
+            "--prefix web run dev",
+            DevServer,
+            "Dev server",
+            "npm run dev",
+        ),
+        (
+            "pnpm",
+            "--filter web dev",
+            DevServer,
+            "Dev server",
+            "pnpm dev",
+        ),
+        (
+            "yarn",
+            "workspace web dev",
+            DevServer,
+            "Dev server",
+            "yarn dev",
+        ),
+        (
+            "bun",
+            "run --cwd web dev",
+            DevServer,
+            "Dev server",
+            "bun run dev",
+        ),
+        (
+            "node",
+            "/opt/x/bin/npx -y @modelcontextprotocol/server-github",
+            Mcp,
+            "Agent tool server",
+            "",
+        ),
+        (
+            "node",
+            "/x/node_modules/npm/bin/npx-cli.js vite",
+            DevServer,
+            "Dev server",
+            "Vite",
+        ),
     ]);
 }
 
@@ -458,4 +752,12 @@ fn helpers_are_grouped_under_their_app() {
     for (exe, expected) in cases {
         assert_eq!(app_name(&process(exe, "")).as_deref(), expected, "{exe}");
     }
+}
+
+#[test]
+fn a_process_with_unreadable_arguments_is_still_named() {
+    let mut hidden = process("node", "");
+    hidden.args = None;
+    hidden.argc = 3;
+    assert_eq!(describe(&hidden).title(), "Node");
 }
