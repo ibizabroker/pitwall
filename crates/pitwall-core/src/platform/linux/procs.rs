@@ -5,10 +5,13 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use crate::collector::{CollectError, Collector, Ctx, Demand, Partial, ProcessSample};
+use crate::platform::invocation::{Comm, Invocation, invocation};
 use crate::settings::DaemonSettings;
+use crate::snapshot::process::join_args;
 use crate::snapshot::{ProcKey, Process};
 use crate::units::{Bytes, BytesPerSec, Cores, Pid, UnixMillis};
 
+const COMM_LEN: usize = 15;
 const PF_KTHREAD: u32 = 0x0020_0000;
 
 pub struct ProcsCollector {
@@ -23,10 +26,18 @@ struct Clock {
     btime_ms: u64,
 }
 
-#[derive(Clone, Copy, Default)]
 struct Seen {
     ticks: u64,
     io: Option<IoBytes>,
+    ident: Ident,
+}
+
+struct Ident {
+    comm: String,
+    exe: String,
+    argc: u16,
+    args: Option<String>,
+    args_end: Option<u16>,
 }
 
 impl ProcsCollector {
@@ -90,12 +101,16 @@ impl Collector for ProcsCollector {
                 pid,
                 start: stat.starttime,
             };
-            let before = self.seen.remove(&key).unwrap_or_default();
+            let (before_ticks, before_io, ident) = match self.seen.remove(&key) {
+                Some(prev) if prev.ident.comm == stat.comm => (prev.ticks, prev.io, prev.ident),
+                Some(prev) => (prev.ticks, prev.io, read_ident(&dir, &stat.comm)),
+                None => (0, None, read_ident(&dir, &stat.comm)),
+            };
             let ticks = stat.utime + stat.stime;
             let io = read(&dir.join("io")).and_then(|text| parse_io(&text));
 
             if let Some(secs) = secs {
-                let used = ticks.saturating_sub(before.ticks) as f64 / clock.ticks_per_sec as f64;
+                let used = ticks.saturating_sub(before_ticks) as f64 / clock.ticks_per_sec as f64;
                 let rate = |now: Option<u64>, before: Option<u64>| {
                     let delta = now?.checked_sub(before?)?;
                     Some(BytesPerSec((delta as f64 / secs) as u64))
@@ -108,18 +123,18 @@ impl Collector for ProcsCollector {
                     started_at: UnixMillis(
                         clock.btime_ms + stat.starttime * 1000 / clock.ticks_per_sec,
                     ),
-                    exe: stat.comm,
-                    argc: 0,
-                    args: None,
-                    args_end: None,
+                    exe: ident.exe.clone(),
+                    argc: ident.argc,
+                    args: ident.args.clone(),
+                    args_end: ident.args_end,
                     cpu: Cores((used / secs) as f32),
                     mem: Bytes(status.rss_kib * 1024),
                     power: None,
-                    disk_read: rate(io.map(|io| io.read), before.io.map(|io| io.read)),
-                    disk_write: rate(io.map(|io| io.write), before.io.map(|io| io.write)),
+                    disk_read: rate(io.map(|io| io.read), before_io.map(|io| io.read)),
+                    disk_write: rate(io.map(|io| io.write), before_io.map(|io| io.write)),
                 });
             }
-            seen.insert(key, Seen { ticks, io });
+            seen.insert(key, Seen { ticks, io, ident });
         }
         self.seen = seen;
 
@@ -130,6 +145,40 @@ impl Collector for ProcsCollector {
         out.push(Partial::Processes(ProcessSample { at: ctx.wall, rows }));
         Ok(())
     }
+}
+
+fn read_ident(dir: &Path, comm: &str) -> Ident {
+    let argv = fs::read(dir.join("cmdline"))
+        .map(|bytes| split_nul(&bytes))
+        .unwrap_or_default();
+    let path = fs::read_link(dir.join("exe")).unwrap_or_default();
+    let path = path.to_string_lossy();
+    let path = path.strip_suffix(" (deleted)").unwrap_or(&path);
+    let name = Comm {
+        name: comm,
+        is_cut: comm.len() == COMM_LEN,
+    };
+    let Invocation { exe, argv } = invocation(path, name, argv);
+    let rest = argv.get(1..).unwrap_or_default();
+    let (args, args_end) = join_args(rest);
+    Ident {
+        comm: comm.to_string(),
+        exe,
+        argc: u16::try_from(rest.len()).unwrap_or(u16::MAX),
+        args,
+        args_end,
+    }
+}
+
+fn split_nul(bytes: &[u8]) -> Vec<String> {
+    let bytes = bytes.strip_suffix(b"\0").unwrap_or(bytes);
+    if bytes.is_empty() {
+        return Vec::new();
+    }
+    bytes
+        .split(|byte| *byte == 0)
+        .map(|part| String::from_utf8_lossy(part).into_owned())
+        .collect()
 }
 
 fn pids(root: &Path) -> Result<Vec<Pid>, CollectError> {
@@ -226,6 +275,7 @@ fn parse_btime(text: &str) -> Option<u64> {
 #[cfg(test)]
 mod fake {
     use std::fs;
+    use std::os::unix::fs::symlink;
     use std::path::{Path, PathBuf};
 
     pub const FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/linux-procs");
@@ -244,6 +294,7 @@ mod fake {
         pub ppid: u32,
         pub ticks: u64,
         pub start: u64,
+        pub argv: &'a [&'a str],
     }
 
     impl FakeProc {
@@ -273,6 +324,11 @@ mod fake {
             )
             .unwrap();
             fs::write(dir.join("status"), fixture("status")).unwrap();
+            let mut cmdline = p.argv.join("\0");
+            if !cmdline.is_empty() {
+                cmdline.push('\0');
+            }
+            fs::write(dir.join("cmdline"), cmdline).unwrap();
         }
 
         pub fn set_ticks(&self, p: &FakePid, ticks: u64) {
@@ -281,6 +337,10 @@ mod fake {
 
         pub fn write(&self, relative: &str, contents: &str) {
             fs::write(self.dir.path().join(relative), contents).unwrap();
+        }
+
+        pub fn link(&self, relative: &str, target: &str) {
+            symlink(target, self.dir.path().join(relative)).unwrap();
         }
 
         pub fn kill(&self, pid: u32) {
@@ -321,6 +381,7 @@ mod tests {
         ppid: 1,
         ticks: 50,
         start: 9000,
+        argv: &["-bash"],
     };
     const SERVER: FakePid = FakePid {
         pid: 412,
@@ -328,6 +389,7 @@ mod tests {
         ppid: 300,
         ticks: 100,
         start: 12_000,
+        argv: &["/usr/bin/node", "server.js", "--port", "8080"],
     };
 
     #[test]
@@ -344,6 +406,62 @@ mod tests {
                 stime: 120,
                 starttime: 987_654,
             }
+        );
+    }
+
+    fn titled(exe: &str, comm: &str, title: &str) -> Ident {
+        let fake = FakeProc::new();
+        fake.spawn(&FakePid {
+            comm,
+            argv: &[title],
+            ..SERVER
+        });
+        fake.link("412/exe", exe);
+        read_ident(&fake.pid_dir(SERVER.pid), comm)
+    }
+
+    #[test]
+    fn a_rewritten_title_puts_only_its_program_in_exe() {
+        let title = "npm exec mcp-remote https://host.test/v1/hunter2";
+        let ident = titled("/usr/bin/node", "npm exec mcp-re", title);
+        assert_eq!(ident.exe, "npm");
+        assert_eq!(
+            ident.args.as_deref(),
+            Some("exec mcp-remote https://host.test/v1/hunter2")
+        );
+
+        let chrome = "/opt/google/chrome/chrome --type=renderer --key a/hunter2";
+        let ident = titled("/opt/google/chrome/chrome", "chrome", chrome);
+        assert_eq!(ident.exe, "chrome");
+    }
+
+    #[test]
+    fn an_empty_argv0_leaves_the_name_to_the_kernel() {
+        let fake = FakeProc::new();
+        fake.link("exe", "/usr/bin/yes");
+        for (cmdline, args) in [("\0hunter2\0", "hunter2"), ("\0\0k\0", " k")] {
+            fake.write("cmdline", cmdline);
+            fake.write("environ", "KEY=hunter3\0");
+            let ident = read_ident(&fake.root(), "yes");
+            assert_eq!(ident.exe, "yes");
+            assert_eq!(ident.args.as_deref(), Some(args));
+        }
+        fake.write("cmdline", "\0");
+        assert_eq!(read_ident(&fake.root(), "yes").args, None);
+    }
+
+    #[test]
+    fn a_process_without_argv_is_named_by_comm() {
+        let fake = FakeProc::new();
+        fake.spawn(&FakePid {
+            argv: &[],
+            ..SERVER
+        });
+
+        let ident = read_ident(&fake.pid_dir(SERVER.pid), "zombie");
+        assert_eq!(
+            (ident.exe.as_str(), ident.argc, ident.args),
+            ("zombie", 0, None)
         );
     }
 
@@ -376,6 +494,8 @@ mod tests {
         );
         let server = &got.rows[1];
         assert_eq!(server.exe, "node");
+        assert_eq!(server.argc, 3);
+        assert_eq!(server.args.as_deref(), Some("server.js --port 8080"));
         assert_eq!(server.ppid, Pid(300));
         assert_eq!(server.uid, 1000);
         assert_eq!(server.mem, Bytes(204_800 * 1024));
@@ -424,6 +544,7 @@ mod tests {
             comm: "python3",
             start: 20_000,
             ticks: 7,
+            argv: &["/usr/bin/python3", "app.py"],
             ..SERVER
         };
         fake.spawn(&reused);
@@ -432,6 +553,24 @@ mod tests {
         assert_eq!(got.rows[0].key.start, 20_000);
         assert_eq!(got.rows[0].exe, "python3");
         assert_eq!(collector.seen.len(), 1);
+    }
+
+    #[test]
+    fn an_exec_under_the_same_key_is_read_again() {
+        let fake = FakeProc::new();
+        let shim = FakePid {
+            comm: "bash",
+            argv: &["bash", "/home/u/.local/shims/claude"],
+            ..SERVER
+        };
+        fake.spawn(&shim);
+        let mut collector = ProcsCollector::with_root(fake.root());
+        sample(&mut collector, None);
+
+        fake.spawn(&SERVER);
+        let got = sample(&mut collector, Some(Duration::from_secs(2))).unwrap();
+        assert_eq!(got.rows[0].exe, "node");
+        assert_eq!(got.rows[0].argc, 3);
     }
 
     #[test]
