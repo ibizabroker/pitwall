@@ -11,6 +11,7 @@ use pitwall_core::units::UnixMillis;
 use pitwall_core::{Collector, DaemonSettings};
 
 const PROMPT: &str = r#"{"type":"user","timestamp":"2026-01-05T09:00:00Z","cwd":"/work/app","message":{"content":"go"}}"#;
+const TURN_END: &str = r#"{"type":"system","subtype":"turn_duration"}"#;
 
 fn reader() -> ClaudeReader {
     ClaudeReader::new(&DaemonSettings::default(), Homes::default()).with_limits(limits(
@@ -195,6 +196,56 @@ fn a_file_added_in_the_same_time_step_as_a_listing_is_found_by_the_next() {
 }
 
 #[test]
+fn the_first_sample_knows_the_state_while_the_totals_are_still_being_read() {
+    let mut account = Account::new();
+    let mut lines = long_transcript(40);
+    lines.push(message("end", "end_turn", 5, ""));
+    account.write("long", &lines);
+
+    account.sample();
+    let row = account.row("long");
+    assert!(row.reading);
+    assert_eq!(row.tail, Tail::TurnEnded);
+    assert_eq!(row.model.as_deref(), Some("model-end"));
+    assert_eq!(row.cwd.as_deref(), Some(Path::new("/work/app")));
+    assert!(row.first_record_at.is_some());
+    assert!(row.tokens.input < 45, "{:?}", row.tokens);
+
+    account.sample_until_read("long");
+    let row = account.row("long");
+    assert_eq!(row.tokens.input, 45);
+    assert_eq!(row.tail, Tail::TurnEnded);
+    let split: u64 = row
+        .tokens_by_model
+        .iter()
+        .map(|used| used.tokens.input)
+        .sum();
+    assert_eq!(split, 45);
+}
+
+#[test]
+fn records_written_during_the_read_move_the_state_and_count_once() {
+    let mut account = Account::new();
+    let mut lines = long_transcript(80);
+    lines.push(message("ask", "tool_use", 7, &call("ask")));
+    let path = account.write("long", &lines);
+
+    account.sample();
+    assert_eq!(account.row("long").tail, Tail::ToolCallPending);
+
+    let mut file = OpenOptions::new().append(true).open(&path).unwrap();
+    let done = message("done", "end_turn", 9, "");
+    writeln!(file, "{}\n{done}\n{TURN_END}", result("ask", 10)).unwrap();
+    account.sample();
+    let row = account.row("long");
+    assert!(row.reading);
+    assert_eq!(row.tail, Tail::TurnEnded);
+
+    account.sample_until_read("long");
+    assert_eq!(account.row("long").tokens.input, 80 + 7 + 9);
+}
+
+#[test]
 fn a_file_replaced_or_truncated_during_the_read_restarts_the_totals() {
     for in_place in [false, true] {
         let mut account = Account::new();
@@ -218,6 +269,20 @@ fn a_file_replaced_or_truncated_during_the_read_restarts_the_totals() {
         assert_eq!(row.tokens.input, 3, "in place: {in_place}");
         assert_eq!(row.tail, Tail::TurnEnded);
     }
+}
+
+#[test]
+fn a_last_line_wider_than_the_first_window_still_gives_the_state() {
+    let mut account = Account::new();
+    let mut lines = long_transcript(40);
+    lines.push(message("big", "tool_use", 1, &call("big")));
+    lines.push(result("big", 6 << 20));
+    account.write("long", &lines);
+
+    account.sample();
+    let row = account.row("long");
+    assert!(row.reading);
+    assert_eq!(row.tail, Tail::InProgress);
 }
 
 #[test]
