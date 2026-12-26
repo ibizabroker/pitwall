@@ -1,6 +1,7 @@
 use pitwall_core::names::ProcessKind;
 use pitwall_core::snapshot::{
-    Activity, Cost, CostBasis, Harness, Session, SessionState, WaitReason,
+    Activity, Cost, CostBasis, Harness, Mux, Session, SessionState, TerminalApp, TerminalRef,
+    WaitReason,
 };
 use pitwall_core::units::{Bytes, UnixMillis, Usd};
 
@@ -62,6 +63,31 @@ fn quiet(session: &Session, now: UnixMillis) -> (String, Tone) {
         _ => NOT_SURE.into(),
     };
     (text, Tone::Mute)
+}
+
+pub fn terminal_name(terminal: &TerminalRef) -> Option<&'static str> {
+    Some(match (&terminal.app, &terminal.mux) {
+        (TerminalApp::Rex { .. }, _) => "Rex",
+        (TerminalApp::Iterm2 { .. }, _) => "iTerm2",
+        (TerminalApp::Ghostty, _) => "Ghostty",
+        (TerminalApp::WezTerm { .. }, _) => "WezTerm",
+        (TerminalApp::Kitty { .. }, _) => "kitty",
+        (TerminalApp::AppleTerminal, _) => "Terminal",
+        (TerminalApp::Konsole { .. }, _) => "Konsole",
+        (TerminalApp::Alacritty { .. }, _) => "Alacritty",
+        (TerminalApp::Warp, _) => "Warp",
+        (TerminalApp::VsCode { fork }, _) => match fork.as_str() {
+            "cursor" => "Cursor",
+            "windsurf" => "Windsurf",
+            _ => "VS Code",
+        },
+        (TerminalApp::JetBrains, _) => "JetBrains",
+        (TerminalApp::GnomeTerminal, _) => "GNOME Terminal",
+        (TerminalApp::Unknown, Some(Mux::Tmux { .. })) => "tmux",
+        (TerminalApp::Unknown, Some(Mux::Zellij { .. })) => "Zellij",
+        (TerminalApp::Unknown, Some(Mux::Screen { .. })) => "screen",
+        (TerminalApp::Unknown, _) => return None,
+    })
 }
 
 pub fn shows(view: View) -> &'static str {
