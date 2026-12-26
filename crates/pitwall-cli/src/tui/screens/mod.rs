@@ -9,7 +9,7 @@ pub mod settings;
 pub mod stop;
 #[cfg(test)]
 pub mod testing;
-
+pub mod welcome;
 pub mod words;
 
 use pitwall_core::Snapshot;
@@ -44,7 +44,7 @@ impl View {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Overlay {
     Search,
-
+    Welcome,
     Settings,
 }
 
@@ -54,7 +54,7 @@ pub enum Screen {
     Session,
     Search,
     Stop,
-
+    Welcome,
     Settings,
 }
 
@@ -68,7 +68,7 @@ impl From<Overlay> for Screen {
     fn from(overlay: Overlay) -> Self {
         match overlay {
             Overlay::Search => Self::Search,
-
+            Overlay::Welcome => Self::Welcome,
             Overlay::Settings => Self::Settings,
         }
     }
@@ -145,7 +145,7 @@ pub struct Screens {
     pub session: session::State,
     pub search: search::State,
     pub stop: stop::State,
-
+    pub welcome: welcome::State,
     pub settings: settings::State,
 }
 
@@ -160,7 +160,7 @@ impl Screens {
             Screen::Session => session::demand(&self.session),
             Screen::Search => search::demand(&self.search),
             Screen::Stop => stop::demand(&self.stop),
-
+            Screen::Welcome => welcome::demand(&self.welcome),
             Screen::Settings => settings::demand(&self.settings),
         }
     }
@@ -175,7 +175,7 @@ impl Screens {
             Screen::Session => session::draw(ui, area, &self.session, world),
             Screen::Search => search::draw(ui, area, &self.search, world),
             Screen::Stop => stop::draw(ui, area, &self.stop, world),
-
+            Screen::Welcome => welcome::draw(ui, area, &self.welcome, world),
             Screen::Settings => settings::draw(ui, area, &self.settings, world),
         }
     }
@@ -190,7 +190,7 @@ impl Screens {
             Screen::Session => Action::OneSession(session::Msg::Shown),
             Screen::Search => Action::Search(search::Msg::Shown),
             Screen::Stop => Action::StopDialog(stop::Msg::Shown),
-
+            Screen::Welcome => Action::Welcome(welcome::Msg::Shown),
             Screen::Settings => Action::Settings(settings::Msg::Shown),
         }
     }
@@ -205,7 +205,7 @@ impl Screens {
             Action::OneSession(msg) => session::update(&mut self.session, msg, world),
             Action::Search(msg) => search::update(&mut self.search, msg, world),
             Action::StopDialog(msg) => stop::update(&mut self.stop, msg, world),
-
+            Action::Welcome(msg) => welcome::update(&mut self.welcome, msg, world),
             Action::Settings(msg) => settings::update(&mut self.settings, msg, world),
             shell => return Err(shell),
         })
@@ -214,7 +214,58 @@ impl Screens {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use super::*;
+    use crate::tui::ui::Size;
+    use crate::tui::ui::testing::Bench;
+
+    #[test]
+    fn a_mac_is_named_on_a_mac_only() {
+        let everything = testing::fixture();
+        let mut nothing = everything.clone();
+        nothing.sessions = Arc::default();
+        nothing.usage = Arc::default();
+        nothing.events = Arc::default();
+        let tabs = View::ALL.map(|(view, _)| Screen::Tab(view));
+        let rest = [
+            Screen::Session,
+            Screen::Search,
+            Screen::Stop,
+            Screen::Welcome,
+            Screen::Settings,
+        ];
+        let agent = everything.sessions[0].agent;
+        for (mut snapshot, os) in [everything, nothing]
+            .into_iter()
+            .flat_map(|snapshot| [Os::Macos, Os::Linux].map(|os| (snapshot.clone(), os)))
+        {
+            Arc::make_mut(&mut snapshot.host).os = os;
+            testing::with_world(|world| {
+                let world = &World {
+                    snapshot: &snapshot,
+                    ..*world
+                };
+                let mut screens = Screens::default();
+                screens.session.agent = Some(agent);
+                screens.stop.plan = crate::tui::actions::plan(world.me, &snapshot, &[agent]);
+                let mut named = 0;
+                for screen in tabs.into_iter().chain(rest) {
+                    let mut bench = Bench::new(200, 200);
+                    let area = bench.buf.area;
+                    bench.draw(Size::of(204, 72), |ui| {
+                        screens.draw(screen, ui, area, world);
+                    });
+                    let text = bench.text();
+                    let mut words = text.split(|c: char| !c.is_alphanumeric());
+                    let mac = words.any(|word| word == "Mac" || word == "Option");
+                    assert!(os == Os::Macos || !mac, "{screen:?}:\n{text}");
+                    named += usize::from(mac);
+                }
+                assert!(os == Os::Linux || named >= 5, "{named} screens name it");
+            });
+        }
+    }
 
     #[test]
     fn processor_use_is_a_share_of_the_whole_computer() {

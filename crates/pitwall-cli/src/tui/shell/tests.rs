@@ -237,15 +237,15 @@ fn tab_and_arrows_move_the_focus_and_enter_presses_it() {
         rig.key(KeyCode::Up, world);
         rig.key(KeyCode::Enter, world);
         assert_eq!(rig.shell.page(), Screen::Tab(View::Agents));
-        for _ in 0..8 {
+        for _ in 0..9 {
             rig.key(KeyCode::Tab, world);
         }
         rig.key(KeyCode::BackTab, world);
         rig.key(KeyCode::Enter, world);
         assert_eq!(
             rig.shell.page(),
-            Screen::Settings,
-            "Settings follows the tabs"
+            Screen::Welcome,
+            "Help follows the tabs and Settings"
         );
         rig.key(KeyCode::Esc, world);
         assert_eq!(rig.shell.page(), Screen::Tab(View::Agents));
@@ -276,6 +276,25 @@ fn esc_on_processes_puts_the_chosen_row_down_and_stays_on_the_tab() {
         rig.key(KeyCode::Esc, world);
         assert!(!rig.draw(world).join("\n").contains("Stop it"));
         assert_eq!(rig.shell.top(), Screen::Tab(View::Processes));
+    });
+}
+
+#[test]
+fn welcome_opens_by_itself_once_and_enter_starts() {
+    with_world(|world| {
+        let mut rig = Rig::new(132, 40);
+        rig.shell.greet(world, || true);
+        assert_eq!(rig.shell.top(), Overlay::Welcome.into());
+        rig.draw(world);
+        rig.key(KeyCode::Enter, world);
+        assert_eq!(rig.shell.top(), Screen::Tab(View::Machine));
+        rig.shell.greet(world, || false);
+        assert_eq!(rig.shell.top(), Screen::Tab(View::Machine));
+        rig.keys(",", world);
+        rig.shell
+            .greet(world, || panic!("a page the user opened stays"));
+        rig.keys("?", world);
+        assert_eq!(rig.shell.top(), Overlay::Welcome.into());
     });
 }
 
@@ -1433,7 +1452,7 @@ fn the_header_stays_where_it_is_when_agents_start_and_stop_waiting() {
         for width in (40..=60).chain(78..=90).chain([100, 119, 120, 132, 208]) {
             let calm = places(width, 0);
             assert!(calm[1..].iter().all(Option::is_some), "{width}: {calm:?}");
-            assert_eq!(calm[0].is_some(), !(80..82).contains(&width), "{width}");
+            assert_eq!(calm[0].is_some(), !(80..86).contains(&width), "{width}");
             for waiting in [1, 7, 12, 99, 150] {
                 assert_eq!(places(width, waiting), calm, "{width} with {waiting}");
             }

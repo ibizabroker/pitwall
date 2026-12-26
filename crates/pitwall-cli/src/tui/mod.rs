@@ -261,10 +261,15 @@ fn event_loop(
                         continue;
                     };
                     snapshot.redact_emails(&saves.config.view);
+                    let first = feed.snapshot.is_none();
                     let daemon = snapshot.pitwall.clone();
                     if feed.accept_if_new(*snapshot, &mut pace) {
                         shell.fed();
                         shell.cost = Some(feed.meter.read(&daemon, own_use(), Instant::now()));
+                    }
+                    if let Some(world) = feed.world(&saves.config).filter(|_| first) {
+                        shell.greet(&world, first_time);
+                        line.ask(shell.demand());
                     }
                 }
                 Msg::Link(link::Update::Down) => {
@@ -378,6 +383,10 @@ fn finish(saves: &mut Saves, rx: &Receiver<Msg>) -> crate::Result {
         Some(Saving::Failed(why)) => Err(why.into()),
         _ => Ok(()),
     }
+}
+
+fn first_time() -> bool {
+    !pitwall_core::history::welcomed() && pitwall_core::history::mark_welcomed().is_ok()
 }
 
 fn draw_synchronized(
