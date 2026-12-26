@@ -4,6 +4,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 use std::{env, fs, io};
 
+use clap::ValueEnum;
 use pitwall_core::snapshot::Threshold;
 use pitwall_core::units::UnixMillis;
 use pitwall_core::{DaemonConfig, DaemonSettings, ViewSettings};
@@ -68,7 +69,55 @@ pub struct ConfigArgs {
         help = "Never run the claude and codex commands"
     )]
     pub no_live_checks: bool,
+    #[arg(
+        long,
+        global = true,
+        value_name = "THEME",
+        help = "Colours to draw with [config: theme]"
+    )]
+    pub theme: Option<ThemeChoice>,
+    #[arg(
+        long,
+        global = true,
+        overrides_with = "no_mouse",
+        help = "Click and scroll with the mouse [config: mouse]"
+    )]
+    pub mouse: bool,
+    #[arg(
+        long,
+        global = true,
+        overrides_with = "mouse",
+        help = "Leave the mouse to the terminal, so dragging selects text"
+    )]
+    pub no_mouse: bool,
+    #[arg(
+        long,
+        global = true,
+        value_name = "WHEN",
+        help = "Draw cards and charts as terminal images [config: graphics, env: PITWALL_GRAPHICS]"
+    )]
+    pub graphics: Option<GraphicsChoice>,
 }
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum)]
+pub enum ThemeChoice {
+    #[default]
+    RacingGreen,
+    Paper,
+    #[value(help = "The terminal's own colours")]
+    Terminal,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum)]
+pub enum GraphicsChoice {
+    #[default]
+    #[value(help = "When the terminal says it can")]
+    Auto,
+    On,
+    Off,
+}
+
+const GRAPHICS_ENV: &str = "PITWALL_GRAPHICS";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Thresholds(pub Vec<Threshold>);
@@ -78,6 +127,9 @@ pub struct Config {
     pub path: Option<PathBuf>,
     pub daemon: DaemonConfig,
     pub view: ViewSettings,
+    pub theme: ThemeChoice,
+    pub mouse: bool,
+    pub graphics: GraphicsChoice,
 }
 
 impl Default for Config {
@@ -86,6 +138,9 @@ impl Default for Config {
             path: None,
             daemon: DaemonConfig::new(DaemonSettings::default(), None, UnixMillis(0)),
             view: ViewSettings::default(),
+            theme: ThemeChoice::default(),
+            mouse: true,
+            graphics: GraphicsChoice::default(),
         }
     }
 }
@@ -118,8 +173,22 @@ pub fn load(args: &ConfigArgs) -> crate::Result<Config> {
         }
     }
     config.daemon = DaemonConfig::new(config.daemon.settings, path.as_deref(), read_at);
-    Overrides::from(args).apply(&mut config);
+    let mut flags = Overrides::from(args);
+    flags.graphics = graphics_override(args.graphics, env::var_os(GRAPHICS_ENV))?;
+    flags.apply(&mut config);
     Ok(config)
+}
+
+fn graphics_override(
+    flag: Option<GraphicsChoice>,
+    variable: Option<OsString>,
+) -> Result<Option<GraphicsChoice>, String> {
+    match variable {
+        Some(value) if flag.is_none() && !value.is_empty() => {
+            parse_choice(GRAPHICS_ENV, &value.to_string_lossy()).map(Some)
+        }
+        _ => Ok(flag),
+    }
 }
 
 fn default_path(xdg_config_home: Option<OsString>, home: Option<OsString>) -> Option<PathBuf> {
@@ -143,6 +212,9 @@ struct Overrides {
     show_account_email: Option<bool>,
     full_cmd: Option<bool>,
     line_format: Option<String>,
+    theme: Option<ThemeChoice>,
+    mouse: Option<bool>,
+    graphics: Option<GraphicsChoice>,
 }
 
 impl Overrides {
@@ -154,6 +226,9 @@ impl Overrides {
         set(&mut daemon.idle_exit, self.idle_exit);
         set(&mut view.show_account_email, self.show_account_email);
         set(&mut view.full_cmd, self.full_cmd);
+        set(&mut config.theme, self.theme);
+        set(&mut config.mouse, self.mouse);
+        set(&mut config.graphics, self.graphics);
         if self.line_format.is_some() {
             view.line_format = self.line_format;
         }
@@ -176,6 +251,9 @@ impl From<&ConfigArgs> for Overrides {
             show_account_email: args.show_account_email.then_some(true),
             full_cmd: args.full_cmd.then_some(true),
             line_format: None,
+            theme: args.theme,
+            mouse: switch(args.mouse, args.no_mouse),
+            graphics: args.graphics,
         }
     }
 }
@@ -199,6 +277,9 @@ struct File {
     show_account_email: Option<bool>,
     full_cmd: Option<bool>,
     line: Option<LineSection>,
+    theme: Option<String>,
+    graphics: Option<String>,
+    mouse: Option<bool>,
     #[serde(flatten)]
     unknown: BTreeMap<String, toml::Value>,
 }
@@ -248,8 +329,28 @@ fn parse(text: &str) -> Result<Parsed, String> {
             show_account_email: file.show_account_email,
             full_cmd: file.full_cmd,
             line_format,
+            theme: file
+                .theme
+                .map(|text| parse_choice("theme", &text))
+                .transpose()?,
+            graphics: file
+                .graphics
+                .map(|text| parse_choice("graphics", &text))
+                .transpose()?,
+            mouse: file.mouse,
         },
         unknown,
+    })
+}
+
+fn parse_choice<T: ValueEnum>(key: &str, text: &str) -> Result<T, String> {
+    T::from_str(text, false).map_err(|_| {
+        let names: Vec<String> = T::value_variants()
+            .iter()
+            .filter_map(T::to_possible_value)
+            .map(|value| value.get_name().to_owned())
+            .collect();
+        format!("{key}: `{text}` is not one of {}", names.join(", "))
     })
 }
 
@@ -325,6 +426,8 @@ live_checks = false
 idle_exit = "5m"
 show_account_email = true
 full_cmd = true
+theme = "paper"
+mouse = false
 
 [line]
 format = "{used} {reset}"
@@ -372,6 +475,7 @@ format = "{used} {reset}"
                 line_format: Some("{used} {reset}".to_owned()),
             }
         );
+        assert_eq!((config.theme, config.mouse), (ThemeChoice::Paper, false));
     }
 
     #[test]
@@ -386,18 +490,48 @@ format = "{used} {reset}"
                 "--idle-exit",
                 "1m",
                 "--live-checks",
+                "--theme",
+                "terminal",
+                "--mouse",
             ],
         );
         assert_eq!(config.daemon.thresholds, [Threshold::P50, Threshold::P100]);
         assert_eq!(config.daemon.interval, Duration::from_secs(2));
         assert_eq!(config.daemon.idle_exit, Duration::from_secs(60));
         assert!(config.daemon.live_checks);
+        assert_eq!((config.theme, config.mouse), (ThemeChoice::Terminal, true));
         let config = resolve(
             "",
-            &["--show-account-email", "--full-cmd", "--no-live-checks"],
+            &[
+                "--show-account-email",
+                "--full-cmd",
+                "--no-live-checks",
+                "--no-mouse",
+            ],
         );
         assert!(config.view.show_account_email && config.view.full_cmd);
-        assert!(!config.daemon.live_checks);
+        assert!(!config.daemon.live_checks && !config.mouse);
+    }
+
+    #[test]
+    fn graphics_comes_from_the_option_then_the_variable_then_the_file() {
+        assert_eq!(
+            resolve("graphics = 'off'", &[]).graphics,
+            GraphicsChoice::Off
+        );
+        assert_eq!(resolve("", &[]).graphics, GraphicsChoice::Auto);
+        let pick = |flag, variable: &str| graphics_override(flag, Some(OsString::from(variable)));
+        assert_eq!(pick(None, "on"), Ok(Some(GraphicsChoice::On)));
+        assert_eq!(pick(None, ""), Ok(None));
+        assert_eq!(
+            pick(Some(GraphicsChoice::Off), "on"),
+            Ok(Some(GraphicsChoice::Off))
+        );
+        let err = pick(None, "maybe").expect_err("not a choice");
+        assert!(
+            err.contains("PITWALL_GRAPHICS") && err.contains("auto, on, off"),
+            "{err}"
+        );
     }
 
     #[test]
@@ -450,6 +584,9 @@ format = "{used} {reset}"
             ("interval = '25h'", "interval"),
             ("thresholds = [60]", "thresholds"),
             ("live_checks = 'yes'", "live_checks"),
+            ("theme = 'blue'", "theme"),
+            ("mouse = 'yes'", "mouse"),
+            ("graphics = 'some'", "graphics"),
         ] {
             let err = parse(text).expect_err(text);
             assert!(err.contains(needle), "{text}: {err}");
