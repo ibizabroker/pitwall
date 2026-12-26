@@ -1,0 +1,29 @@
+{
+  "numStartups": 42,
+  "projects": { "/home/someone/repo": { "allowedTools": [], "history": [] } },
+  "oauthAccount": {
+    "accountUuid": "00000000-0000-4000-8000-000000000001",
+    "emailAddress": "someone@example.com",
+    "organizationUuid": "00000000-0000-4000-8000-000000000002",
+    "organizationName": "Example Org",
+    "displayName": "Someone",
+    "billingType": "stripe_subscription",
+    "organizationType": "claude_max",
+    "organizationRateLimitTier": "default_claude_max_20x",
+    "userRateLimitTier": null
+  },
+  "cachedUsageUtilization": {
+    "fetchedAtMs": 1766271600000,
+    "accountUuid": "00000000-0000-4000-8000-000000000001",
+    "utilization": {
+      "five_hour": { "utilization": 13, "utilization_precise": 12.9, "resets_at": "2025-12-21T06:00:00+00:00", "used_dollars": null },
+      "seven_day": { "utilization": 51, "utilization_precise": 50.3, "resets_at": "2025-12-21T05:00:00.250+00:00" },
+      "seven_day_opus": null,
+      "seven_day_sonnet": { "utilization": 100, "resets_at": "2025-12-24T05:00:00Z" },
+      "seven_day_oauth_apps": null,
+      "extra_usage": { "is_enabled": true, "currency": "USD", "used_credits": 1234, "monthly_limit": 5000, "decimal_places": 2 },
+      "limits": [ { "kind": "session", "group": "session", "percent": 13, "resets_at": "2025-12-21T06:00:00+00:00" } ],
+      "spend": { "used": { "amount_minor": 0, "currency": "USD", "exponent": 2 } }
+    }
+  }
+}

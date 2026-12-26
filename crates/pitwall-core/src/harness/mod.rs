@@ -1,3 +1,4 @@
+pub mod claude;
 pub(crate) mod split;
 
 use std::ffi::OsString;
@@ -11,9 +12,17 @@ use std::time::UNIX_EPOCH;
 
 use memchr::memchr;
 
-use crate::collector::AllowedEnv;
+use crate::collector::{AllowedEnv, Collector};
+use crate::settings::DaemonSettings;
 use crate::snapshot::{AccountId, Harness};
 use crate::units::UnixMillis;
+
+pub fn collectors(settings: &DaemonSettings) -> Vec<Box<dyn Collector>> {
+    vec![Box::new(claude::ClaudeReader::new(
+        settings,
+        Homes::of_this_user(),
+    ))]
+}
 
 pub fn identify(name: &str, argv: &[String]) -> Option<Harness> {
     let program = argv.first().map_or(name, String::as_str);
