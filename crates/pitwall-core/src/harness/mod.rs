@@ -1,4 +1,5 @@
 pub mod claude;
+pub mod codex;
 pub mod day;
 pub mod own_total;
 pub(crate) mod split;
