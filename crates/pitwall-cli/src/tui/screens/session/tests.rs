@@ -1,5 +1,5 @@
 use pitwall_core::Snapshot;
-use pitwall_core::snapshot::{Process, Session};
+use pitwall_core::snapshot::{Os, Port, Process, Session};
 use pitwall_core::units::{Bytes, Cores, Pid};
 
 use super::*;
@@ -198,10 +198,10 @@ fn a_click_on_a_row_picks_it_and_stop_asks_about_that_one_only() {
     let mut rig = Rig::open("shop");
     let vite = rig.session().descendants[0];
     let cargo = rig.start(5001, "cargo", "test");
-    assert_eq!(rig.click("  Stop"), Some(Action::AskStop(vec![vite])));
+    assert_eq!(rig.click(" Stop  "), Some(Action::AskStop(vec![vite])));
     let title = "Tests";
     assert_eq!(rig.click(title), None);
-    assert_eq!(rig.click("  Stop"), Some(Action::AskStop(vec![cargo])));
+    assert_eq!(rig.click(" Stop  "), Some(Action::AskStop(vec![cargo])));
     let order: Vec<Action> = rig.bench.hits.order().into_iter().cloned().collect();
     let at = |action: &Action| order.iter().position(|a| a == action).unwrap();
     let picked = at(&Action::OneSession(Msg::Pick(cargo)));
@@ -212,7 +212,7 @@ fn a_click_on_a_row_picks_it_and_stop_asks_about_that_one_only() {
     );
 
     rig.snapshot.processes.rows.retain(|p| p.key != cargo);
-    assert_eq!(rig.click("  Stop"), Some(Action::AskStop(vec![vite])));
+    assert_eq!(rig.click(" Stop  "), Some(Action::AskStop(vec![vite])));
 }
 
 #[test]
@@ -243,6 +243,21 @@ fn a_session_that_goes_away_is_named_and_offers_the_way_back() {
     assert!(rig.screen().contains("shop has ended"));
     assert_eq!(rig.click("See all agents"), Some(Action::Go(View::Agents)));
     assert_eq!(rig.click("← Back"), Some(Action::Back));
+}
+
+#[test]
+fn an_address_says_who_can_reach_it() {
+    let mut rig = Rig::open("shop");
+    assert!(rig.screen().matches("Only on this Mac").count() == 2);
+    std::sync::Arc::make_mut(&mut rig.snapshot.host).os = Os::Linux;
+    let vite = rig.session().descendants[0];
+    rig.session()
+        .ports
+        .push(Port::new(3000, "0.0.0.0".parse().unwrap(), vite));
+    let screen = rig.screen();
+    assert_eq!(screen.matches("localhost:3000").count(), 1, "{screen}");
+    assert!(screen.contains("Open to your network"));
+    assert!(screen.contains("Only on this computer"));
 }
 
 #[test]

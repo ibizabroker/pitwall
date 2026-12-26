@@ -3,6 +3,7 @@ mod page;
 mod place;
 mod started;
 mod top;
+mod web;
 
 use std::cell::Cell;
 
@@ -44,6 +45,7 @@ pub fn draw(ui: &mut Ui, area: Rect, state: &State, world: &World) {
     };
     if state.opened.take() {
         ui.memory.set_scroll(started::LIST, 0);
+        ui.memory.set_scroll(web::LIST, 0);
     }
     page::draw(ui, area, session, state, world);
 }
