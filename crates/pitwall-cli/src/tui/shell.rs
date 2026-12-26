@@ -504,6 +504,9 @@ impl Shell {
                     None
                 }
                 local => {
+                    if matches!(local, Action::Limits(_)) {
+                        (self.scroll, self.pointer.focus) = (0, None);
+                    }
                     if local == Action::Agents(agents::Msg::CloseResult) {
                         self.news = None;
                     }

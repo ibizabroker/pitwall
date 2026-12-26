@@ -1,5 +1,5 @@
 use pitwall_core::snapshot::{
-    ForecastOutcome, Reading, ResetTime, Snapshot, UsageWindow, WindowState,
+    AccountId, ForecastOutcome, Reading, ResetTime, Snapshot, UsageWindow, WindowKind, WindowState,
 };
 use pitwall_core::units::UnixMillis;
 
@@ -12,6 +12,8 @@ const MINUTE_MS: u64 = 60_000;
 const HOUR_MS: f32 = 3_600_000.0;
 const DAY_MS: u64 = 86_400_000;
 const STALE_MS: u64 = 15 * MINUTE_MS;
+
+pub type Key = (AccountId, WindowKind);
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Outlook {
@@ -41,6 +43,7 @@ impl Renewal {
 }
 
 pub struct Limit<'a> {
+    pub key: Key,
     pub name: LimitName,
     pub outlook: Outlook,
     pub renewal: Option<Renewal>,
@@ -54,6 +57,7 @@ pub fn limits(snapshot: &Snapshot) -> Vec<Limit<'_>> {
         .flat_map(|account| account.windows.iter().map(move |window| (account, window)));
     windows
         .map(|(account, window)| Limit {
+            key: (account.id.clone(), window.kind),
             name: words::limit_name(usage, &account.id, window.kind, window.length_s),
             outlook: outlook(window),
             renewal: renewal(window),
