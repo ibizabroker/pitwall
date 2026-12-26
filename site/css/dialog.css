@@ -1,0 +1,44 @@
+.dialog {
+  width: min(690px, calc(100% - 24px));
+  max-height: calc(100dvh - 24px);
+  padding: 22px 26px 26px;
+  border: 1.5px solid var(--line);
+  border-radius: 12px;
+  background: var(--card);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+.dialog::backdrop { background: rgba(14, 26, 22, .78); }
+.dialog h2 { font-size: 24px; line-height: 34px; }
+.dialog-lead { margin: 6px 0 18px; color: var(--mute); }
+.dialog .close { min-width: 44px; min-height: 44px; margin: -4px -13px -4px 0; }
+.dialog .btn { min-height: 56px; }
+.dialog .btn.is-choice { min-height: 46px; }
+.dialog .btns { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(200px, 100%), 1fr)); gap: 12px; margin-top: 18px; }
+
+.stop-list { display: grid; gap: 8px; max-height: 300px; overflow-y: auto; }
+.stop-item { display: flex; align-items: center; gap: 4px 16px; min-height: 52px; padding: 8px 16px; border-radius: 6px; background: var(--raised); cursor: pointer; }
+.stop-item:hover { background: var(--hover); }
+.stop-item input { width: 20px; height: 20px; margin: 0; accent-color: var(--mint); }
+.stop-item .name { flex: 1 1 150px; }
+.stop-item .size { min-width: 58px; text-align: right; }
+.frees { margin: 16px 0; }
+
+.question { padding: 16px; border-radius: 8px; background: var(--bg); }
+.question p { margin-top: 8px; }
+
+.stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(130px, 100%), 1fr)); gap: 10px; margin-bottom: 18px; }
+.started { display: grid; grid-template-columns: minmax(0, 1fr) 40px 66px 60px; gap: 10px; align-items: center; min-height: 48px; }
+.dialog .started .btn { min-height: 44px; }
+.note { margin-top: 10px; }
+
+.choices { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(140px, 100%), 1fr)); gap: 10px; margin: 8px 0 20px; }
+.key { display: grid; grid-template-columns: 80px minmax(0, 1fr); padding: 10px 0; border-top: 1px solid var(--line); }
+
+@media (max-width: 720px) {
+  .dialog { padding: 16px; }
+  .dialog h2 { font-size: 20px; line-height: 28px; }
+  .dialog .close { margin-right: -8px; }
+  .stop-item { flex-wrap: wrap; }
+  .stop-item .size { margin-left: auto; }
+}
