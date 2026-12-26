@@ -3,11 +3,13 @@ use std::net::IpAddr;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
+pub use crate::harness::split::ModelUse;
 use crate::snapshot::{
-    Battery, Cpu, Fans, Gpu, GpuVendor, Harness, Memory, Network, Power, ProcKey, ProcScope,
-    Process, TerminalRef, Thermal,
+    AccountId, Battery, Cpu, ExtraUsage, Fans, Gpu, GpuVendor, Harness, LiveCheckState, Memory,
+    Network, Power, ProcKey, ProcScope, Process, Reading, TerminalRef, Thermal, TokenTotals,
+    WindowKind,
 };
-use crate::units::UnixMillis;
+use crate::units::{Pid, UnixMillis, Usd};
 
 pub trait Collector: Send {
     fn name(&self) -> &'static str;
@@ -75,7 +77,10 @@ impl Demand {
 pub enum Partial {
     Cpu(Cpu),
     Memory(Memory),
-    Gpus { vendor: GpuVendor, gpus: Vec<Gpu> },
+    Gpus {
+        vendor: GpuVendor,
+        gpus: Vec<Gpu>,
+    },
     Power(Power),
     Thermal(Thermal),
     Fans(Fans),
@@ -83,6 +88,20 @@ pub enum Partial {
     Network(Network),
     Processes(ProcessSample),
     Listeners(Vec<Listener>),
+    Transcripts {
+        harness: Harness,
+        rows: Vec<TranscriptState>,
+    },
+    TranscriptClaims(Vec<TranscriptClaim>),
+    Accounts {
+        harness: Harness,
+        rows: Vec<AccountInfo>,
+    },
+    Readings(Vec<ReadingUpdate>),
+    LiveCheck {
+        account: AccountId,
+        state: LiveCheckState,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -106,6 +125,79 @@ pub struct Listener {
     pub port: u16,
     pub addr: IpAddr,
     pub owner: ProcKey,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct TranscriptState {
+    pub account: AccountId,
+    pub session_id: String,
+    pub path: PathBuf,
+    pub cwd: Option<PathBuf>,
+    pub first_record_at: Option<UnixMillis>,
+    pub last_write: UnixMillis,
+    pub tail: Tail,
+    pub tail_at: Option<UnixMillis>,
+    pub tokens: TokenTotals,
+    pub tokens_by_model: Vec<ModelUse>,
+    pub model: Option<String>,
+    pub reported_cost: Option<Usd>,
+    pub own_cost: Option<OwnCost>,
+    pub reading: bool,
+    pub today: Option<DayUsage>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct OwnCost {
+    pub usd: Usd,
+    pub since: Vec<ModelUse>,
+    pub today: Option<OwnToday>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct OwnToday {
+    pub grown: Usd,
+    pub shown: Vec<ModelUse>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct DayUsage {
+    pub since: UnixMillis,
+    pub tokens: TokenTotals,
+    pub tokens_by_model: Vec<ModelUse>,
+    pub reported_cost: Option<Usd>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TranscriptClaim {
+    pub account: AccountId,
+    pub pid: Pid,
+    pub session_id: String,
+    pub written_at: UnixMillis,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tail {
+    TurnEnded,
+    ToolCallPending,
+    InProgress,
+    Unknown,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct AccountInfo {
+    pub id: AccountId,
+    pub email: Option<String>,
+    pub plan: Option<String>,
+    pub extra: Option<ExtraUsage>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ReadingUpdate {
+    pub account: AccountId,
+    pub window: WindowKind,
+    pub length_s: Option<u32>,
+    pub reading: Reading,
+    pub extra: Option<ExtraUsage>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
