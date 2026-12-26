@@ -11,8 +11,9 @@ use crate::collector::{
     TranscriptState,
 };
 use crate::harness::day::{RecentUsage, local_midnight};
-use crate::harness::split::{Prompt, Split};
+use crate::harness::split::Split;
 use crate::harness::{self, FileStamp, Homes, JsonlTail, parse_timestamp};
+use crate::prices::Prompt;
 use crate::settings::DaemonSettings;
 use crate::snapshot::{
     AccountId, Harness, Reading, ReadingSource, ResetTime, TokenTotals, WindowKind,

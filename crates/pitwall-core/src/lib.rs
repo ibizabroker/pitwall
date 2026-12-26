@@ -4,6 +4,7 @@ pub mod collector;
 pub mod harness;
 pub mod names;
 pub mod platform;
+pub mod prices;
 pub mod settings;
 pub mod snapshot;
 pub mod terminal;
