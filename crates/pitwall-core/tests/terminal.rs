@@ -1,6 +1,6 @@
 use pitwall_core::collector::AllowedEnv;
 use pitwall_core::snapshot::{Mux, TerminalApp, TerminalRef};
-use pitwall_core::terminal::detect;
+use pitwall_core::terminal::{Attempt, JumpOutcome, detect, jump};
 
 fn env(vars: &[(&str, &str)]) -> AllowedEnv {
     AllowedEnv::from_vars(vars.iter().map(|(k, v)| (*k, *v)))
@@ -197,4 +197,19 @@ fn the_app_and_the_multiplexer_are_found_from_ancestors_and_variables() {
         &names(&["launchd"]),
     );
     assert_eq!(service, None, "nothing like a terminal");
+}
+
+#[test]
+fn an_unreachable_terminal_falls_back_to_text() {
+    let target = TerminalRef {
+        app: TerminalApp::Unknown,
+        mux: Some(Mux::Unknown),
+        tty: Some("/dev/ttys007".into()),
+    };
+    assert_eq!(
+        jump(&target, &Attempt::default()),
+        JumpOutcome::TextOnly {
+            location: "an unknown terminal (/dev/ttys007)".into(),
+        }
+    );
 }

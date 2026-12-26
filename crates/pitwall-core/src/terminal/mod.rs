@@ -1,3 +1,5 @@
+pub mod applescript;
+
 pub mod cmd;
 
 use std::path::PathBuf;
@@ -227,4 +229,87 @@ fn build_app(kind: AppKind, env: &AllowedEnv, ancestors: &[&str]) -> Option<Term
         AppKind::JetBrains => TerminalApp::JetBrains,
         AppKind::GnomeTerminal => TerminalApp::GnomeTerminal,
     })
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum JumpOutcome {
+    Focused { level: JumpLevel },
+    TextOnly { location: String },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum JumpLevel {
+    App,
+    Window,
+    Tab,
+    Pane,
+}
+
+pub fn jump(target: &TerminalRef, attempt: &Attempt) -> JumpOutcome {
+    let level =
+        applescript::jump(target, attempt).or_else(|| applescript::activate(&target.app, attempt));
+    match level {
+        Some(level) => JumpOutcome::Focused { level },
+        None => JumpOutcome::TextOnly {
+            location: location(target),
+        },
+    }
+}
+
+pub fn location(target: &TerminalRef) -> String {
+    let app = match &target.app {
+        TerminalApp::Rex { block } => format!("Rex block {block}"),
+        TerminalApp::Iterm2 { session_id } if !session_id.is_empty() => {
+            format!("iTerm2 session {session_id}")
+        }
+        TerminalApp::Iterm2 { .. } => "iTerm2".into(),
+        TerminalApp::Ghostty => "Ghostty".into(),
+        TerminalApp::WezTerm { pane } => format!("WezTerm pane {pane}"),
+        TerminalApp::Kitty { window, .. } => format!("kitty window {window}"),
+        TerminalApp::AppleTerminal => "Terminal".into(),
+        TerminalApp::Konsole { session, .. } => format!("Konsole session {session}"),
+        TerminalApp::Alacritty { .. } => "Alacritty".into(),
+        TerminalApp::Warp => "Warp".into(),
+        TerminalApp::VsCode { fork } => format!("{fork} terminal"),
+        TerminalApp::JetBrains => "JetBrains IDE terminal".into(),
+        TerminalApp::GnomeTerminal => "GNOME Terminal".into(),
+        TerminalApp::Unknown => "an unknown terminal".into(),
+    };
+    let mut text = match &target.mux {
+        Some(Mux::Tmux { socket, pane }) => {
+            format!("tmux pane {pane} ({}) in {app}", socket.display())
+        }
+        Some(Mux::Zellij { session, pane }) => {
+            format!("Zellij session {session} pane {pane} in {app}")
+        }
+        Some(Mux::Screen { sty, window }) => format!("screen {sty} window {window} in {app}"),
+        Some(Mux::Unknown) | None => app,
+    };
+    if let Some(tty) = &target.tty {
+        text.push_str(&format!(" ({tty})"));
+    }
+    text
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use super::*;
+
+    #[test]
+    fn location_names_the_mux_pane_app_and_tty() {
+        let target = TerminalRef {
+            app: TerminalApp::Ghostty,
+            mux: Some(Mux::Tmux {
+                socket: PathBuf::from("/tmp/tmux-501/default"),
+                pane: "%3".into(),
+            }),
+            tty: Some("/dev/ttys004".into()),
+        };
+        assert_eq!(
+            location(&target),
+            "tmux pane %3 (/tmp/tmux-501/default) in Ghostty (/dev/ttys004)"
+        );
+    }
 }
