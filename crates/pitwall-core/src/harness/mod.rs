@@ -1,5 +1,6 @@
 pub(crate) mod split;
 
+use std::ffi::OsString;
 use std::fs::{self, File, Metadata, OpenOptions};
 use std::hash::{DefaultHasher, Hasher};
 use std::io::{self, Read, Seek, SeekFrom};
@@ -11,7 +12,7 @@ use std::time::UNIX_EPOCH;
 use memchr::memchr;
 
 use crate::collector::AllowedEnv;
-use crate::snapshot::Harness;
+use crate::snapshot::{AccountId, Harness};
 use crate::units::UnixMillis;
 
 pub fn identify(name: &str, argv: &[String]) -> Option<Harness> {
@@ -115,6 +116,125 @@ pub fn config_dir(harness: Harness, env: &AllowedEnv) -> Option<PathBuf> {
         Harness::OpenCode | Harness::Unknown => None,
     };
     dir.map(PathBuf::from)
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Homes {
+    home: Option<PathBuf>,
+    claude_config_dir: Option<OsString>,
+    codex_home: Option<OsString>,
+}
+
+impl Homes {
+    pub fn of_this_user() -> Self {
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        Self {
+            claude_config_dir: std::env::var_os("CLAUDE_CONFIG_DIR"),
+            codex_home: std::env::var_os("CODEX_HOME"),
+            home,
+        }
+    }
+
+    pub fn accounts(&self, harness: Harness, agent_dirs: &[(Harness, PathBuf)]) -> Vec<AccountId> {
+        let env_dir = match harness {
+            Harness::ClaudeCode => self.claude_config_dir.clone(),
+            Harness::Codex => self.codex_home.clone(),
+            Harness::OpenCode | Harness::Unknown => None,
+        };
+        discover_accounts(harness, self.home.as_deref(), env_dir, agent_dirs)
+    }
+}
+
+fn conventional(harness: Harness) -> Option<(&'static str, &'static [&'static str])> {
+    match harness {
+        Harness::ClaudeCode => Some((".claude", &["projects", ".claude.json", "settings.json"])),
+        Harness::Codex => Some((".codex", &["sessions", "auth.json", "config.toml"])),
+        Harness::OpenCode | Harness::Unknown => None,
+    }
+}
+
+pub fn has_config(id: &AccountId) -> bool {
+    conventional(id.harness)
+        .is_some_and(|(_, markers)| markers.iter().any(|marker| id.dir.join(marker).exists()))
+}
+
+fn discover_accounts(
+    harness: Harness,
+    home: Option<&Path>,
+    env_dir: Option<OsString>,
+    agent_dirs: &[(Harness, PathBuf)],
+) -> Vec<AccountId> {
+    let mut candidates = Vec::new();
+    if let (Some(home), Some((prefix, markers))) = (home, conventional(harness)) {
+        candidates.push(home.join(prefix));
+        let mut siblings: Vec<PathBuf> = fs::read_dir(home)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|entry| {
+                let name = entry.file_name();
+                let name = name.to_string_lossy();
+                name.strip_prefix(prefix)
+                    .is_some_and(|rest| rest.starts_with('-'))
+            })
+            .map(|entry| entry.path())
+            .filter(|dir| markers.iter().any(|marker| dir.join(marker).exists()))
+            .collect();
+        siblings.sort();
+        candidates.extend(siblings);
+    }
+    candidates.extend(env_dir.map(PathBuf::from));
+    candidates.extend(
+        agent_dirs
+            .iter()
+            .filter(|(owner, _)| *owner == harness)
+            .map(|(_, dir)| dir.clone()),
+    );
+
+    let mut seen = Vec::new();
+    let mut ids = Vec::new();
+    for dir in candidates {
+        if !dir.is_absolute() || !dir.is_dir() {
+            continue;
+        }
+        let real = fs::canonicalize(&dir).unwrap_or_else(|_| dir.clone());
+        if !seen.contains(&real) {
+            seen.push(real);
+            ids.push(AccountId { harness, dir });
+        }
+    }
+    ids
+}
+
+pub fn labels(ids: &[AccountId]) -> Vec<String> {
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    labels_under(ids, home.as_deref())
+}
+
+fn labels_under(ids: &[AccountId], home: Option<&Path>) -> Vec<String> {
+    let short = |id: &AccountId| {
+        let name = id
+            .dir
+            .file_name()
+            .unwrap_or(id.dir.as_os_str())
+            .to_string_lossy();
+        name.strip_prefix('.').unwrap_or(&name).to_owned()
+    };
+    ids.iter()
+        .map(|id| {
+            let label = short(id);
+            let shared = ids
+                .iter()
+                .any(|other| other != id && other.harness == id.harness && short(other) == label);
+            if !shared {
+                return label;
+            }
+            match home.and_then(|home| id.dir.strip_prefix(home).ok()) {
+                Some(rest) => format!("~/{}", rest.display()),
+                None => id.dir.display().to_string(),
+            }
+        })
+        .collect()
 }
 
 pub fn parse_timestamp(text: &str) -> Option<UnixMillis> {
@@ -412,6 +532,55 @@ impl JsonlTail {
 mod tests {
     use super::*;
 
+    fn mkdir(path: &Path) -> PathBuf {
+        fs::create_dir_all(path).unwrap();
+        path.to_path_buf()
+    }
+
+    fn dirs(ids: &[AccountId]) -> Vec<&Path> {
+        ids.iter().map(|id| id.dir.as_path()).collect()
+    }
+
+    #[test]
+    fn finds_conventional_env_and_agent_dirs_once_each() {
+        let root = tempfile::tempdir().unwrap();
+        let home = mkdir(&root.path().join("home"));
+        let default = mkdir(&home.join(".claude"));
+        let work = mkdir(&home.join(".claude-work/projects"));
+        let work = work.parent().unwrap();
+        mkdir(&home.join(".claude-worktrees"));
+        mkdir(&home.join(".codex"));
+        let env = mkdir(&root.path().join("elsewhere/claude"));
+        let agent = mkdir(&root.path().join("agent/.claude"));
+        let agent_dirs = [
+            (Harness::ClaudeCode, agent.clone()),
+            (Harness::ClaudeCode, default.join("../.claude")),
+            (Harness::Codex, root.path().join("ignored")),
+        ];
+
+        let ids = discover_accounts(
+            Harness::ClaudeCode,
+            Some(&home),
+            Some(env.clone().into_os_string()),
+            &agent_dirs,
+        );
+
+        assert_eq!(dirs(&ids), [default.as_path(), work, &env, &agent]);
+        assert!(ids.iter().all(|id| id.harness == Harness::ClaudeCode));
+    }
+
+    #[test]
+    fn missing_and_relative_dirs_are_skipped() {
+        let root = tempfile::tempdir().unwrap();
+        let home = mkdir(&root.path().join("home"));
+        let agent_dirs = [
+            (Harness::Codex, PathBuf::from("relative/.codex")),
+            (Harness::Codex, root.path().join("gone")),
+        ];
+        let ids = discover_accounts(Harness::Codex, Some(&home), None, &agent_dirs);
+        assert!(ids.is_empty());
+    }
+
     #[test]
     fn timestamps_parse_with_offsets_and_fractions() {
         assert_eq!(parse_timestamp("1970-01-01T00:00:00Z"), Some(UnixMillis(0)));
@@ -450,5 +619,31 @@ mod tests {
         ] {
             assert_eq!(parse_timestamp(bad), None, "{bad}");
         }
+    }
+
+    #[test]
+    fn labels_are_folder_names_until_two_collide() {
+        let home = Path::new("/home/u");
+        let id = |harness, dir: &str| AccountId {
+            harness,
+            dir: PathBuf::from(dir),
+        };
+        let ids = [
+            id(Harness::ClaudeCode, "/home/u/.claude"),
+            id(Harness::ClaudeCode, "/home/u/.claude-work"),
+            id(Harness::ClaudeCode, "/home/u/team/.claude"),
+            id(Harness::Codex, "/srv/codex"),
+            id(Harness::Codex, "/home/u/.codex"),
+        ];
+        assert_eq!(
+            labels_under(&ids, Some(home)),
+            [
+                "~/.claude",
+                "claude-work",
+                "~/team/.claude",
+                "/srv/codex",
+                "~/.codex"
+            ]
+        );
     }
 }
