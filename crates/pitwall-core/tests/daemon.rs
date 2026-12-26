@@ -9,7 +9,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use pitwall_core::client::{Client, ClientError};
+use pitwall_core::client::{Client, ClientError, Starter};
 use pitwall_core::collector::{Attention, CollectError, Collector, Ctx, Demand, Partial};
 use pitwall_core::daemon::{Bound, DaemonError, Source};
 use pitwall_core::kill::process_key;
@@ -129,7 +129,7 @@ fn config_with_idle(idle_exit: Duration) -> DaemonConfig {
 }
 
 fn client(path: &Path) -> Client {
-    Client::connect_at(path).unwrap()
+    Client::connect_with(path, no_start()).unwrap()
 }
 
 fn serve(path: &Path, source: &Fixture, idle: Duration) -> JoinHandle<Result<(), DaemonError>> {
@@ -141,6 +141,10 @@ fn serve(path: &Path, source: &Fixture, idle: Duration) -> JoinHandle<Result<(),
 fn socket_in(dir: &tempfile::TempDir) -> PathBuf {
     fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
     dir.path().join("daemon.sock")
+}
+
+fn no_start() -> Starter {
+    Arc::new(|| panic!("a daemon was already running"))
 }
 
 fn raw(path: &Path, line: &str) -> BufReader<UnixStream> {
@@ -469,6 +473,20 @@ fn a_reading_that_hangs_ends_the_daemon_while_the_client_still_waits() {
 }
 
 #[test]
+fn a_watch_that_meets_a_dying_daemon_starts_the_next_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = socket_in(&dir);
+    let dying = std::os::unix::net::UnixListener::bind(&path).unwrap();
+    let starts = Arc::new(AtomicUsize::new(0));
+    let client = Client::connect_with(&path, counting_starter(&path, &starts)).unwrap();
+    drop(dying);
+
+    let mut watch = client.watch(watching(true, ProcScope::All)).unwrap();
+    assert_eq!(watch.recv().unwrap().seq, 1);
+    assert_eq!(starts.load(Ordering::SeqCst), 1);
+}
+
+#[test]
 fn an_idle_daemon_exits_but_not_while_a_watcher_is_connected() {
     let dir = tempfile::tempdir().unwrap();
     let path = socket_in(&dir);
@@ -554,6 +572,47 @@ fn a_socket_dir_that_is_a_link_or_open_to_others_is_refused_and_left_as_it_was()
         Bound::bind(&link.join("daemon.sock"), config()),
         Err(DaemonError::UnsafeSocketDir)
     ));
+}
+
+fn counting_starter(path: &Path, starts: &Arc<AtomicUsize>) -> Starter {
+    let path = path.to_path_buf();
+    let starts = Arc::clone(starts);
+    Arc::new(move || {
+        starts.fetch_add(1, Ordering::SeqCst);
+        let source = Fixture::published();
+        drop(serve(&path, &source, IDLE));
+        Ok(())
+    })
+}
+
+#[test]
+fn racing_clients_start_one_daemon() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("fresh").join("daemon.sock");
+    let starts = Arc::new(AtomicUsize::new(0));
+
+    let clients: Vec<_> = (0..6)
+        .map(|_| {
+            let path = path.clone();
+            let start = counting_starter(&path, &starts);
+            thread::spawn(move || {
+                Client::connect_with(&path, start)
+                    .unwrap()
+                    .get(ProcScope::All)
+                    .unwrap()
+                    .seq
+            })
+        })
+        .collect();
+    for client in clients {
+        assert_eq!(client.join().unwrap(), 1);
+    }
+    assert_eq!(starts.load(Ordering::SeqCst), 1);
+    let mode = fs::metadata(path.parent().unwrap())
+        .unwrap()
+        .permissions()
+        .mode();
+    assert_eq!(mode & 0o777, 0o700);
 }
 
 #[test]

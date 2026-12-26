@@ -1,11 +1,21 @@
 use std::fmt;
+use std::fs::OpenOptions;
 use std::io::{self, BufReader};
+use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::net::UnixStream;
-use std::path::Path;
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::Arc;
+use std::thread;
+use std::time::{Duration, Instant};
 
 use crate::daemon::{self, REPLY_WAIT};
 use crate::protocol::{self, Envelope, PROTOCOL, ProtoError, Reply, Request, Response, ViewDemand};
+use crate::settings::DaemonConfig;
 use crate::snapshot::{ProcKey, ProcScope, Snapshot};
+
+const START_WAIT: Duration = Duration::from_secs(2);
 
 #[derive(Debug)]
 pub enum ClientError {
@@ -21,7 +31,7 @@ impl fmt::Display for ClientError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Io(err) => write!(f, "{err}"),
-            Self::NoDaemon => f.write_str("pitwall's background helper is not running"),
+            Self::NoDaemon => f.write_str("pitwall's background helper did not start"),
             Self::Refused(err) => {
                 let why = match err {
                     ProtoError::BadRequest { detail } => detail,
@@ -54,29 +64,56 @@ pub struct Killed {
     pub stale: Vec<ProcKey>,
 }
 
+pub type Starter = Arc<dyn Fn() -> io::Result<()> + Send + Sync>;
+
 pub struct Client {
     stream: UnixStream,
+    expect: Expect,
+}
+
+struct Expect {
+    path: PathBuf,
+    start: Starter,
 }
 
 impl Client {
-    pub fn connect() -> Result<Client, ClientError> {
-        Self::connect_at(&protocol::socket_path())
+    pub fn connect(config: &DaemonConfig, file: Option<&Path>) -> Result<Client, ClientError> {
+        Self::connect_at(&protocol::socket_path(), config, file)
     }
 
-    pub fn connect_at(path: &Path) -> Result<Client, ClientError> {
-        match connect(path) {
-            Ok(stream) => Ok(Client { stream }),
-            Err(err) if daemon_absent(&err) => Err(ClientError::NoDaemon),
-            Err(err) => Err(err.into()),
-        }
+    pub fn connect_at(
+        path: &Path,
+        config: &DaemonConfig,
+        file: Option<&Path>,
+    ) -> Result<Client, ClientError> {
+        Self::connect_with(path, starter(path, config, file))
+    }
+
+    pub fn connect_with(path: &Path, start: Starter) -> Result<Client, ClientError> {
+        let expect = Expect {
+            path: path.to_path_buf(),
+            start,
+        };
+        let stream = expect.stream()?;
+        Ok(Client { stream, expect })
     }
 
     pub fn get(self, scope: ProcScope) -> Result<Snapshot, ClientError> {
-        into_snapshot(exchange(self.stream, Request::Get { scope })?)
+        let expect = self.expect;
+        let request = Request::Get { scope };
+        let reply = match exchange(self.stream, &request)? {
+            Some(reply) => reply,
+            None => exchange(expect.stream()?, &request)?.ok_or_else(closed)?,
+        };
+        into_snapshot(reply)
     }
 
     pub fn watch(self, demand: ViewDemand) -> Result<Watch, ClientError> {
-        Watch::begin(self.stream, demand)
+        let expect = self.expect;
+        match Watch::begin(self.stream, demand) {
+            Err(ClientError::Io(err)) if was_closed(&err) => Watch::begin(expect.stream()?, demand),
+            begun => begun,
+        }
     }
 
     pub fn kill(
@@ -90,11 +127,17 @@ impl Client {
             tree,
             allow_agent,
         };
-        match exchange(self.stream, request)?.body {
+        match exchange(self.stream, &request)?.ok_or_else(closed)?.body {
             Response::Killed { signaled, stale } => Ok(Killed { signaled, stale }),
             Response::Error { error } => Err(ClientError::Refused(error)),
             other => Err(ClientError::BadReply(format!("{other:?}"))),
         }
+    }
+}
+
+impl Expect {
+    fn stream(&self) -> Result<UnixStream, ClientError> {
+        connect_or_start(&self.path, &self.start)
     }
 }
 
@@ -183,6 +226,16 @@ fn closed() -> ClientError {
     ))
 }
 
+fn was_closed(err: &io::Error) -> bool {
+    matches!(
+        err.kind(),
+        io::ErrorKind::UnexpectedEof
+            | io::ErrorKind::ConnectionReset
+            | io::ErrorKind::BrokenPipe
+            | io::ErrorKind::NotConnected
+    )
+}
+
 fn into_snapshot(reply: Reply) -> Result<Snapshot, ClientError> {
     match reply.body {
         Response::Snapshot { snapshot } => Ok(*snapshot),
@@ -191,16 +244,21 @@ fn into_snapshot(reply: Reply) -> Result<Snapshot, ClientError> {
     }
 }
 
-fn exchange(mut stream: UnixStream, request: Request) -> Result<Reply, ClientError> {
-    stream.set_read_timeout(Some(REPLY_WAIT))?;
-    protocol::write_msg(
-        &mut stream,
-        &Envelope {
-            v: PROTOCOL,
-            req: request,
-        },
-    )?;
-    protocol::read_msg(&mut BufReader::new(stream))?.ok_or_else(closed)
+fn exchange(mut stream: UnixStream, request: &Request) -> Result<Option<Reply>, ClientError> {
+    match stream.set_read_timeout(Some(REPLY_WAIT)) {
+        Err(err) if err.kind() == io::ErrorKind::InvalidInput => return Ok(None),
+        set => set?,
+    }
+    let envelope = Envelope {
+        v: PROTOCOL,
+        req: request.clone(),
+    };
+    let reply = protocol::write_msg(&mut stream, &envelope)
+        .and_then(|()| protocol::read_msg(&mut BufReader::new(stream)));
+    match reply {
+        Err(err) if was_closed(&err) => Ok(None),
+        reply => Ok(reply?),
+    }
 }
 
 fn connect(path: &Path) -> io::Result<UnixStream> {
@@ -220,4 +278,153 @@ fn daemon_absent(err: &io::Error) -> bool {
         err.kind(),
         io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
     )
+}
+
+fn starter(path: &Path, config: &DaemonConfig, file: Option<&Path>) -> Starter {
+    let dir = path.parent().map(Path::to_path_buf).unwrap_or_default();
+    let file = file.map(Path::to_path_buf);
+    let args = daemon_args(config);
+    Arc::new(move || spawn_daemon(&dir, file.as_deref(), &args))
+}
+
+fn daemon_args(config: &DaemonConfig) -> Vec<String> {
+    let (settings, saved) = (&config.settings, &config.saved.settings);
+    let mut args = Vec::new();
+    if settings.thresholds != saved.thresholds {
+        let levels: Vec<String> = settings
+            .thresholds
+            .iter()
+            .filter_map(|threshold| threshold.percent())
+            .map(|percent| format!("{}", percent.get()))
+            .collect();
+        let levels = if levels.is_empty() {
+            "none".to_owned()
+        } else {
+            levels.join(",")
+        };
+        args.push(format!("--thresholds={levels}"));
+    }
+    if settings.interval != saved.interval {
+        args.push(format!("--interval={}s", settings.interval.as_secs_f64()));
+    }
+    if settings.idle_exit != saved.idle_exit {
+        args.push(format!("--idle-exit={}s", settings.idle_exit.as_secs_f64()));
+    }
+    if settings.live_checks != saved.live_checks {
+        let on = settings.live_checks;
+        args.push(
+            if on {
+                "--live-checks"
+            } else {
+                "--no-live-checks"
+            }
+            .to_owned(),
+        );
+    }
+    args
+}
+
+fn connect_or_start(path: &Path, start: &Starter) -> Result<UnixStream, ClientError> {
+    match connect(path) {
+        Ok(stream) => return Ok(stream),
+        Err(err) if daemon_absent(&err) => {}
+        Err(err) => return Err(err.into()),
+    }
+    let dir = path.parent().ok_or(ClientError::NoDaemon)?;
+    daemon::ensure_private_dir(dir).map_err(|err| ClientError::Io(io::Error::other(err)))?;
+    let lock = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(dir.join("daemon.lock"))?;
+    lock.lock()?;
+    match connect(path) {
+        Ok(stream) => return Ok(stream),
+        Err(err) if daemon_absent(&err) => {}
+        Err(err) => return Err(err.into()),
+    }
+    start()?;
+    let deadline = Instant::now() + START_WAIT;
+    let mut pause = Duration::from_millis(5);
+    loop {
+        thread::sleep(pause);
+        match connect(path) {
+            Ok(stream) => return Ok(stream),
+            Err(err) if daemon_absent(&err) && Instant::now() < deadline => {
+                pause = (pause * 2).min(Duration::from_millis(100));
+            }
+            Err(err) if daemon_absent(&err) => return Err(ClientError::NoDaemon),
+            Err(err) => return Err(err.into()),
+        }
+    }
+}
+
+fn spawn_daemon(dir: &Path, config: Option<&Path>, args: &[String]) -> io::Result<()> {
+    let log = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .mode(0o600)
+        .open(dir.join("daemon.log"))?;
+    let mut command = Command::new(std::env::current_exe()?);
+    if let Some(config) = config {
+        command.arg("--config").arg(config);
+    }
+    command
+        .args(args)
+        .arg("daemon")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(log);
+    unsafe {
+        command.pre_exec(|| {
+            if libc::setsid() == -1 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let mut child = command.spawn()?;
+    thread::spawn(move || child.wait());
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::settings::DaemonSettings;
+    use crate::snapshot::Threshold;
+    use crate::units::UnixMillis;
+
+    #[test]
+    fn a_started_daemon_gets_a_flag_for_each_setting_that_is_not_the_files() {
+        let from_file = DaemonConfig::new(DaemonSettings::default(), None, UnixMillis(0));
+        assert!(daemon_args(&from_file).is_empty());
+
+        let with_flags = |settings| DaemonConfig {
+            settings,
+            ..from_file.clone()
+        };
+        let settings = DaemonSettings {
+            thresholds: vec![Threshold::P75, Threshold::P90],
+            interval: Duration::from_millis(500),
+            live_checks: false,
+            idle_exit: Duration::from_secs(60),
+        };
+        assert_eq!(
+            daemon_args(&with_flags(settings)),
+            [
+                "--thresholds=75,90",
+                "--interval=0.5s",
+                "--idle-exit=60s",
+                "--no-live-checks"
+            ]
+        );
+        let none = DaemonSettings {
+            thresholds: Vec::new(),
+            ..DaemonSettings::default()
+        };
+        assert_eq!(daemon_args(&with_flags(none)), ["--thresholds=none"]);
+    }
 }
