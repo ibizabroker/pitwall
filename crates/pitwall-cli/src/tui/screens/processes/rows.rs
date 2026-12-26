@@ -1,0 +1,246 @@
+use std::collections::{BTreeSet, HashMap, HashSet};
+
+use pitwall_core::names::{self, ProcessKind, ProcessLabel};
+use pitwall_core::snapshot::{Port, ProcKey, Process, Session, SessionState};
+use pitwall_core::units::{Bytes, BytesPerSec, Cores, UnixMillis, Watts};
+
+use crate::tui::actions;
+use crate::tui::screens::World;
+use crate::tui::screens::words::session_name;
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum RowId {
+    One(ProcKey),
+    App {
+        name: String,
+        session: Option<ProcKey>,
+        uid: u32,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum By {
+    Name,
+    Owner,
+    Processor,
+    Memory,
+    Port,
+    Power,
+    Disk,
+    Started,
+    Pid,
+}
+
+#[derive(Clone, Copy)]
+pub enum Owner<'a> {
+    Agent(&'a Session),
+    Left(&'a Session),
+    User,
+    OtherAccount,
+    System,
+}
+
+impl<'a> Owner<'a> {
+    fn of(process: &Process, kind: ProcessKind, session: Option<&'a Session>, me: u32) -> Self {
+        match session {
+            Some(session) if matches!(session.state, SessionState::Ended { .. }) => {
+                Self::Left(session)
+            }
+            Some(session) => Self::Agent(session),
+            None if process.uid != me && is_person(process.uid) => Self::OtherAccount,
+            None if process.uid != me || kind == ProcessKind::System => Self::System,
+            None => Self::User,
+        }
+    }
+
+    pub fn session(self) -> Option<&'a Session> {
+        match self {
+            Self::Agent(session) | Self::Left(session) => Some(session),
+            _ => None,
+        }
+    }
+
+    pub fn text(self) -> String {
+        match self {
+            Self::Agent(session) => session_name(session),
+            Self::Left(session) => format!("Left by {}", session_name(session)),
+            Self::User => "Not from an agent".into(),
+            Self::OtherAccount => "Another account".into(),
+            Self::System => "System".into(),
+        }
+    }
+}
+
+fn is_person(uid: u32) -> bool {
+    let first = if cfg!(target_os = "macos") { 501 } else { 1000 };
+    (first..60_000).contains(&uid)
+}
+
+pub struct Item<'a> {
+    pub process: &'a Process,
+    pub label: ProcessLabel,
+    pub owner: Owner<'a>,
+    pub ports: Vec<&'a Port>,
+    app: Option<String>,
+}
+
+impl Item<'_> {}
+
+pub fn items<'a>(world: &World<'a>, me: u32) -> Vec<Item<'a>> {
+    let mut sessions: HashMap<ProcKey, &Session> = HashMap::new();
+    let mut ports: HashMap<ProcKey, Vec<&Port>> = HashMap::new();
+    for session in world.snapshot.sessions.iter() {
+        let keys = session.descendants.iter().chain([&session.agent]);
+        sessions.extend(keys.map(|key| (*key, session)));
+        for port in &session.ports {
+            ports.entry(port.owner).or_default().push(port);
+        }
+    }
+    let rows = &world.snapshot.processes.rows;
+    let mut items: Vec<Item> = rows
+        .iter()
+        .map(|process| {
+            let label = names::describe(process);
+            let session = sessions.get(&process.key).copied();
+            let mut ports = ports.remove(&process.key).unwrap_or_default();
+            ports.sort_by_key(|port| port.port);
+            Item {
+                process,
+                owner: Owner::of(process, label.kind(), session, me),
+                ports,
+                app: names::app_name(process).map(Into::into),
+                label,
+            }
+        })
+        .collect();
+    let apps: HashSet<String> = items.iter().filter_map(|item| item.app.clone()).collect();
+    for item in &mut items {
+        let joins = matches!(item.label.kind(), ProcessKind::App | ProcessKind::Other);
+        if item.app.is_none() && joins && apps.contains(item.label.title()) {
+            item.app = Some(item.label.title().to_string());
+        }
+        if item.label.kind() == ProcessKind::Shell && item.owner.session().is_some() {
+            item.app = Some("Shell commands".into());
+        }
+    }
+    items
+}
+
+pub struct Entry<'t, 'a> {
+    pub id: RowId,
+    pub items: Vec<&'t Item<'a>>,
+    pub cpu: Cores,
+    pub mem: Bytes,
+    pub power: Option<Watts>,
+    pub disk: Option<BytesPerSec>,
+    pub started: UnixMillis,
+}
+
+fn disk(process: &Process) -> Option<u64> {
+    match (process.disk_read, process.disk_write) {
+        (None, None) => None,
+        (read, write) => Some(read.map_or(0, |r| r.0) + write.map_or(0, |w| w.0)),
+    }
+}
+
+impl<'t, 'a> Entry<'t, 'a> {
+    fn new(id: RowId, mut items: Vec<&'t Item<'a>>) -> Self {
+        items.sort_by_key(|item| (item.process.started_at, item.process.key));
+        let all = || items.iter().map(|item| item.process);
+        let power: Vec<f32> = all().filter_map(|p| Some(p.power?.0)).collect();
+        let disk: Vec<u64> = all().filter_map(disk).collect();
+        Self {
+            id,
+            cpu: Cores(all().map(|p| p.cpu.0).sum()),
+            mem: Bytes(all().map(|p| p.mem.0).sum()),
+            power: (!power.is_empty()).then(|| Watts(power.iter().sum())),
+            disk: (!disk.is_empty()).then(|| BytesPerSec(disk.iter().sum())),
+            started: items[0].process.started_at,
+            items,
+        }
+    }
+
+    fn one(item: &'t Item<'a>) -> Self {
+        Self::new(RowId::One(item.process.key), vec![item])
+    }
+
+    pub fn lead(&self) -> &'t Item<'a> {
+        self.items[0]
+    }
+
+    pub fn is_app(&self) -> bool {
+        self.items.len() > 1
+    }
+
+    pub fn name(&self) -> &str {
+        match &self.id {
+            RowId::App { name, .. } if self.is_app() => name,
+            _ => self.lead().label.title(),
+        }
+    }
+
+    pub fn detail(&self) -> Option<String> {
+        if self.is_app() {
+            Some(actions::count(self.items.len()))
+        } else {
+            self.lead().label.detail().map(str::to_owned)
+        }
+    }
+
+    pub fn port(&self) -> Option<&'a Port> {
+        self.items
+            .iter()
+            .find_map(|item| item.ports.first().copied())
+    }
+}
+
+fn by_processor<'t, 'a>(mut entries: Vec<Entry<'t, 'a>>) -> Vec<Entry<'t, 'a>> {
+    entries.sort_by(|a, b| b.cpu.0.total_cmp(&a.cpu.0).then_with(|| a.id.cmp(&b.id)));
+    entries
+}
+
+pub fn group<'t, 'a>(items: &'t [Item<'a>]) -> Vec<Entry<'t, 'a>> {
+    let mut groups: HashMap<RowId, Vec<&Item>> = HashMap::new();
+    for item in items {
+        let id = match &item.app {
+            Some(name) => RowId::App {
+                name: name.clone(),
+                session: item.owner.session().map(|session| session.agent),
+                uid: item.process.uid,
+            },
+            None => RowId::One(item.process.key),
+        };
+        groups.entry(id).or_default().push(item);
+    }
+    let groups = groups.into_iter();
+    by_processor(groups.map(|(id, items)| Entry::new(id, items)).collect())
+}
+
+pub struct Line<'t, 'a> {
+    pub entry: Entry<'t, 'a>,
+    pub child: bool,
+    pub open: bool,
+}
+
+pub fn lines<'t, 'a>(entries: Vec<Entry<'t, 'a>>, unfolded: &BTreeSet<RowId>) -> Vec<Line<'t, 'a>> {
+    let mut lines = Vec::new();
+    for entry in entries {
+        let open = entry.is_app() && unfolded.contains(&entry.id);
+        let inside = if open {
+            by_processor(entry.items.iter().copied().map(Entry::one).collect())
+        } else {
+            Vec::new()
+        };
+        lines.push(Line {
+            entry,
+            child: false,
+            open,
+        });
+        lines.extend(inside.into_iter().map(|entry| Line {
+            entry,
+            child: true,
+            open: false,
+        }));
+    }
+    lines
+}

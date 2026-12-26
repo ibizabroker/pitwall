@@ -1,0 +1,377 @@
+use pitwall_core::units::{BytesPerSec, UnixMillis};
+use ratatui::layout::Rect;
+
+use super::rows::{self, By, Entry, Line, Owner, RowId};
+use super::{Msg, State, act, measures_power};
+use crate::tui::actions::Action;
+use crate::tui::screens::{World, words};
+use crate::tui::ui::{Fill, Slim, Surface, Tone, Ui, layout};
+
+const LIST: &str = "processes";
+const GAP: u16 = 2;
+const METER: u16 = 8;
+
+const COLUMNS: [(By, &str, u16); 8] = [
+    (By::Processor, "Processor", 11),
+    (By::Memory, "Memory", 8),
+    (By::Owner, "Belongs to", 20),
+    (By::Port, "Port", 6),
+    (By::Started, "Started", 11),
+    (By::Power, "Power", 7),
+    (By::Disk, "Disk", 9),
+    (By::Pid, "Process ID", 12),
+];
+
+const PLACES: [By; 9] = [
+    By::Name,
+    By::Owner,
+    By::Processor,
+    By::Memory,
+    By::Port,
+    By::Power,
+    By::Disk,
+    By::Started,
+    By::Pid,
+];
+
+struct Column {
+    by: By,
+    title: &'static str,
+    x: u16,
+    width: u16,
+}
+
+fn columns(width: u16, power: bool) -> Vec<Column> {
+    let mut chosen = vec![(By::Name, "Name", 0)];
+    let mut left = width;
+    let shown = COLUMNS
+        .iter()
+        .filter(|column| power || column.0 != By::Power);
+    for &(by, title, needs) in shown {
+        let name = if chosen.len() == 1 { 12 } else { 22 };
+        if left < needs + GAP + name {
+            break;
+        }
+        left -= needs + GAP;
+        chosen.push((by, title, needs));
+    }
+    let mut widen = |by: By, most: u16, name: u16| {
+        let more = left.saturating_sub(name).min(most);
+        if let Some(column) = chosen.iter_mut().find(|column| column.0 == by) {
+            column.2 += more;
+            left -= more;
+        }
+    };
+    widen(By::Processor, METER + 6 - 11, 22);
+    widen(By::Owner, 10, 30);
+    widen(By::Processor, 8, 40);
+    chosen[0].2 = left;
+    let mut x = 0;
+    PLACES
+        .iter()
+        .filter_map(|place| chosen.iter().find(|column| column.0 == *place))
+        .map(|(by, title, width)| {
+            let column = Column {
+                by: *by,
+                title,
+                x,
+                width: *width,
+            };
+            x += width + GAP;
+            column
+        })
+        .collect()
+}
+
+impl Column {
+    fn in_row(&self, row: Rect) -> Rect {
+        layout::left(layout::left(row, self.x).1, self.width).0
+    }
+
+    fn is_text(&self) -> bool {
+        matches!(self.by, By::Name | By::Owner)
+    }
+}
+
+pub struct View<'v, 't, 'a> {
+    pub entries: Vec<Entry<'t, 'a>>,
+    pub state: &'v State,
+    pub world: &'v World<'a>,
+    pub roomy: bool,
+}
+
+impl View<'_, '_, '_> {
+    pub fn draw(self, ui: &mut Ui, area: Rect) {
+        let Self {
+            entries,
+            state,
+            world,
+            roomy,
+        } = self;
+        let tenth = f32::from(world.snapshot.host.logical_cores.max(1)) / 10.0;
+        let scale = entries
+            .iter()
+            .map(|entry| entry.cpu.0)
+            .fold(tenth, f32::max);
+        let lines = rows::lines(entries, &state.open);
+
+        let pitch = if roomy { 2 } else { 1 };
+        let rows = u16::try_from(lines.len().max(1)).unwrap_or(u16::MAX);
+        let height = rows.saturating_mul(pitch).saturating_add(4);
+        let inner = ui.card(layout::top(area, height).0, Surface::Card);
+        let (head, body) = layout::top(inner, 2);
+        let columns = columns(frame(head).width, measures_power(world));
+        for column in &columns {
+            heading(ui, column.in_row(frame(layout::row(head, 0))), column);
+        }
+        ui.rule(layout::right(layout::row(head, 1), 1).0);
+        if lines.is_empty() {
+            let empty = "Nothing to show here.";
+            ui.paragraph(frame(body), empty, Tone::Mute);
+            return;
+        }
+
+        let rows_are = match columns.iter().any(|column| column.by == By::Owner) {
+            _ if !roomy => RowLayout::Dense,
+            true => RowLayout::Spaced,
+            false => RowLayout::OwnerBelow,
+        };
+        let press = |id: &RowId| act(Msg::Unfold(id.clone()));
+        let fit = usize::from(body.height / pitch);
+        let offset = scroll(ui, &lines, fit, &press);
+        ui.hits.wheel(body, LIST);
+        ui.prefer(press(&lines[0].entry.id));
+        let cells = Cells {
+            columns: &columns,
+            scale,
+            world,
+            dense: !roomy,
+        };
+        let mut above = Fill::Card;
+        for (index, line) in lines.iter().enumerate() {
+            let action = press(&line.entry.id);
+            let slot = index.checked_sub(offset).filter(|slot| *slot < fit);
+            if let Some(slot) = slot.and_then(|slot| u16::try_from(slot).ok()) {
+                let whole = Rect {
+                    y: body.y + slot * pitch,
+                    height: pitch,
+                    ..body
+                };
+                let place = Place {
+                    whole,
+                    layout: rows_are,
+                    top: slot == 0,
+                    bottom: usize::from(slot) + 1 == fit || index + 1 == lines.len(),
+                };
+                above = cells.row(ui, &place, line, action, above);
+            } else {
+                ui.hits.press(Rect::default(), action);
+            }
+        }
+        if lines.len() > fit {
+            ui.scrollbar(layout::right(body, 1).1, offset, fit, lines.len());
+        }
+    }
+}
+
+fn frame(row: Rect) -> Rect {
+    layout::left(layout::right(row, 2).0, 1).1
+}
+
+fn scroll(ui: &mut Ui, lines: &[Line], fit: usize, press: &dyn Fn(&RowId) -> Action) -> usize {
+    let last = lines.len().saturating_sub(fit);
+    let mut offset = ui.memory.scroll(LIST).min(last);
+    if ui.memory.reveal && fit > 0 {
+        let focused = lines
+            .iter()
+            .position(|line| ui.touch(&press(&line.entry.id)).focus);
+        if let Some(row) = focused {
+            offset = offset.clamp((row + 1).saturating_sub(fit), row);
+        }
+    }
+    ui.memory.set_scroll(LIST, offset);
+    offset
+}
+
+fn halves(ui: &mut Ui, line: Rect, upper: Fill, lower: Fill) {
+    if upper == Fill::Card && lower == Fill::Card || ui.theme.outlined() {
+        return;
+    }
+    ui.fill(line, lower);
+    if let Some(colour) = ui.theme.fill(upper).bg {
+        let half = "▀".repeat(usize::from(line.width));
+        let style = ui.theme.fill(lower).fg(colour);
+        ui.put(line.x, line.y, &half, style);
+    }
+}
+
+fn heading(ui: &mut Ui, area: Rect, column: &Column) {
+    if column.is_text() {
+        ui.text(area, column.title, Tone::Mute);
+    } else {
+        ui.right(area, column.title, Tone::Mute);
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum RowLayout {
+    Dense,
+    Spaced,
+    OwnerBelow,
+}
+
+struct Place {
+    whole: Rect,
+    layout: RowLayout,
+    top: bool,
+    bottom: bool,
+}
+
+struct Cells<'c, 'a> {
+    world: &'c World<'a>,
+    columns: &'c [Column],
+    scale: f32,
+    dense: bool,
+}
+
+impl Cells<'_, '_> {
+    fn row(&self, ui: &mut Ui, place: &Place, line: &Line, action: Action, above: Fill) -> Fill {
+        let row = layout::right(place.whole, 1).0;
+        let first = layout::row(row, 0);
+        let touch = ui.touch(&action);
+        let fill = if touch.hover || touch.pressed {
+            Fill::Hover
+        } else {
+            Fill::Card
+        };
+        let spaced = place.layout == RowLayout::Spaced;
+        let marked = if spaced { first } else { row };
+        if fill != Fill::Card {
+            ui.fill(marked, fill);
+        }
+        if spaced && !place.top {
+            let between = Rect {
+                y: row.y - 1,
+                ..first
+            };
+            halves(ui, between, above, fill);
+        }
+        if spaced && place.bottom {
+            halves(ui, layout::row(row, 1), fill, Fill::Card);
+        }
+        if touch.focus {
+            ui.ring(marked);
+        }
+        ui.hits.press(row, action);
+        self.draw(ui, frame(layout::row(place.whole, 0)), line);
+        let entry = &line.entry;
+        if place.layout == RowLayout::OwnerBelow {
+            let below = layout::left(frame(layout::row(place.whole, 1)), 2).1;
+            let (owner, tone) = owner(entry.lead().owner);
+            let tone = if tone == Tone::Ink { Tone::Mute } else { tone };
+            ui.text(below, &owner, tone);
+        }
+        fill
+    }
+
+    fn draw(&self, ui: &mut Ui, frame: Rect, line: &Line) {
+        let Line { entry, child, open } = line;
+        let (child, open) = (*child, *open);
+        for column in self.columns {
+            let at = column.in_row(frame);
+            match column.by {
+                By::Name => self.name(ui, at, entry, child, open),
+                By::Owner if child => {}
+                By::Owner => {
+                    let (owner, tone) = owner(entry.lead().owner);
+                    ui.text(at, &owner, tone);
+                }
+                By::Processor => {
+                    let (meter, number) = layout::right(at, 6);
+                    if meter.width >= METER {
+                        let share = Slim::OfLargest(entry.cpu.0 / self.scale);
+                        ui.slim(meter, share, Tone::Mint);
+                    }
+                    ui.right(number, &self.world.processor(entry.cpu), Tone::Ink);
+                }
+                By::Port => {
+                    ui.right(at, &self.value(entry, column.by), Tone::Sky);
+                }
+                _ => {
+                    ui.right(at, &self.value(entry, column.by), Tone::Ink);
+                }
+            }
+        }
+    }
+
+    fn name(&self, ui: &mut Ui, at: Rect, entry: &Entry, child: bool, open: bool) {
+        let (mark, rest) = layout::left(at, if child { 4 } else { 2 });
+        if entry.is_app() {
+            ui.text(mark, if open { "▾" } else { "▸" }, Tone::Mint);
+        }
+        let has_owner = self.columns.iter().any(|column| column.by == By::Owner);
+        let owner = entry.lead().owner;
+        let detail = match owner.session() {
+            Some(_) if !has_owner && self.dense => Some(owner.text()),
+            _ => entry.detail(),
+        };
+        let detail = detail
+            .map(|detail| format!(" {detail}"))
+            .unwrap_or_default();
+        let name = if child {
+            Tone::Ink.into()
+        } else {
+            Tone::Ink.bold()
+        };
+        ui.spans(rest, &[(entry.name(), name), (&detail, Tone::Mute.into())]);
+    }
+
+    fn value(&self, entry: &Entry, by: By) -> String {
+        match by {
+            By::Memory => words::memory(entry.mem),
+            By::Port => entry
+                .port()
+                .map(|port| format!(":{}", port.port))
+                .unwrap_or_default(),
+            By::Power => entry.power.map(|w| power(w.0)).unwrap_or_default(),
+            By::Disk => entry.disk.map(disk).unwrap_or_default(),
+            By::Started => ago(entry.started, self.world.now()),
+            By::Pid if entry.is_app() => String::new(),
+            _ => entry.lead().process.key.pid.0.to_string(),
+        }
+    }
+}
+
+fn owner(owner: Owner) -> (String, Tone) {
+    let tone = match owner {
+        Owner::Agent(_) => Tone::Ink,
+        Owner::Left(_) => Tone::Flag,
+        Owner::User | Owner::OtherAccount | Owner::System => Tone::Mute,
+    };
+    (owner.text(), tone)
+}
+
+pub fn power(watts: f32) -> String {
+    if watts > 0.0 && watts < 0.05 {
+        return "<0.1 W".into();
+    }
+    format!("{watts:.1} W")
+}
+
+pub fn disk(rate: BytesPerSec) -> String {
+    const MB: f64 = 1024.0 * 1024.0;
+    match rate.0 as f64 / MB {
+        mb if mb >= 0.05 => format!("{mb:.1} MB/s"),
+        _ => format!("{} KB/s", rate.0 / 1024),
+    }
+}
+
+pub fn ago(started: UnixMillis, now: UnixMillis) -> String {
+    match now.0.saturating_sub(started.0) / 60_000 {
+        0 => "just now".into(),
+        minutes @ 1..60 => format!("{minutes} min ago"),
+        minutes @ 60..1440 => format!("{} h ago", minutes / 60),
+        1440..2880 => "1 day ago".into(),
+        minutes => format!("{} days ago", minutes / 1440),
+    }
+}

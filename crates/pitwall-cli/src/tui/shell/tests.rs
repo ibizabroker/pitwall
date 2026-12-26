@@ -141,6 +141,11 @@ fn it_opens_on_machine_and_keys_1_to_5_switch_tabs_and_what_the_daemon_collects(
         assert_eq!(rig.shell.demand().processes, ProcScope::All);
         rig.keys("3", world);
         assert_eq!(rig.shell.page(), Screen::Tab(View::Processes));
+        let demand = rig.shell.demand();
+        assert_eq!(
+            (demand.processes, demand.usage_visible),
+            (ProcScope::All, false)
+        );
         rig.keys("2", world);
         let demand = rig.shell.demand();
         assert_eq!(
@@ -812,6 +817,36 @@ fn a_terminal_that_is_too_small_says_so_and_recovers() {
         rig.resize(40, 12, world);
         assert_eq!(rig.shell.page(), Screen::Tab(View::Limits));
         assert!(!rig.shell.hits.order().is_empty());
+    });
+}
+
+#[test]
+fn the_wheel_scrolls_the_list_under_the_pointer() {
+    with_world(|world| {
+        let mut busy = world.snapshot.clone();
+        let template = busy.processes.rows[0].clone();
+        busy.processes.rows.extend((0..40).map(|i| {
+            let mut row = template.clone();
+            row.key.pid.0 = 90_000 + i;
+            row.exe = format!("worker-{i}");
+            row
+        }));
+        let world = &World {
+            snapshot: &busy,
+            ..*world
+        };
+        let mut rig = Rig::new(80, 24);
+        rig.keys("3", world);
+        let before = rig.draw(world);
+        let at = rig.find("worker-1", world);
+        assert!(rig.mouse(MouseEventKind::ScrollDown, at, world).1);
+        let after = rig.draw(world);
+        assert_ne!(after, before);
+        assert_eq!(after[..7], before[..7], "the page itself stays put");
+        assert!(
+            !rig.mouse(MouseEventKind::ScrollDown, (0, 0), world).1,
+            "over the header"
+        );
     });
 }
 
