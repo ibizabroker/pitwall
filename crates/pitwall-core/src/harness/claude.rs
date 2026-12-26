@@ -13,10 +13,11 @@ use serde::Deserialize;
 use self::ending::Ending;
 use self::records::ProcessRecords;
 use crate::collector::{
-    AccountInfo, CollectError, Collector, Ctx, DayUsage, Demand, ModelUse, Partial, ReadingUpdate,
-    Tail, TranscriptState,
+    AccountInfo, CollectError, Collector, Ctx, DayUsage, Demand, ModelUse, OwnCost, Partial,
+    ReadingUpdate, Tail, TranscriptState,
 };
 use crate::harness::day::{RecentUsage, local_midnight};
+use crate::harness::own_total::{CostState, OwnTotal, Subagent};
 use crate::harness::split::{Prompt, Split};
 use crate::harness::{self, FileStamp, Homes, JsonlTail, parse_timestamp};
 use crate::settings::DaemonSettings;
@@ -338,6 +339,41 @@ impl AccountState {
         }
     }
 
+    fn own_cost(
+        &self,
+        path: &Path,
+        session: &SessionFiles,
+        midnight: UnixMillis,
+    ) -> Option<OwnCost> {
+        let main = &session.main.parse;
+        let start = main.own.start()?;
+        if main.first_record_at < Some(UnixMillis(start)) {
+            return None;
+        }
+        let related = |(at, other): (&PathBuf, &SessionFiles)| {
+            let other = &other.main.parse;
+            let began = other.first_record_at;
+            let same_folder = at.parent() == path.parent();
+            match other.own.start() {
+                _ if at == path => false,
+                _ if same_folder && began == main.first_record_at => true,
+                Some(other) => other == start,
+                None => {
+                    same_folder && began >= Some(UnixMillis(start)) && began <= main.first_record_at
+                }
+            }
+        };
+        if self.sessions.iter().any(related) {
+            return None;
+        }
+        let subagents = session.subagents.values().map(|f| Subagent {
+            began: f.parse.first_record_at,
+            all: &f.parse.by_model,
+            recent: &f.parse.recent,
+        });
+        main.own.cost(&main.recent, subagents, midnight)
+    }
+
     fn rows(&self, midnight: UnixMillis) -> impl Iterator<Item = TranscriptState> + '_ {
         self.sessions.iter().filter_map(move |(path, session)| {
             let main = &session.main.parse;
@@ -359,7 +395,7 @@ impl AccountState {
                 tokens_by_model: session_tokens_by_model(main, subagents.clone()),
                 model: state.model().map(str::to_owned),
                 reported_cost: None,
-                own_cost: None,
+                own_cost: self.own_cost(path, session, midnight),
                 reading: !session.ready(),
                 today: session_today(main, subagents, midnight),
             })
@@ -394,6 +430,9 @@ impl SessionFiles {
 
     fn forget_before(&mut self, at: UnixMillis) {
         self.main.parse.recent.forget_before(at);
+        self.main.parse.own.forget_before(at);
+        let resumed = self.main.parse.own.resumed_at();
+        let at = resumed.map_or(at, |resumed| at.min(resumed));
         for subagent in self.subagents.values_mut() {
             subagent.parse.recent.forget_before(at);
         }
@@ -727,6 +766,7 @@ pub struct TranscriptParse {
     tokens: TokenTotals,
     by_model: Split,
     recent: RecentUsage,
+    own: OwnTotal,
     last_message: Option<CountedMessage>,
     pending: Vec<PendingTool>,
     started: HashSet<String>,
@@ -875,7 +915,13 @@ impl TranscriptParse {
             self.cwd = record.cwd.clone();
         }
         let main_thread = record.sidechain != Some(true) && record.meta != Some(true);
+        if let Some(at) = at {
+            self.own.seen(at);
+        }
         match (record.kind.as_deref(), record.message) {
+            (Some("cost-state"), _) => {
+                self.own.mark(serde_json::from_str::<CostState>(line).ok());
+            }
             (Some("assistant"), Some(message)) => {
                 self.assistant(message, at, main_thread);
                 if main_thread {
@@ -947,6 +993,9 @@ impl TranscriptParse {
                 if let Some(model) = &model {
                     self.by_model.replace(model, prompt, out, back);
                 }
+            }
+            if let Some(model) = &model {
+                self.own.used(model, previous, usage);
             }
             self.tokens = self.tokens.saturating_sub(previous).saturating_add(usage);
         }
