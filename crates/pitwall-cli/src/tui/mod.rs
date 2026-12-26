@@ -10,7 +10,7 @@ pub mod shell;
 pub mod stopping;
 pub mod ui;
 
-use std::io::{self, Stdout};
+use std::io::{self, Stdout, Write};
 use std::sync::mpsc::{self, Receiver, RecvError, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
@@ -34,6 +34,7 @@ use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
 use signal_hook::iterator::Signals;
 
 use crate::config::{Config, ThemeChoice};
+use actions::StopPlan;
 use cost::Meter;
 use display::Display;
 use graphics::Painter;
@@ -41,6 +42,7 @@ pub use history::History;
 use pace::Pace;
 use screens::World;
 use shell::Shell;
+use stopping::{Stopped, Stops};
 use ui::Tier;
 use ui::theme::{Depth, Look, Theme};
 
@@ -48,6 +50,7 @@ use ui::theme::{Depth, Look, Theme};
 pub enum Flow {
     Continue,
     Quit,
+    Stop(StopPlan),
 }
 
 #[derive(Default)]
@@ -80,6 +83,7 @@ impl Feed {
 
 enum Msg {
     Link(link::Update),
+    Stopped(Stopped),
     Input(Event),
     Terminate,
 }
@@ -151,6 +155,10 @@ pub fn run(config: &Config) -> crate::Result {
     link::spawn(watch, wanted, move |update| {
         feed_tx.send(Msg::Link(update)).is_ok()
     });
+    let stops_tx = tx.clone();
+    let mut stops = Stops::new(socket_path(), move |stopped| {
+        let _ = stops_tx.send(Msg::Stopped(stopped));
+    });
     spawn_signals(tx.clone())?;
 
     let on_panic = std::panic::take_hook();
@@ -175,11 +183,16 @@ pub fn run(config: &Config) -> crate::Result {
                 &rx,
                 config,
                 &mut shell,
+                &mut stops,
                 &mut painter,
                 &mut line,
             )
         });
+    let unsure = stops.leave();
     restore_terminal();
+    if let Some(why) = unsure {
+        say(why);
+    }
     result
 }
 
@@ -188,6 +201,7 @@ fn event_loop(
     rx: &Receiver<Msg>,
     config: &Config,
     shell: &mut Shell,
+    stops: &mut Stops<impl Fn(Stopped) + Clone + Send + 'static>,
     painter: &mut Painter,
     line: &mut Line,
 ) -> crate::Result {
@@ -230,6 +244,11 @@ fn event_loop(
                     painter.moved();
                     dirty = true;
                 }
+                Msg::Stopped(stopped) => {
+                    stops.over();
+                    shell.stopped(stopped);
+                    dirty = true;
+                }
                 Msg::Link(link::Update::Lost(err)) => {
                     return Err(gave_up(&err).into());
                 }
@@ -243,6 +262,10 @@ fn event_loop(
                     match flow {
                         Flow::Quit => return Ok(()),
                         Flow::Continue => {}
+                        Flow::Stop(plan) => {
+                            stops.start(plan, config);
+                            dirty = true;
+                        }
                     }
                     line.ask(shell.demand());
                 }
@@ -254,6 +277,10 @@ fn event_loop(
             pace.drawn();
         }
     }
+}
+
+fn say(what: impl std::fmt::Display) {
+    let _ = writeln!(io::stderr(), "pitwall: {what}");
 }
 
 fn draw_synchronized(

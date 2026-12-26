@@ -9,7 +9,7 @@ use pitwall_core::settings::DaemonConfig;
 use pitwall_core::snapshot::{ProcKey, Process, Session, SessionState};
 use pitwall_core::units::Bytes;
 
-use super::screens::{Overlay, View, machine, words};
+use super::screens::{Overlay, View, machine, stop, words};
 use super::stopping::Stage;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -19,7 +19,10 @@ pub enum Action {
     Open(Overlay),
     Back,
     Quit,
+    AskStop(Vec<ProcKey>),
+    Stop(StopPlan),
     Machine(machine::Msg),
+    StopDialog(stop::Msg),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -270,7 +273,7 @@ pub fn stop_ended(
             let they = one_or(plan, "It had", "They had");
             return (Stage::Done, format!("{they} already gone."));
         }
-        (_, 0) => what(plan),
+        (_, 0) => stop::what(plan, Some(plan)),
         _ => count(stopped),
     };
     let freed = words::memory(Bytes(freed));
@@ -294,13 +297,6 @@ fn still_running(plan: &StopPlan, left: &[&Target]) -> Option<String> {
         1 => format!("{still} 1 of {all} has stopped."),
         gone => format!("{still} {gone} of {all} have stopped."),
     })
-}
-
-fn what(plan: &StopPlan) -> String {
-    match plan.subject() {
-        Some(subject) => subject.full(),
-        None => count(plan.targets.len()),
-    }
 }
 
 pub fn begin(name: &str) -> String {

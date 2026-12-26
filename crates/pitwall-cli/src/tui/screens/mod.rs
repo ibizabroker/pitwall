@@ -1,4 +1,5 @@
 pub mod machine;
+pub mod stop;
 #[cfg(test)]
 pub mod testing;
 
@@ -41,8 +42,15 @@ pub enum Overlay {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Screen {
     Tab(View),
+    Stop,
 
     Settings,
+}
+
+impl Screen {
+    pub fn is_dialog(self) -> bool {
+        self == Self::Stop
+    }
 }
 
 impl From<Overlay> for Screen {
@@ -117,6 +125,7 @@ pub fn load(snapshot: &Snapshot, session: &Session) -> (Cores, Bytes) {
 #[derive(Default)]
 pub struct Screens {
     pub machine: machine::State,
+    pub stop: stop::State,
 }
 
 impl Screens {
@@ -127,6 +136,7 @@ impl Screens {
             Screen::Tab(View::Processes) => Demand::SESSIONS,
             Screen::Tab(View::Limits) => Demand::SESSIONS,
             Screen::Tab(View::Activity) => Demand::SESSIONS,
+            Screen::Stop => stop::demand(&self.stop),
 
             Screen::Settings => Demand::SESSIONS,
         }
@@ -139,6 +149,7 @@ impl Screens {
             Screen::Tab(View::Processes) => not_ready(ui, area),
             Screen::Tab(View::Limits) => not_ready(ui, area),
             Screen::Tab(View::Activity) => not_ready(ui, area),
+            Screen::Stop => stop::draw(ui, area, &self.stop, world),
 
             Screen::Settings => not_ready(ui, area),
         }
@@ -151,6 +162,7 @@ impl Screens {
             Screen::Tab(View::Processes) => Action::Nothing,
             Screen::Tab(View::Limits) => Action::Nothing,
             Screen::Tab(View::Activity) => Action::Nothing,
+            Screen::Stop => Action::StopDialog(stop::Msg::Shown),
 
             Screen::Settings => Action::Nothing,
         }
@@ -159,6 +171,7 @@ impl Screens {
     pub fn update(&mut self, action: Action, world: &World) -> Result<Option<Action>, Action> {
         Ok(match action {
             Action::Machine(msg) => machine::update(&mut self.machine, msg, world),
+            Action::StopDialog(msg) => stop::update(&mut self.stop, msg, world),
 
             shell => return Err(shell),
         })
