@@ -2,6 +2,7 @@ mod big;
 mod braille;
 mod cards;
 mod chart;
+mod cost;
 mod model;
 
 use pitwall_cli::clock::Clock;
@@ -11,12 +12,14 @@ use super::{Demand, World};
 use crate::tui::actions::Action;
 use crate::tui::ui::{Cols, Tone, Ui, layout};
 use cards::Side;
+use cost::Cost;
 use model::Key;
 
 const GAP: u16 = 1;
 const PLOT_ROWS: (u16, u16) = (7, 44);
 const PLOT_FIRST: u16 = 11;
 const PLOT_ABOVE: u16 = 18;
+const MOST_COST: u16 = 16;
 
 #[derive(Default)]
 pub struct State {
@@ -67,6 +70,7 @@ pub fn draw(ui: &mut Ui, area: Rect, state: &State, world: &World) {
     let others = limits.iter().filter(|limit| limit.key != shown.key);
     let side = Side::new(others.collect(), world, clock);
     let news = cards::news(&limits, world);
+    let cost = Cost::of(shown, world);
 
     let head = body.y - area.y;
     let most = ui.buf.area.height.saturating_sub(body.y);
@@ -81,20 +85,27 @@ pub fn draw(ui: &mut Ui, area: Rect, state: &State, world: &World) {
         let plan = side.plan(side_width, count, body.height, most);
         let news_rows = cards::news_rows(&news, body.height / 4);
         let fixed = big::rows(shown, main_width, 0, clock, world);
-        let room = body.height.saturating_sub(fixed);
+        let cost_rows = cost.as_ref().map_or(0, |cost| {
+            cost.rows(main_width, (body.height / 3).max(MOST_COST))
+        });
+        let room = body.height.saturating_sub(cost_rows + fixed);
         let plot = match room.saturating_sub(news_rows) {
             left if left >= PLOT_FIRST => plot(left),
             _ => plot(room.min(PLOT_FIRST)),
         };
         let chart = big::rows(shown, main_width, plot, clock, world);
-        let fits = chart + news_rows <= most;
+        let fits = chart + cost_rows + news_rows <= most;
         let news_rows = if fits { news_rows } else { 0 };
-        let rows = plan.rows.max(chart + news_rows);
+        let rows = plan.rows.max(chart + cost_rows + news_rows);
         let area = ui.at_least(area, head + rows);
         let body = layout::top(area, head).1;
         let (main, rest) = layout::left(body, main_width);
         let (at, below) = layout::top(main, chart);
         big::draw(ui, at, shown, clock, world);
+        let (at, below) = layout::top(below, cost_rows);
+        if let Some(cost) = cost {
+            cost.draw(ui, at);
+        }
         cards::draw_news(ui, layout::top(below, news_rows).0, &news, clock, now);
         side.draw(ui, layout::left(rest, 2).1, &plan);
         return;
@@ -109,15 +120,24 @@ pub fn draw(ui: &mut Ui, area: Rect, state: &State, world: &World) {
     );
     let count = if ui.size.cols == Cols::Medium { 2 } else { 1 };
     let room = most.saturating_sub(chart + GAP);
-    let plan = side.plan(body.width, count, 0, room);
+    let least = cost.as_ref().map_or(0, |cost| cost.least(body.width));
+    let plan = side.plan(body.width, count, 0, room.saturating_sub(least));
     let room = room.saturating_sub(plan.rows);
-    let news_rows = Some(cards::news_rows(&news, 6)).filter(|rows| *rows <= room);
+    let cost = cost.filter(|_| least <= room);
+    let cost_rows = cost
+        .as_ref()
+        .map_or(0, |cost| cost.rows(body.width, room.min(MOST_COST)));
+    let news_rows = Some(cards::news_rows(&news, 6)).filter(|rows| cost_rows + rows <= room);
     let news_rows = news_rows.unwrap_or(0);
-    let area = ui.at_least(area, head + chart + GAP + plan.rows + news_rows);
+    let area = ui.at_least(area, head + chart + GAP + plan.rows + cost_rows + news_rows);
     let (at, below) = layout::top(layout::top(area, head).1, chart);
     big::draw(ui, at, shown, clock, world);
     let (at, below) = layout::top(layout::top(below, GAP).1, plan.rows);
     side.draw(ui, at, &plan);
+    let (at, below) = layout::top(below, cost_rows);
+    if let Some(cost) = cost {
+        cost.draw(ui, at);
+    }
     cards::draw_news(ui, layout::top(below, news_rows).0, &news, clock, now);
 }
 

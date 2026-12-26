@@ -69,6 +69,10 @@ impl<'a> Agents<'a> {
         self.waiting.iter().chain(&self.running)
     }
 
+    pub fn into_all(self) -> impl Iterator<Item = Who<'a>> {
+        self.waiting.into_iter().chain(self.running)
+    }
+
     pub fn is_empty(&self) -> bool {
         self.waiting.is_empty() && self.running.is_empty()
     }
