@@ -1,3 +1,4 @@
+pub mod battery;
 pub mod cpu;
 mod iokit;
 pub mod memory;
@@ -11,6 +12,7 @@ pub fn collectors(settings: &DaemonSettings) -> Vec<Box<dyn Collector>> {
         Box::new(cpu::CpuCollector::new(settings)),
         Box::new(memory::MemoryCollector::new(settings)),
         Box::new(net::NetCollector::new(settings)),
+        Box::new(battery::BatteryCollector::new(settings)),
     ]
 }
 
