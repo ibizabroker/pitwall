@@ -6,8 +6,8 @@ mod memory_restart;
 
 use std::process::ExitCode;
 
-use clap::{CommandFactory, Parser, Subcommand};
-use pitwall_cli::{Result, config};
+use clap::{Parser, Subcommand};
+use pitwall_cli::{Result, config, tui};
 
 #[derive(Parser)]
 #[command(
@@ -49,7 +49,7 @@ fn run(cli: Cli) -> Result {
         Some(Command::Line(args)) => line::run(&args, &config),
         Some(Command::Daemon(args)) => daemon_cmd::run(&args, config),
         None if cli.json.json => json::run(&cli.json, &config),
-        None => Ok(Cli::command().print_help()?),
+        None => tui::run(&config),
     }
 }
 
