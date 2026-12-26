@@ -5,6 +5,7 @@ pub mod harness;
 pub mod platform;
 pub mod settings;
 pub mod snapshot;
+pub mod terminal;
 pub mod units;
 
 pub use collector::{Collector, Partial};

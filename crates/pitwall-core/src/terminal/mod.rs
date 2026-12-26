@@ -1,0 +1,226 @@
+use std::path::PathBuf;
+
+use crate::collector::AllowedEnv;
+use crate::snapshot::{Mux, TerminalApp, TerminalRef};
+
+pub fn detect(env: &AllowedEnv, tty: Option<&str>, ancestors: &[String]) -> Option<TerminalRef> {
+    let names: Vec<&str> = ancestors.iter().map(|a| exe_name(a)).collect();
+    let innermost = names
+        .iter()
+        .enumerate()
+        .find_map(|(i, n)| Some((i, pane_server(n)?)));
+    let (mux, inside) = match innermost {
+        Some((i, PaneServer::Mux(kind))) => (mux_from_env(kind, env), &names[..i]),
+        Some((i, PaneServer::Rex)) => (None, &names[..=i]),
+        None if names.is_empty() => (
+            [MuxKind::Tmux, MuxKind::Zellij, MuxKind::Screen]
+                .into_iter()
+                .find_map(|kind| mux_from_env(kind, env)),
+            &names[..],
+        ),
+        None => (None, &names[..]),
+    };
+    let app = inside
+        .iter()
+        .find_map(|n| app_kind(n))
+        .or_else(|| env_kind(env))
+        .and_then(|kind| build_app(kind, env, &names));
+    if app.is_none() && mux.is_none() {
+        return None;
+    }
+    Some(TerminalRef {
+        app: app.unwrap_or(TerminalApp::Unknown),
+        mux,
+        tty: tty.filter(|t| !t.is_empty()).map(|t| {
+            if t.starts_with('/') {
+                t.to_owned()
+            } else {
+                format!("/dev/{t}")
+            }
+        }),
+    })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MuxKind {
+    Tmux,
+    Zellij,
+    Screen,
+}
+
+enum PaneServer {
+    Mux(MuxKind),
+    Rex,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AppKind {
+    Rex,
+    Iterm2,
+    Ghostty,
+    WezTerm,
+    Kitty,
+    AppleTerminal,
+    Konsole,
+    Alacritty,
+    Warp,
+    VsCode(&'static str),
+    JetBrains,
+    GnomeTerminal,
+}
+
+fn exe_name(path: &str) -> &str {
+    path.rsplit('/').next().unwrap_or(path)
+}
+
+fn pane_server(name: &str) -> Option<PaneServer> {
+    let name = name.to_ascii_lowercase();
+    Some(match name.as_str() {
+        "tmux" | "tmux: server" => PaneServer::Mux(MuxKind::Tmux),
+        "zellij" => PaneServer::Mux(MuxKind::Zellij),
+        "screen" => PaneServer::Mux(MuxKind::Screen),
+        "rex" => PaneServer::Rex,
+        _ => return None,
+    })
+}
+
+fn mux_from_env(kind: MuxKind, env: &AllowedEnv) -> Option<Mux> {
+    match kind {
+        MuxKind::Tmux => {
+            let socket = env.tmux.as_deref()?.split(',').next()?;
+            Some(Mux::Tmux {
+                socket: PathBuf::from(socket),
+                pane: env.tmux_pane.clone()?,
+            })
+        }
+        MuxKind::Zellij => Some(Mux::Zellij {
+            session: env.zellij_session_name.clone()?,
+            pane: env.zellij_pane_id.as_deref()?.parse().ok()?,
+        }),
+        MuxKind::Screen => Some(Mux::Screen {
+            sty: env.sty.clone()?,
+            window: env.window.as_deref()?.parse().ok()?,
+        }),
+    }
+}
+
+const JETBRAINS: &[&str] = &[
+    "idea",
+    "pycharm",
+    "webstorm",
+    "goland",
+    "clion",
+    "rustrover",
+    "rider",
+    "phpstorm",
+    "rubymine",
+    "datagrip",
+    "studio",
+];
+
+fn app_kind(name: &str) -> Option<AppKind> {
+    let name = name.to_ascii_lowercase();
+    let starts = |prefix: &str| name.starts_with(prefix);
+    Some(match name.as_str() {
+        "rex" => AppKind::Rex,
+        "iterm2" => AppKind::Iterm2,
+        _ if starts("itermserver") => AppKind::Iterm2,
+        "ghostty" => AppKind::Ghostty,
+        "wezterm-gui" | "wezterm" | "wezterm-mux-server" => AppKind::WezTerm,
+        "kitty" => AppKind::Kitty,
+        "terminal" => AppKind::AppleTerminal,
+        "konsole" => AppKind::Konsole,
+        "alacritty" => AppKind::Alacritty,
+        "warp" | "warp-terminal" => AppKind::Warp,
+        _ if starts("gnome-terminal") => AppKind::GnomeTerminal,
+        _ if starts("cursor") => AppKind::VsCode("cursor"),
+        _ if starts("windsurf") => AppKind::VsCode("windsurf"),
+        "code-insiders" | "code - insiders" => AppKind::VsCode("code-insiders"),
+        _ if starts("code - insiders helper") => AppKind::VsCode("code-insiders"),
+        "code" => AppKind::VsCode("code"),
+        _ if starts("code helper") => AppKind::VsCode("code"),
+        _ if JETBRAINS.contains(&name.as_str()) => AppKind::JetBrains,
+        _ => return None,
+    })
+}
+
+fn env_kind(env: &AllowedEnv) -> Option<AppKind> {
+    let silent = [
+        (env.kitty_window_id.is_some(), AppKind::Kitty),
+        (env.konsole_dbus_session.is_some(), AppKind::Konsole),
+        (env.alacritty_window_id.is_some(), AppKind::Alacritty),
+        (env.gnome_terminal_screen.is_some(), AppKind::GnomeTerminal),
+    ];
+    let by_program = env.term_program.as_deref().and_then(|p| {
+        Some(match p {
+            "rex" => AppKind::Rex,
+            "iTerm.app" => AppKind::Iterm2,
+            "ghostty" => AppKind::Ghostty,
+            "WezTerm" => AppKind::WezTerm,
+            "Apple_Terminal" => AppKind::AppleTerminal,
+            "WarpTerminal" => AppKind::Warp,
+            "vscode" => AppKind::VsCode("code"),
+            _ => return None,
+        })
+    });
+    let by_emulator = env
+        .terminal_emulator
+        .as_deref()
+        .filter(|e| e.starts_with("JetBrains"))
+        .map(|_| AppKind::JetBrains);
+    let first_set = |pairs: &[(bool, AppKind)]| pairs.iter().find_map(|(set, k)| set.then_some(*k));
+    first_set(&silent)
+        .or(by_program)
+        .or(by_emulator)
+        .or_else(|| {
+            first_set(&[
+                (env.rex_block.is_some(), AppKind::Rex),
+                (env.iterm_session_id.is_some(), AppKind::Iterm2),
+                (env.wezterm_pane.is_some(), AppKind::WezTerm),
+            ])
+        })
+}
+
+fn build_app(kind: AppKind, env: &AllowedEnv, ancestors: &[&str]) -> Option<TerminalApp> {
+    Some(match kind {
+        AppKind::Rex => TerminalApp::Rex {
+            block: env.rex_block.clone()?,
+        },
+        AppKind::Iterm2 => TerminalApp::Iterm2 {
+            session_id: env.iterm_session_id.clone().unwrap_or_default(),
+        },
+        AppKind::Ghostty => TerminalApp::Ghostty,
+        AppKind::WezTerm => TerminalApp::WezTerm {
+            pane: env.wezterm_pane.as_deref()?.parse().ok()?,
+        },
+        AppKind::Kitty => TerminalApp::Kitty {
+            window: env.kitty_window_id.as_deref()?.parse().ok()?,
+            listen_on: env.kitty_listen_on.clone(),
+        },
+        AppKind::AppleTerminal => TerminalApp::AppleTerminal,
+        AppKind::Konsole => TerminalApp::Konsole {
+            service: env.konsole_dbus_service.clone()?,
+            session: env.konsole_dbus_session.clone()?,
+            window: env.konsole_dbus_window.clone(),
+        },
+        AppKind::Alacritty => TerminalApp::Alacritty {
+            window_id: env
+                .alacritty_window_id
+                .as_deref()
+                .and_then(|w| w.parse().ok()),
+        },
+        AppKind::Warp => TerminalApp::Warp,
+        AppKind::VsCode(fork) => {
+            let fork = ancestors
+                .iter()
+                .find_map(|n| match app_kind(n) {
+                    Some(AppKind::VsCode(f)) => Some(f),
+                    _ => None,
+                })
+                .unwrap_or(fork);
+            TerminalApp::VsCode { fork: fork.into() }
+        }
+        AppKind::JetBrains => TerminalApp::JetBrains,
+        AppKind::GnomeTerminal => TerminalApp::GnomeTerminal,
+    })
+}
