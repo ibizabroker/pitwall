@@ -1,6 +1,7 @@
+use std::cmp::Ordering;
 use std::fmt;
 use std::fs::OpenOptions;
-use std::io::{self, BufReader};
+use std::io::{self, BufReader, Read};
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
@@ -121,6 +122,19 @@ impl Client {
         }
     }
 
+    pub fn restart(config: &DaemonConfig, file: Option<&Path>) -> Result<(), ClientError> {
+        let path = protocol::socket_path();
+        let start = starter(&path, config, file);
+        let expect = Expect {
+            path,
+            config: config.clone(),
+            start,
+        };
+        expect.replace()?;
+        expect.stream()?;
+        Ok(())
+    }
+
     pub fn get(self, scope: ProcScope) -> Result<Snapshot, ClientError> {
         let expect = self.expect;
         let request = Request::Get { scope };
@@ -129,8 +143,13 @@ impl Client {
             None => exchange(expect.stream()?, &request)?.ok_or_else(closed)?,
         };
         let (version, snapshot) = into_snapshot(reply)?;
-        expect.settle(&version, &snapshot);
-        Ok(snapshot)
+        if !expect.is_outdated(&version) {
+            expect.settle(&version, &snapshot);
+            return Ok(snapshot);
+        }
+        expect.replace()?;
+        let reply = exchange(expect.stream()?, &request)?.ok_or_else(closed)?;
+        Ok(into_snapshot(reply)?.1)
     }
 
     pub fn watch(self, demand: ViewDemand) -> Result<Watch, ClientError> {
@@ -141,7 +160,14 @@ impl Client {
             }
             begun => begun?,
         };
-        expect.settle(&version, &first);
+        if !expect.is_outdated(&version) {
+            expect.settle(&version, &first);
+            watch.pending = Some(first);
+            return Ok(watch);
+        }
+        drop(watch);
+        expect.replace()?;
+        let (mut watch, _, first) = Watch::begin(expect.stream()?, demand)?;
         watch.pending = Some(first);
         Ok(watch)
     }
@@ -170,15 +196,41 @@ impl Expect {
         connect_or_start(&self.path, &self.start)
     }
 
+    fn is_outdated(&self, version: &str) -> bool {
+        compare_versions(version, VERSION) == Some(Ordering::Less)
+    }
+
     fn settle(&self, version: &str, snapshot: &Snapshot) {
         let DaemonConfig { settings, saved } = &self.config;
         let agrees = snapshot.pitwall.config_hash == saved.settings.config_hash();
-        let refused =
-            !agrees && version == VERSION && Client::configure(&self.path, saved).is_err();
+        let refused = !agrees
+            && compare_versions(version, VERSION) == Some(Ordering::Equal)
+            && Client::configure(&self.path, saved).is_err();
         let running = self.path.parent().and_then(daemon::running_settings_hash);
         let differs = running.is_some_and(|hash| hash != settings.config_hash());
         if refused || (differs && (agrees || *settings != saved.settings)) {
             warn_flags_ignored();
+        }
+    }
+
+    fn replace(&self) -> Result<(), ClientError> {
+        let mut stream = match connect(&self.path) {
+            Ok(stream) => stream,
+            Err(err) if daemon_absent(&err) => return Ok(()),
+            Err(err) => return Err(err.into()),
+        };
+        stream.set_read_timeout(Some(REPLY_WAIT))?;
+        protocol::write_msg(
+            &mut stream,
+            &Envelope {
+                v: PROTOCOL,
+                req: Request::Shutdown,
+            },
+        )?;
+        let mut rest = Vec::new();
+        match stream.read_to_end(&mut rest) {
+            Err(err) if err.kind() != io::ErrorKind::ConnectionReset => Err(err.into()),
+            _ => Ok(()),
         }
     }
 }
@@ -329,7 +381,7 @@ fn warn_flags_ignored() {
     static WARNED: AtomicBool = AtomicBool::new(false);
     if !WARNED.swap(true, AtomicOrdering::Relaxed) {
         eprintln!(
-            "pitwall: its background helper already runs with other settings, so these options are ignored"
+            "pitwall: its background helper already runs with other settings, so these options are ignored (to use them: pitwall daemon --restart)"
         );
     }
 }
@@ -444,6 +496,16 @@ fn spawn_daemon(dir: &Path, config: Option<&Path>, args: &[String]) -> io::Resul
     Ok(())
 }
 
+fn compare_versions(a: &str, b: &str) -> Option<Ordering> {
+    fn parse(version: &str) -> Option<[u64; 3]> {
+        let core = version.split(['-', '+']).next()?;
+        let mut parts = core.split('.').map(|part| part.parse().ok());
+        let parsed = [parts.next()??, parts.next()??, parts.next()??];
+        parts.next().is_none().then_some(parsed)
+    }
+    Some(parse(a)?.cmp(&parse(b)?))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -480,5 +542,17 @@ mod tests {
             ..DaemonSettings::default()
         };
         assert_eq!(daemon_args(&with_flags(none)), ["--thresholds=none"]);
+    }
+
+    #[test]
+    fn versions_compare_by_number_not_by_text() {
+        assert_eq!(compare_versions("0.10.0", "0.9.3"), Some(Ordering::Greater));
+        assert_eq!(compare_versions("1.2.3", "1.2.3"), Some(Ordering::Equal));
+        assert_eq!(
+            compare_versions("1.2.3-rc.1", "1.2.4"),
+            Some(Ordering::Less)
+        );
+        assert_eq!(compare_versions("1.2", "1.2.0"), None);
+        assert_eq!(compare_versions("dev", "1.0.0"), None);
     }
 }

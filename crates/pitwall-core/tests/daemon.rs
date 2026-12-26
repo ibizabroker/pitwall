@@ -747,7 +747,7 @@ fn an_interval_that_would_break_the_daemon_is_refused() {
 }
 
 #[test]
-fn a_daemon_with_other_flags_or_another_file_is_kept() {
+fn a_daemon_with_other_flags_another_file_or_a_newer_version_is_kept() {
     let dir = tempfile::tempdir().unwrap();
     let path = socket_in(&dir);
     let source = Fixture::published();
@@ -776,6 +776,35 @@ fn a_daemon_with_other_flags_or_another_file_is_kept() {
         .get(ProcScope::All)
         .unwrap();
     assert_eq!(source.intervals(), [2], "the file's value, not the flag's");
+
+    let newer = tempfile::tempdir().unwrap();
+    let newer_path = socket_in(&newer);
+    let listener = std::os::unix::net::UnixListener::bind(&newer_path).unwrap();
+    let server = thread::spawn(move || {
+        let mut snapshot = unpublished_fixture();
+        snapshot.seq = 9;
+        let reply = Reply {
+            daemon_version: "999.0.0".into(),
+            schema: 1,
+            body: Response::Snapshot {
+                snapshot: Box::new(snapshot),
+            },
+        };
+        let (stream, _) = listener.accept().unwrap();
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        read_line(&mut reader);
+        let mut stream = stream;
+        writeln!(stream, "{}", serde_json::to_string(&reply).unwrap()).unwrap();
+        drop(stream);
+        listener.set_nonblocking(true).unwrap();
+        thread::sleep(Duration::from_millis(300));
+        listener.accept().is_err()
+    });
+    let snapshot = connect(&newer_path, &saved_later(2, 2_000))
+        .get(ProcScope::All)
+        .unwrap();
+    assert_eq!(snapshot.seq, 9);
+    assert!(server.join().unwrap(), "the client sent no shutdown");
 }
 
 #[test]
