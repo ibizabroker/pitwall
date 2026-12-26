@@ -190,6 +190,7 @@ pub fn run(config: &Config) -> crate::Result {
         });
     let unsure = stops.leave();
     restore_terminal();
+    shell.unread().for_each(say);
     if let Some(why) = unsure {
         say(why);
     }
@@ -302,6 +303,7 @@ fn draw_synchronized(
     display.show(&cells)?;
     painter.present(&mut display.backend, &cells, &shell.theme, &shell.under)?;
     execute!(display.backend, EndSynchronizedUpdate)?;
+    shell.presented();
     Ok(())
 }
 
