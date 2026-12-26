@@ -5,7 +5,7 @@ use std::process::Command;
 
 use pitwall_core::collector::AllowedEnv;
 use pitwall_core::snapshot::{Mux, TerminalApp, TerminalRef};
-use pitwall_core::terminal::{Attempt, JumpLevel, JumpOutcome, detect, jump};
+use pitwall_core::terminal::{Attempt, JumpLevel, JumpOutcome, ViewerEnv, detect, jump};
 
 fn env(vars: &[(&str, &str)]) -> AllowedEnv {
     AllowedEnv::from_vars(vars.iter().map(|(k, v)| (*k, *v)))
@@ -212,7 +212,7 @@ fn an_unreachable_terminal_falls_back_to_text() {
         tty: Some("/dev/ttys007".into()),
     };
     assert_eq!(
-        jump(&target, &Attempt::default()),
+        jump(&target, &ViewerEnv::default(), &Attempt::default()),
         JumpOutcome::TextOnly {
             location: "an unknown terminal (/dev/ttys007)".into(),
         }
@@ -247,7 +247,7 @@ fn go_to(app: TerminalApp) -> JumpOutcome {
         mux: None,
         tty: Some("/dev/ttys004".into()),
     };
-    jump(&target, &Attempt::default())
+    jump(&target, &ViewerEnv::default(), &Attempt::default())
 }
 
 #[test]

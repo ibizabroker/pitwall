@@ -1,12 +1,14 @@
 pub mod applescript;
 pub mod cli;
 pub mod cmd;
+pub mod mux;
 
 use std::path::PathBuf;
 
 pub use cmd::{Attempt, Cmd, Patience};
 
 use crate::collector::AllowedEnv;
+use crate::platform::process_env;
 use crate::snapshot::{Mux, TerminalApp, TerminalRef};
 
 pub fn detect(env: &AllowedEnv, tty: Option<&str>, ancestors: &[String]) -> Option<TerminalRef> {
@@ -231,6 +233,11 @@ fn build_app(kind: AppKind, env: &AllowedEnv, ancestors: &[&str]) -> Option<Term
     })
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ViewerEnv {
+    pub env: AllowedEnv,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum JumpOutcome {
     Focused { level: JumpLevel },
@@ -245,12 +252,42 @@ pub enum JumpLevel {
     Pane,
 }
 
-pub fn jump(target: &TerminalRef, attempt: &Attempt) -> JumpOutcome {
-    match focus_app(target, attempt) {
-        Some(level) => JumpOutcome::Focused { level },
-        None => JumpOutcome::TextOnly {
-            location: location(target),
+const MAX_NESTING: usize = 3;
+
+pub fn jump(target: &TerminalRef, viewer: &ViewerEnv, attempt: &Attempt) -> JumpOutcome {
+    let mut current = target.clone();
+    let mut through_mux = false;
+    for _ in 0..MAX_NESTING {
+        let Some(m) = current.mux.take() else { break };
+        match mux::focus(&m, viewer, attempt) {
+            mux::MuxFocus::Viewer(level) => return JumpOutcome::Focused { level },
+            mux::MuxFocus::Selected {
+                client: Some(client),
+            } => {
+                through_mux = true;
+                match terminal_of(client.pid, &client.tty, attempt) {
+                    Some(outer) => current = outer,
+                    None => current.tty = Some(client.tty),
+                }
+            }
+            mux::MuxFocus::Selected { client: None }
+                if matches!(m, Mux::Tmux { .. }) && !attempt.ran_out() =>
+            {
+                return text_only(target);
+            }
+            mux::MuxFocus::Selected { client: None } => {
+                through_mux = true;
+                current.tty = None;
+            }
+            mux::MuxFocus::Failed => current.tty = None,
+        }
+    }
+    match focus_app(&current, attempt) {
+        Some(level) if through_mux && level >= JumpLevel::Tab => JumpOutcome::Focused {
+            level: JumpLevel::Pane,
         },
+        Some(level) => JumpOutcome::Focused { level },
+        None => text_only(target),
     }
 }
 
@@ -272,6 +309,36 @@ fn show_pane(target: &TerminalRef, attempt: &Attempt) {
         }
     }
     applescript::activate(&target.app, attempt);
+}
+
+fn text_only(target: &TerminalRef) -> JumpOutcome {
+    JumpOutcome::TextOnly {
+        location: location(target),
+    }
+}
+
+fn terminal_of(pid: u32, tty: &str, attempt: &Attempt) -> Option<TerminalRef> {
+    let env = process_env(pid)?;
+    let ancestors = ancestors(pid, attempt);
+    detect(&env, Some(tty), &ancestors)
+}
+
+fn ancestors(pid: u32, attempt: &Attempt) -> Vec<String> {
+    let parent_and_name = |pid: u32| {
+        let line = Cmd::new("ps", ["-o", "ppid=,comm=", "-p", &pid.to_string()]).run(attempt)?;
+        let (parent, name) = line.trim().split_once(char::is_whitespace)?;
+        Some((parent.parse::<u32>().ok()?, name.trim().to_owned()))
+    };
+    let mut names = Vec::new();
+    let mut next = parent_and_name(pid).map(|(parent, _)| parent);
+    while let Some(pid) = next.filter(|p| *p > 1 && names.len() < 32) {
+        let Some((parent, name)) = parent_and_name(pid) else {
+            break;
+        };
+        names.push(name);
+        next = Some(parent);
+    }
+    names
 }
 
 pub fn location(target: &TerminalRef) -> String {
