@@ -11,6 +11,7 @@ publish = false
 workspace = true
 
 [dependencies]
+libc = "0.2.192"
 serde = { version = "1.0.230", features = ["derive", "rc"] }
 
 [dev-dependencies]
