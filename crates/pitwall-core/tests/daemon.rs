@@ -7,7 +7,8 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use pitwall_core::collector::Demand;
+use pitwall_core::client::{Client, ClientError};
+use pitwall_core::collector::{Attention, Demand};
 use pitwall_core::daemon::{Bound, DaemonError, Source};
 use pitwall_core::protocol::{ProtoError, Reply, Response};
 use pitwall_core::snapshot::{ProcScope, Snapshot};
@@ -48,6 +49,11 @@ impl Fixture {
         inner.snapshot = Some(Arc::new(snapshot));
         self.0.1.notify_all();
         seq
+    }
+
+    fn demand(&self) -> Demand {
+        let inner = self.0.0.lock().unwrap();
+        inner.demands.last().copied().unwrap_or_default()
     }
 
     fn stopped(&self) -> bool {
@@ -114,6 +120,10 @@ fn config_with_idle(idle_exit: Duration) -> DaemonConfig {
     DaemonConfig::new(settings, None, UnixMillis(1_000))
 }
 
+fn client(path: &Path) -> Client {
+    Client::connect_at(path).unwrap()
+}
+
 fn serve(path: &Path, source: &Fixture, idle: Duration) -> JoinHandle<Result<(), DaemonError>> {
     let bound = Bound::bind(path, config_with_idle(idle)).unwrap();
     let source = source.clone();
@@ -144,10 +154,50 @@ fn read_reply(reader: &mut BufReader<UnixStream>) -> Reply {
     serde_json::from_str(&read_line(reader)).unwrap()
 }
 
-fn get(path: &Path) -> Snapshot {
-    let line = "{\"v\":1,\"req\":{\"op\":\"get\",\"scope\":\"all\"}}\n";
-    match read_reply(&mut raw(path, line)).body {
-        Response::Snapshot { snapshot } => *snapshot,
+#[test]
+fn get_returns_the_published_snapshot_stamped_with_the_config_hash() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = socket_in(&dir);
+    let source = Fixture::published();
+    let _daemon = serve(&path, &source, IDLE);
+
+    let snapshot = client(&path).get(ProcScope::All).unwrap();
+    assert_eq!(snapshot.seq, 1);
+    assert_eq!(snapshot.processes.scope, ProcScope::All);
+    assert_eq!(snapshot.pitwall.config_hash, config().config_hash());
+    assert_eq!(snapshot.sessions, unpublished_fixture().sessions);
+
+    let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode(&path), 0o600);
+    assert_eq!(mode(path.parent().unwrap()), 0o700);
+    assert_eq!(source.demand().attention, Attention::Polled);
+}
+
+#[test]
+fn a_get_before_the_first_publish_waits_for_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = socket_in(&dir);
+    let source = Fixture::default();
+    let _daemon = serve(&path, &source, IDLE);
+
+    let publisher = source.clone();
+    thread::spawn(move || {
+        thread::sleep(Duration::from_millis(2500));
+        publisher.publish();
+    });
+    assert_eq!(client(&path).get(ProcScope::SessionsOnly).unwrap().seq, 1);
+}
+
+#[test]
+fn a_get_that_outwaits_the_first_publish_gets_an_error_not_an_empty_reply() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = socket_in(&dir);
+    let _daemon = serve(&path, &Fixture::default(), IDLE);
+
+    match client(&path).get(ProcScope::All) {
+        Err(ClientError::Refused(ProtoError::BadRequest { detail })) => {
+            assert!(detail.contains("no snapshot yet"), "{detail}");
+        }
         other => panic!("{other:?}"),
     }
 }
@@ -205,7 +255,7 @@ fn an_idle_daemon_exits_after_the_last_answer() {
     let daemon = serve(&path, &source, idle);
 
     let asked = Instant::now();
-    get(&path);
+    client(&path).get(ProcScope::All).unwrap();
     daemon.join().unwrap().unwrap();
     assert!(asked.elapsed() >= idle);
     assert!(!path.exists());
@@ -223,7 +273,7 @@ fn one_daemon_per_socket_and_a_stale_socket_is_replaced() {
         Bound::bind(&path, config()),
         Err(DaemonError::AlreadyRunning)
     ));
-    assert_eq!(get(&path).seq, 1);
+    assert_eq!(client(&path).get(ProcScope::All).unwrap().seq, 1);
 }
 
 #[test]
@@ -241,7 +291,7 @@ fn a_daemon_leaves_the_socket_of_the_one_that_replaced_its_folder() {
         .unwrap();
     old.join().unwrap().unwrap();
     assert!(path.exists(), "the new daemon lost its socket");
-    assert_eq!(get(&path).seq, 1);
+    assert_eq!(client(&path).get(ProcScope::All).unwrap().seq, 1);
 }
 
 #[test]
