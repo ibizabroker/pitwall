@@ -4,7 +4,7 @@ use pitwall_core::units::{Bytes, BytesPerSec, Cores, UnixMillis, Watts};
 use ratatui::layout::{Margin, Rect};
 
 use super::head::{here, mint_edge};
-use super::rows::{Entry, Item, Owner, RowId};
+use super::rows::{self, By, Entry, Item, Owner, RowId, Show};
 use super::{Msg, Picked, act, table};
 use crate::tui::actions::Action;
 use crate::tui::screens::{World, words};
@@ -515,7 +515,13 @@ fn children<'a>(process: &Process, world: &World<'a>) -> Vec<&'a Process> {
         .collect()
 }
 
-pub fn panel(ui: &mut Ui, area: Rect, picked: &Picked, facts: Option<&Facts>, world: &World) {
+pub fn panel(
+    ui: &mut Ui,
+    area: Rect,
+    picked: &Picked,
+    facts: Option<&Facts>,
+    world: &World,
+) -> u16 {
     let room = area.inner(Margin::new(2, 1));
     let sheet = Sheet::of(picked, facts, room, true, world);
     let area = layout::top(area, sheet.height() + 2).0;
@@ -525,6 +531,7 @@ pub fn panel(ui: &mut Ui, area: Rect, picked: &Picked, facts: Option<&Facts>, wo
     let (title, close) = layout::right(head, 5);
     ui.button(close, "Close", Kind::Link, act(Msg::Close));
     sheet.draw(ui, layout::right(title, 2).0, body, world);
+    area.height
 }
 
 pub fn page(ui: &mut Ui, area: Rect, picked: &Picked, facts: Option<&Facts>, world: &World) {
@@ -558,4 +565,110 @@ fn link(ui: &mut Ui, row: Rect, name: (&str, Option<&str>), value: &str, id: Row
         ..row
     };
     ui.target(reach, action);
+}
+
+struct Linked {
+    id: RowId,
+    name: String,
+    detail: Option<String>,
+    value: String,
+}
+
+pub struct Summary {
+    owners: Vec<(&'static str, Cores, Bytes)>,
+    lists: [(&'static str, Vec<Linked>); 2],
+}
+
+impl Summary {
+    pub fn of(groups: &[Entry], items: &[Item]) -> Self {
+        let total = |name, wanted: fn(&Item) -> bool| {
+            let mine = || {
+                let mine = items.iter().filter(move |item| wanted(item));
+                mine.map(|item| item.process)
+            };
+            let cpu = Cores(mine().map(|p| p.cpu.0).sum());
+            (name, cpu, Bytes(mine().map(|p| p.mem.0).sum()))
+        };
+        let owners = [
+            total("Your agents", |item| item.shown_by(Show::Agents)),
+            total("Leftovers", |item| item.shown_by(Show::Leftovers)),
+            total("Your apps", |item| matches!(item.owner, Owner::User)),
+            total("The system", |item| matches!(item.owner, Owner::System)),
+            total("Other accounts", |item| {
+                matches!(item.owner, Owner::OtherAccount)
+            }),
+        ];
+        let memory = rows::most(groups, By::Memory, 10)
+            .into_iter()
+            .map(|entry| Linked {
+                id: entry.id.clone(),
+                name: entry.name().into(),
+                detail: entry.detail(),
+                value: words::memory(entry.mem),
+            })
+            .collect();
+        let mut on_ports: Vec<(u16, &Item)> = items
+            .iter()
+            .flat_map(|item| item.ports.iter().map(move |port| (port.port, item)))
+            .collect();
+        on_ports.sort_by_key(|(port, item)| (*port, item.process.key));
+        let ports = on_ports
+            .into_iter()
+            .map(|(port, item)| Linked {
+                id: RowId::One(item.process.key),
+                name: item.label.title().to_string(),
+                detail: Some(item.owner.text()),
+                value: format!(":{port}"),
+            })
+            .collect();
+        Self {
+            owners: owners.into_iter().filter(|owner| owner.2.0 > 0).collect(),
+            lists: [
+                ("Using the most memory", memory),
+                ("Ports your agents opened", ports),
+            ],
+        }
+    }
+
+    pub fn draw(&self, ui: &mut Ui, area: Rect, hint: bool, world: &World) {
+        let owners = u16::try_from(self.owners.len()).unwrap_or(0);
+        let foot = if hint { 2 } else { 0 };
+        let mut height = 2 + 2 + owners + foot;
+        if area.height < height {
+            return;
+        }
+        let lists = self.lists.each_ref().map(|(title, rows)| {
+            let room = area.height.saturating_sub(height + 2);
+            let shown = u16::try_from(rows.len()).unwrap_or(u16::MAX).min(room);
+            let shown = if room < 3 { 0 } else { shown };
+            height += if shown > 0 { shown + 2 } else { 0 };
+            (*title, &rows[..usize::from(shown)])
+        });
+        let inner = ui.card(layout::top(area, height).0, Surface::Card);
+        let title = format!("Who is using {}", here(world));
+        ui.text(layout::row(inner, 0), &title, Tone::Ink.bold());
+        let mut at = layout::top(inner, 2).1;
+        for (name, cpu, mem) in &self.owners {
+            let (label, values) = layout::left(layout::row(at, 0), 15);
+            ui.text(label, name, Tone::Mute);
+            let (cpu_at, mem_at) = layout::right(values, 9);
+            ui.right(cpu_at, &world.processor(*cpu), Tone::Ink.bold());
+            ui.right(mem_at, &words::memory(*mem), Tone::Ink.bold());
+            at = layout::top(at, 1).1;
+        }
+        for (title, rows) in lists.into_iter().filter(|(_, rows)| !rows.is_empty()) {
+            ui.rule(layout::row(at, 0));
+            ui.text(layout::row(at, 1), title, Tone::Mute);
+            at = layout::top(at, 2).1;
+            for row in rows {
+                let name = (row.name.as_str(), row.detail.as_deref());
+                link(ui, layout::row(at, 0), name, &row.value, row.id.clone());
+                at = layout::top(at, 1).1;
+            }
+        }
+        if hint {
+            let how = "Click a row to see what it is.";
+            ui.text(layout::row(at, 1), how, Tone::Mute);
+        }
+    }
 }

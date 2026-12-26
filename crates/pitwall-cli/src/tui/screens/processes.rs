@@ -127,6 +127,7 @@ pub fn draw(ui: &mut Ui, area: Rect, state: &State, world: &World) {
         return;
     }
     let area = ui.at_least(area, if area.width < 60 { 20 } else { 14 });
+    let summary = details::Summary::of(&groups, &items);
     let picked = chosen.map(|picked| {
         let entry = rows::find(&picked.id, &items, &groups);
         (picked, entry.as_ref().map(details::Facts::of))
@@ -146,7 +147,7 @@ pub fn draw(ui: &mut Ui, area: Rect, state: &State, world: &World) {
     let roomy = ui.size.height >= 36;
     let notes = &notes[..notes.len().min(if ui.size.height >= 28 { 2 } else { 1 })];
     let body = ui.headline(area, &title, headline.tone, notes);
-    let (body, panel) = if beside && picked.is_some() {
+    let (body, panel) = if beside {
         let width = if ui.size.cols == Cols::Large { 50 } else { 38 };
         let (list, panel) = layout::right(body, width);
         (layout::right(list, 2).0, Some(panel))
@@ -155,8 +156,15 @@ pub fn draw(ui: &mut Ui, area: Rect, state: &State, world: &World) {
     };
     let used = head::controls(ui, body, state, &items, roomy);
     let body = layout::top(body, used + 1).1;
-    let mut panel = panel.zip(picked).map(|(panel, (picked, found))| {
-        move |ui: &mut Ui| details::panel(ui, panel, picked, found.as_ref(), world)
+    let mut panel = panel.map(|panel| {
+        let (picked, summary) = (&picked, &summary);
+        move |ui: &mut Ui| match picked {
+            Some((picked, found)) => {
+                let used = details::panel(ui, panel, picked, found.as_ref(), world);
+                summary.draw(ui, layout::top(panel, used + 1).1, false, world);
+            }
+            None => summary.draw(ui, panel, true, world),
+        }
     });
     let view = table::View {
         entries,

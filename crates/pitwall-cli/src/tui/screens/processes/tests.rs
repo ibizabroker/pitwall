@@ -199,11 +199,11 @@ fn an_app_and_its_helpers_are_one_row_that_unfolds() {
     assert!(row.contains("3 processes"), "{row}");
     assert!(row.contains("4%") && row.contains("1.0 GB"), "{row}");
     assert!(!rig.text().contains("Chrome web page"));
-    rig.click("Chrome 3 processes");
+    rig.click("Chrome 3 processes       Not");
     let text = rig.text();
     assert!(text.contains("Chrome web page"), "{text}");
     assert!(rig.text().contains("Stop all 3"));
-    rig.click("Chrome 3 processes");
+    rig.click("Chrome 3 processes       Not");
     assert!(!rig.text().contains("Chrome web page"), "folded again");
 }
 
@@ -384,7 +384,7 @@ fn a_chosen_process_that_ends_says_so() {
 #[test]
 fn one_process_of_an_app_has_its_own_details() {
     let mut rig = Rig::new(128, 35);
-    rig.click("Chrome 3 processes");
+    rig.click("Chrome 3 processes       Not");
     rig.click("Chrome web page");
     assert_eq!(rig.stops("Stop it"), [7001]);
     rig.find("7002");
