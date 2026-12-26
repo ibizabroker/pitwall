@@ -27,8 +27,8 @@ fn promises(world: &World) -> [(&'static str, &'static str); 3] {
         ),
         ("What the others are doing", others),
         (
-            "What they cost",
-            "An estimate for today, for each agent and for all of them together.",
+            "What they left behind",
+            "Programs still on after an agent has finished, so you can switch them off.",
         ),
     ]
 }

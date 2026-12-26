@@ -114,7 +114,7 @@ fn the_longest_wait_comes_first_and_running_does_not_repeat_it() {
             .unwrap_or_else(|| panic!("no {what:?}:\n{text}"))
     };
     assert!(at("pitwall main") < at("infra"), "10 min before 1 min");
-    let running = &text[at("Running")..];
+    let running = &text[at("Running")..at("Leftovers")];
     assert!(running.contains("shop") && running.contains("Working"));
     assert!(!running.contains("infra") && !running.contains("Finished its turn"));
 }
@@ -155,6 +155,16 @@ fn every_waiting_agent_is_reachable_when_the_cards_do_not_fit() {
             assert!(bench.hits.order().contains(&&details));
         }
     }
+}
+
+#[test]
+fn clean_up_asks_about_every_leftover() {
+    let snapshot = fixture();
+    let bench = at_first(&snapshot, 132, 40);
+    assert!(bench.text().contains("A finished blog session left"));
+    let leftovers = snapshot.orphans().iter().map(|p| p.key).collect();
+    let clean_up = Action::AskStop(leftovers);
+    assert!(bench.hits.order().contains(&&clean_up));
 }
 
 #[test]

@@ -1,6 +1,7 @@
 mod cards;
 mod empty;
 mod extras;
+mod leftovers;
 mod panel;
 mod table;
 pub(super) mod who;
@@ -15,6 +16,7 @@ use super::{Demand, World, words};
 use crate::tui::actions::Action;
 use crate::tui::errands::{About, News};
 use crate::tui::ui::{Cols, Tone, Touch, Ui, layout};
+use leftovers::Leftovers;
 use who::{Agents, Who};
 
 const RESULT_STAYS_MS: u64 = 60_000;
@@ -91,15 +93,19 @@ fn spaced(rows: u16) -> u16 {
 
 pub fn draw(ui: &mut Ui, area: Rect, state: &State, world: &World) {
     let agents = Agents::of(world);
+    let left = Leftovers::of(world);
     let body = headline(ui, area, &agents, world);
+    let left_rows = spaced(left.rows(ui.size));
     if agents.is_empty() {
-        let body = ui.at_least(body, empty::rows(ui.size));
-        empty::draw(ui, body, world);
+        let body = ui.at_least(body, left_rows + empty::rows(ui.size));
+        let (at, rest) = layout::top(body, left_rows);
+        left.draw(ui, layout::bottom(at, 1).0, world);
+        empty::draw(ui, rest, world);
         return;
     }
     let cards = cards::Cards::plan(ui.size, body, &agents, state, world);
     let least = table::least(agents.running.len());
-    let body = ui.at_least(body, (cards.rows() + spaced(least)).max(1) - 1);
+    let body = ui.at_least(body, (cards.rows() + spaced(least) + left_rows).max(1) - 1);
 
     let side = ui.size.cols == Cols::Large;
     let split = |area: Rect| {
@@ -128,7 +134,8 @@ pub fn draw(ui: &mut Ui, area: Rect, state: &State, world: &World) {
 
     let shown = shown(ui, state, &agents);
     let picked = shown.filter(|_| side).map(|who| who.session.agent);
-    let table_rows = table::rows(ui, main.height + 1, agents.running.len());
+    let room = (main.height + 1).saturating_sub(left_rows);
+    let table_rows = table::rows(ui, room, agents.running.len());
     let (at, rest) = layout::top(main, spaced(table_rows));
     table::draw(
         ui,
@@ -137,6 +144,8 @@ pub fn draw(ui: &mut Ui, area: Rect, state: &State, world: &World) {
         picked,
         world,
     );
+    let (at, rest) = layout::top(rest, left_rows);
+    left.draw(ui, layout::top(at, left_rows.max(1) - 1).0, world);
 
     if side {
         let used = shown.map_or(0, |who| panel::draw(ui, right, who, world));
