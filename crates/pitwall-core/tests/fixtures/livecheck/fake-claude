@@ -1,0 +1,7 @@
+#!/bin/sh
+read -r _; /bin/cat "$FIXTURES/claude-initialize.jsonl"
+read -r _; /bin/cat "$FIXTURES/$USAGE"
+if [ -n "$FETCHED" ]; then
+  printf '{"cachedUsageUtilization":{"fetchedAtMs":%s}}' "$FETCHED" > "$CLAUDE_CONFIG_DIR/.claude.json"
+fi
+read -r _
