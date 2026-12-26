@@ -9,6 +9,8 @@ use crate::tui::actions;
 use crate::tui::screens::World;
 use crate::tui::screens::words::session_name;
 
+const HOLD_MS: u64 = 10_000;
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum RowId {
     One(ProcKey),
@@ -371,34 +373,128 @@ impl Query<'_> {
     }
 }
 
-pub struct Line<'t, 'a> {
-    pub entry: Entry<'t, 'a>,
-    pub child: bool,
-    pub open: bool,
+pub enum Line<'t, 'a> {
+    Live {
+        entry: Entry<'t, 'a>,
+        child: bool,
+        open: bool,
+    },
+    Gone {
+        id: RowId,
+        name: String,
+    },
 }
 
-pub fn lines<'t, 'a>(entries: Vec<Entry<'t, 'a>>, query: &Query) -> Vec<Line<'t, 'a>> {
-    let mut lines = Vec::new();
-    for entry in entries {
-        let open = entry.is_app() && query.open.contains(&entry.id);
-        let inside = if open {
-            let ones = entry.items.iter().copied().map(Entry::one).collect();
-            sorted(ones, query.sort)
-        } else {
-            Vec::new()
-        };
-        lines.push(Line {
-            entry,
-            child: false,
-            open,
-        });
-        lines.extend(inside.into_iter().map(|entry| Line {
-            entry,
-            child: true,
-            open: false,
-        }));
+impl Line<'_, '_> {
+    pub fn answers_to(&self, id: &RowId) -> bool {
+        match self {
+            Self::Live { entry, .. } => entry.answers_to(id),
+            Self::Gone { id: gone, .. } => gone == id,
+        }
     }
-    lines
+
+    pub fn id(&self) -> &RowId {
+        match self {
+            Self::Live { entry, .. } => &entry.id,
+            Self::Gone { id, .. } => id,
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct Hold {
+    shown: Vec<(RowId, String)>,
+    watched: Option<(RowId, UnixMillis)>,
+}
+
+impl Hold {
+    pub fn release(&mut self) {
+        self.shown.clear();
+    }
+
+    pub fn is_pointing(&mut self, watched: Option<&RowId>, now: UnixMillis) -> bool {
+        let Some(id) = watched else {
+            self.watched = None;
+            return false;
+        };
+        match &self.watched {
+            Some((before, since)) if before == id => now.0.saturating_sub(since.0) < HOLD_MS,
+            _ => {
+                self.watched = Some((id.clone(), now));
+                true
+            }
+        }
+    }
+
+    pub fn arrange<'t, 'a>(
+        &mut self,
+        entries: Vec<Entry<'t, 'a>>,
+        query: &Query,
+        held: bool,
+        gone: Option<&dyn Fn(&RowId) -> bool>,
+    ) -> (Vec<Line<'t, 'a>>, bool) {
+        let places: HashMap<&RowId, usize> = match held {
+            true => (0..).zip(&self.shown).map(|(i, (id, _))| (id, i)).collect(),
+            false => HashMap::new(),
+        };
+        let mut stale = false;
+        let mut settle = |entries: Vec<Entry<'t, 'a>>| {
+            let mut placed: Vec<(usize, usize, Entry)> = (0..)
+                .zip(entries)
+                .map(|(i, e)| (*places.get(&e.id).unwrap_or(&usize::MAX), i, e))
+                .collect();
+            placed.sort_by_key(|(place, natural, _)| (*place, *natural));
+            stale |= !placed.is_sorted_by_key(|(_, natural, _)| *natural);
+            placed.into_iter().map(|(_, _, entry)| entry)
+        };
+        let mut lines = Vec::new();
+        for entry in settle(entries) {
+            let open = entry.is_app() && query.open.contains(&entry.id);
+            let inside = if open {
+                let ones = entry.items.iter().copied().map(Entry::one).collect();
+                sorted(ones, query.sort)
+            } else {
+                Vec::new()
+            };
+            lines.push(Line::Live {
+                entry,
+                child: false,
+                open,
+            });
+            lines.extend(settle(inside).map(|entry| Line::Live {
+                entry,
+                child: true,
+                open: false,
+            }));
+        }
+        if let Some(gone) = gone.filter(|_| held) {
+            self.keep_gone(&mut lines, gone);
+        }
+        self.shown = lines
+            .iter()
+            .map(|line| match line {
+                Line::Live { entry, .. } => (entry.id.clone(), entry.name().to_string()),
+                Line::Gone { id, name } => (id.clone(), name.clone()),
+            })
+            .collect();
+        (lines, stale)
+    }
+
+    fn keep_gone(&self, lines: &mut Vec<Line>, gone: &dyn Fn(&RowId) -> bool) {
+        for (i, (id, name)) in self.shown.iter().enumerate() {
+            if !gone(id) {
+                continue;
+            }
+            let mut above = self.shown[..i].iter().rev();
+            let after = above.find_map(|(above, _)| lines.iter().position(|l| l.id() == above));
+            let at = after.map_or(0, |at| at + 1);
+            let (id, name) = (id.clone(), name.clone());
+            lines.insert(at, Line::Gone { id, name });
+        }
+        while matches!(lines.last(), Some(Line::Gone { .. })) {
+            lines.pop();
+        }
+    }
 }
 
 pub fn most<'e, 't, 'a>(

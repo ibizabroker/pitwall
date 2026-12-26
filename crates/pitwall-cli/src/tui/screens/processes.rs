@@ -3,6 +3,7 @@ mod head;
 mod rows;
 mod table;
 
+use std::cell::RefCell;
 use std::collections::BTreeSet;
 
 use pitwall_core::names;
@@ -12,7 +13,7 @@ use ratatui::layout::Rect;
 use super::{Demand, World};
 use crate::tui::actions::Action;
 use crate::tui::ui::{Cols, TextEdit, Ui, layout};
-use rows::{By, Query, RowId, Show, Sort};
+use rows::{By, Hold, Query, RowId, Show, Sort};
 
 pub struct State {
     find: String,
@@ -21,6 +22,7 @@ pub struct State {
     open: BTreeSet<RowId>,
     picked: Option<Picked>,
     last: Option<RowId>,
+    hold: RefCell<Hold>,
 }
 
 struct Picked {
@@ -37,6 +39,7 @@ impl Default for State {
             open: BTreeSet::new(),
             picked: None,
             last: None,
+            hold: RefCell::default(),
         }
     }
 }
@@ -49,6 +52,7 @@ pub enum Msg {
     Only(String),
     Show(Show),
     Sort(By),
+    Settle,
     Pick(RowId),
     Press(RowId),
     Unfold(RowId),
@@ -133,6 +137,7 @@ pub fn draw(ui: &mut Ui, area: Rect, state: &State, world: &World) {
         (picked, entry.as_ref().map(details::Facts::of))
     });
     let headline = head::Headline::of(state, &groups, &items, world);
+    let apps = groups.iter().map(|entry| entry.id.clone()).collect();
     let entries = state.query(world).pick(groups);
     let title = headline.title.unwrap_or_else(|| match entries.len() {
         0 => format!("Nothing matches “{}”", state.find.trim()),
@@ -172,6 +177,7 @@ pub fn draw(ui: &mut Ui, area: Rect, state: &State, world: &World) {
         world,
         roomy,
         beside,
+        apps,
     };
     view.draw(ui, body, &mut |ui| {
         if let Some(panel) = panel.take() {
@@ -181,8 +187,15 @@ pub fn draw(ui: &mut Ui, area: Rect, state: &State, world: &World) {
 }
 
 pub fn update(state: &mut State, msg: Msg, world: &World) -> Option<Action> {
+    let settles = !matches!(
+        msg,
+        Msg::Pick(_) | Msg::Press(_) | Msg::Unfold(_) | Msg::Stop(_)
+    );
+    if settles {
+        state.hold.get_mut().release();
+    }
     match msg {
-        Msg::Shown => {}
+        Msg::Shown | Msg::Settle => {}
         Msg::Find(TextEdit::Submit) => {
             let items = rows::items(world, world.me);
             let found = state.query(world).pick(rows::group(&items));

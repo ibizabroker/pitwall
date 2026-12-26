@@ -127,6 +127,10 @@ impl Rig {
         }
     }
 
+    fn hover(&mut self, label: Option<&str>) {
+        self.bench.pointer.hover = label.map(|label| self.action(label));
+    }
+
     fn find(&mut self, words: &str) {
         self.send(Msg::ClearFind);
         for c in words.chars() {
@@ -313,6 +317,45 @@ fn a_sort_by_power_falls_back_to_the_processor_while_no_process_has_a_value() {
 }
 
 #[test]
+fn rows_hold_still_under_the_pointer_and_settle_when_it_leaves() {
+    let mut rig = Rig::new(128, 35);
+    let before = rig.names();
+    let place = |names: &[String]| names.iter().position(|name| name.starts_with("Window"));
+    rig.hover(Some("Window drawing"));
+    rig.row(7100).cpu = Cores(9.0);
+    rig.end(7200);
+    let during = rig.names();
+    assert_eq!(place(&during), place(&before));
+    assert!(during.contains(&"Blender (ended)".into()), "{during:?}");
+    assert!(rig.text().contains("90%"), "the values still refresh");
+    rig.hover(None);
+    assert!(rig.names()[0].starts_with("Window drawing"));
+    assert!(!rig.text().contains("(ended)"));
+}
+
+#[test]
+fn a_pointer_left_lying_on_the_list_stops_holding_it() {
+    let mut rig = Rig::new(128, 35);
+    rig.hover(Some("Window drawing"));
+    rig.lines();
+    rig.row(7100).cpu = Cores(9.0);
+    assert_eq!(rig.names()[0], "Blender");
+    rig.snapshot.taken_at.0 += 11_000;
+    assert!(rig.names()[0].starts_with("Window drawing"));
+}
+
+#[test]
+fn an_open_row_holds_the_order_until_you_ask_for_a_new_one() {
+    let mut rig = Rig::new(128, 35);
+    rig.click("Window drawing");
+    assert!(!rig.text().contains("Sort now"));
+    rig.row(7100).cpu = Cores(9.0);
+    assert_eq!(rig.names()[0], "Blender");
+    rig.click("Sort now");
+    assert!(rig.names()[0].starts_with("Window drawing"));
+}
+
+#[test]
 fn stop_is_offered_only_where_it_can_work() {
     let mut rig = Rig::new(128, 35);
     rig.pick(7200);
@@ -408,6 +451,22 @@ fn an_open_app_stays_open_while_its_helpers_come_and_go() {
         "the keys stay on the button"
     );
     assert_eq!(rig.stops("Stop all 3"), [7000, 7003, 7004]);
+}
+
+#[test]
+fn an_app_that_shrinks_or_quits_does_not_move_the_row_under_the_pointer() {
+    for ending in [&[7001, 7002][..], &[7000, 7001, 7002]] {
+        let mut rig = Rig::new(128, 35);
+        let place = |rig: &mut Rig| {
+            let names = rig.names();
+            names.iter().position(|name| name.starts_with("Window"))
+        };
+        let before = place(&mut rig);
+        rig.hover(Some("Window drawing"));
+        rig.lines();
+        ending.iter().for_each(|pid| rig.end(*pid));
+        assert_eq!(place(&mut rig), before, "{ending:?} ended");
+    }
 }
 
 #[test]
