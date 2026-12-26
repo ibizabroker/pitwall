@@ -8,7 +8,7 @@ use crate::settings::DaemonSettings;
 use crate::snapshot::{CoreClass, CoreClassUsage, Cpu, Stall};
 use crate::units::Percent;
 
-fn parse_pressure(text: &str) -> Option<Stall> {
+pub(super) fn parse_pressure(text: &str) -> Option<Stall> {
     let mut some = None;
     let mut full = None;
     for line in text.lines() {

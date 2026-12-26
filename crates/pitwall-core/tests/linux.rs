@@ -7,11 +7,13 @@ use std::time::{Duration, Instant};
 use pitwall_core::DaemonSettings;
 use pitwall_core::collector::{CollectError, Collector, Ctx, Partial};
 use pitwall_core::platform::linux::cpu::CpuCollector;
-use pitwall_core::snapshot::CoreClass;
+use pitwall_core::platform::linux::memory::MemoryCollector;
+use pitwall_core::snapshot::{CoreClass, MemoryPressure, PressureLevel};
 use pitwall_core::units::UnixMillis;
 
 const STAT_1: &str = include_str!("fixtures/linux-system/proc/stat.1");
 const STAT_2: &str = include_str!("fixtures/linux-system/proc/stat.2");
+const MEMINFO: &str = include_str!("fixtures/linux-system/proc/meminfo");
 
 fn put(root: &Path, path: &str, contents: &str) {
     let path = root.join(path);
@@ -68,4 +70,62 @@ fn cpu_needs_two_samples_and_rereads_the_open_file() {
     );
     let stall = cpu.stall.as_ref().unwrap();
     assert_eq!((stall.some_10s.get(), stall.full_10s), (2.0, None));
+}
+
+#[test]
+fn memory_reports_psi_as_a_stall() {
+    let root = tempfile::tempdir().unwrap();
+    put(root.path(), "proc/meminfo", MEMINFO);
+    put(
+        root.path(),
+        "proc/pressure/memory",
+        "some avg10=12.00 avg60=4.00 avg300=1.00 total=10\nfull avg10=3.00 avg60=1.00 avg300=0.20 total=5\n",
+    );
+    let mut memory = MemoryCollector::with_root(&DaemonSettings::default(), root.path());
+
+    let out = sample(&mut memory, Instant::now()).unwrap();
+
+    let [Partial::Memory(memory)] = out.as_slice() else {
+        panic!("expected one Memory partial, got {out:?}");
+    };
+    assert_eq!(memory.used.0, 6 << 30);
+    let MemoryPressure::Stall { stall, .. } = &memory.pressure else {
+        panic!("expected a stall, got {:?}", memory.pressure);
+    };
+    assert_eq!(stall.some_10s.get(), 12.0);
+}
+
+#[test]
+fn a_stall_is_a_shortage_from_little_available_until_clearly_more_is() {
+    use PressureLevel::{Critical, Normal};
+    let root = tempfile::tempdir().unwrap();
+    let available = |mb: u64| {
+        let text = format!("MemTotal: 10240000 kB\nMemAvailable: {} kB\n", mb * 1024);
+        put(root.path(), "proc/meminfo", &text);
+    };
+    available(9_000);
+    put(
+        root.path(),
+        "proc/pressure/memory",
+        "some avg10=87.00 avg60=31.00 avg300=9.00 total=10\nfull avg10=87.00 avg60=31.00 avg300=9.00 total=10\n",
+    );
+    let mut collector = MemoryCollector::with_root(&DaemonSettings::default(), root.path());
+    let steps = [
+        ("one limited program stalls", 9_000, Normal),
+        ("a tenth", 1_000, Normal),
+        ("less than a tenth", 999, Critical),
+        ("around a tenth", 1_180, Critical),
+        ("around a tenth", 870, Critical),
+        ("still under 15%", 1_499, Critical),
+        ("clearly more", 1_500, Normal),
+        ("not yet short again", 1_180, Normal),
+    ];
+    for (what, mb, expected) in steps {
+        available(mb);
+        let out = sample(&mut collector, Instant::now()).unwrap();
+        let [Partial::Memory(memory)] = out.as_slice() else {
+            panic!("expected one Memory partial, got {out:?}");
+        };
+        assert_eq!(memory.pressure.level(), Some(expected), "{what}: {mb} MB");
+    }
 }
