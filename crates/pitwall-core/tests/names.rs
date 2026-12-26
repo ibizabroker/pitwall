@@ -1,5 +1,9 @@
-use pitwall_core::names::ProcessKind::{App, Browser, Build, DevServer, Editor, Other, System};
+use pitwall_core::Snapshot;
+use pitwall_core::names::ProcessKind::{
+    Agent, App, Browser, Build, DevServer, Editor, Mcp, Other, Shell, System,
+};
 use pitwall_core::names::{ProcessKind, app_name, describe, program};
+use pitwall_core::settings::ViewSettings;
 use pitwall_core::snapshot::{ProcKey, Process};
 use pitwall_core::units::{Bytes, Cores, Pid, UnixMillis};
 
@@ -38,6 +42,146 @@ fn check(cases: &[(&str, &str, ProcessKind, &str, &str)]) {
             "{exe} {args}"
         );
     }
+}
+
+const STARTS: &[(&str, &str)] = &[
+    ("node", ""),
+    ("node", "-r"),
+    ("node", "-e"),
+    ("node", "--max-old-space-size=1"),
+    ("deno", "run"),
+    ("bun", ""),
+    ("bun", "run"),
+    ("bun", "x"),
+    ("tsx", "watch"),
+    ("python3", ""),
+    ("python3", "-m"),
+    ("python3", "-c"),
+    ("python3.12", "-X"),
+    ("ruby", "bin/rails"),
+    ("perl", "-pi -e"),
+    ("npm", ""),
+    ("npm", "run"),
+    ("npm", "exec"),
+    ("npm", "--prefix"),
+    ("npx", ""),
+    ("npx", "-y"),
+    ("npx", "--package"),
+    ("pnpm", "--filter"),
+    ("pnpm", "dlx"),
+    ("yarn", "workspace"),
+    ("bunx", ""),
+    ("uv", "run"),
+    ("uv", "run --directory"),
+    ("uvx", "--from"),
+    ("poetry", "run"),
+    ("pipx", "run"),
+    ("bundle", "exec"),
+    ("sh", ""),
+    ("bash", "-c"),
+    ("bash", "-s"),
+    ("zsh", "-lc"),
+    ("fish", "--command"),
+    ("pwsh", "-File"),
+    ("sudo", "-u"),
+    ("env", ""),
+    ("timeout", "60"),
+    ("caffeinate", "-t"),
+    ("xargs", ""),
+    ("claude", "mcp"),
+    ("codex", ""),
+    ("cargo", "run"),
+    ("docker", "run"),
+    ("git", "commit -m"),
+    ("chrome", "--type=renderer"),
+    ("Slack Helper", ""),
+    ("weather-mcp", ""),
+    ("qemu-system-arm", ""),
+    ("unknown", ""),
+];
+
+const SECRETS: &[&str] = &[
+    "swordfish",
+    "swordfish.js",
+    "a/swordfish.py",
+    "/x/bin/swordfish",
+    "mcp-swordfish",
+    "@h/swordfish-mcp",
+    "@modelcontextprotocol/swordfish",
+    "mcp-server-swordfish.js",
+    "/x/node_modules/swordfish/cli.js",
+    "/x/node_modules/@mcp/swordfish",
+    "/x/node_modules/.bin/swordfish",
+    "test:swordfish",
+    "dev:swordfish",
+    "http.swordfish",
+    "KEY=swordfish",
+    "--key=swordfish",
+    "--type=swordfish",
+    "https://bob:swordfish@h/mcp",
+    "swordfish@1.0.0",
+    "npm:swordfish@latest",
+    "qemu-swordfish",
+    "gitstatusd-swordfish",
+    "docker-swordfish",
+    "/x/bin/com.docker.swordfish",
+    "(swordfish 1)",
+    "'swordfish'",
+    "\u{e9}/swordfish",
+];
+
+const BETWEEN: &[&str] = &[
+    "",
+    "my",
+    "--",
+    "-",
+    "--unknown",
+    "run",
+    "exec",
+    "/x/my mcp",
+    "vite",
+    "npx -y",
+    "node",
+    "bash -c",
+    "sudo",
+    "&&",
+    "eval",
+    "/shell-snapshots/ eval",
+    "-m",
+    "dev",
+    "\u{a0}",
+];
+
+#[test]
+fn no_text_from_an_argument_is_in_a_label_or_in_the_json() {
+    let fixture = include_str!("fixtures/snapshot-v1.json");
+    let mut snapshot: Snapshot = serde_json::from_str(fixture).unwrap();
+    snapshot.processes.rows.clear();
+    for (exe, start) in STARTS {
+        for (before, secret) in BETWEEN
+            .iter()
+            .flat_map(|b| SECRETS.iter().map(move |s| (b, s)))
+        {
+            let row = process(exe, &format!("{start} {before} {secret} x.js"));
+            let label = describe(&row);
+            let app = app_name(&row).unwrap_or_default();
+            let shown = format!(
+                "{} {:?} {:?} {app}",
+                label.title(),
+                label.detail(),
+                label.about()
+            );
+            assert!(
+                !shown.contains("swordfish"),
+                "{exe} {:?}: {shown}",
+                row.args
+            );
+            snapshot.processes.rows.push(row);
+        }
+    }
+    snapshot.redact(&ViewSettings::default());
+    let json = serde_json::to_string(&snapshot).unwrap();
+    assert!(json.contains("weather-mcp") && !json.contains("swordfish"));
 }
 
 #[test]
@@ -99,6 +243,61 @@ fn hostile_names_and_cut_paths_are_cleaned_and_bounded() {
 }
 
 #[test]
+fn the_three_agents_are_named_however_they_were_started() {
+    check(&[
+        ("claude", "--resume 1234", Agent, "Claude", ""),
+        ("2.1.353", "", Agent, "Claude", ""),
+        (
+            "node",
+            "/opt/x/node_modules/@anthropic-ai/claude-code/cli.js",
+            Agent,
+            "Claude",
+            "",
+        ),
+        ("codex", "-m some-model", Agent, "Codex", ""),
+        ("opencode", "", Agent, "OpenCode", ""),
+        ("codex", "app-server", Agent, "Codex", "background helper"),
+        ("claude", "mcp serve", Mcp, "Claude", "background helper"),
+    ]);
+}
+
+#[test]
+fn shells_and_wrappers_are_helpers_named_by_what_they_run() {
+    let snapshot = "-c source /home/a/.claude/shell-snapshots/snapshot-zsh-1.sh && \
+                    eval 'npm run dev' && pwd";
+    check(&[
+        ("zsh", snapshot, Shell, "Agent's command", "npm"),
+        ("zsh", "", Shell, "Command line", "zsh"),
+        ("bash", "-lc git status", Shell, "Shell command", "git"),
+        ("sh", "/tmp/demo/build.sh --fast", Shell, "Shell script", ""),
+        (
+            "lockf",
+            "-k /tmp/demo.lock blender -b",
+            Shell,
+            "Helper command",
+            "lockf",
+        ),
+        ("timeout", "60 cargo test", Shell, "Helper command", "cargo"),
+        (
+            "sudo",
+            "qemu-system-x86_64 -m 2G",
+            Shell,
+            "Helper command",
+            "qemu-system-x86_64",
+        ),
+        (
+            "sudo",
+            "containerd --config /x",
+            Shell,
+            "Helper command",
+            "containerd",
+        ),
+        ("sudo", "qemu-hunter2", Shell, "Helper command", "sudo"),
+        ("ugrep", "-rn needle .", Shell, "Searching files", "ugrep"),
+    ]);
+}
+
+#[test]
 fn databases_containers_and_git_are_named() {
     check(&[
         ("postgres", "-D /var/lib/demo", App, "Database", "Postgres"),
@@ -123,6 +322,50 @@ fn the_first_subcommand_decides() {
             "Next.js",
         ),
         ("vite", "dev --base build", DevServer, "Dev server", "Vite"),
+    ]);
+}
+
+#[test]
+fn a_shell_names_only_what_it_runs() {
+    check(&[
+        (
+            "bash",
+            "-c cd /srv/go && ./serve",
+            Shell,
+            "Shell command",
+            "",
+        ),
+        (
+            "bash",
+            "-c echo \"do not use git here\"",
+            Shell,
+            "Shell command",
+            "",
+        ),
+        (
+            "bash",
+            "-c ./deploy.sh next week",
+            Shell,
+            "Shell command",
+            "",
+        ),
+        (
+            "bash",
+            "-c cd /srv && git pull",
+            Shell,
+            "Shell command",
+            "git",
+        ),
+        (
+            "bash",
+            "-o pipefail /srv/build.sh",
+            Shell,
+            "Shell script",
+            "",
+        ),
+        ("bash", "--rcfile /tmp/rc -i", Shell, "Command line", "bash"),
+        ("sudo", "-u postgres psql", Shell, "Helper command", "psql"),
+        ("sudo", "-u git /srv/run", Shell, "Helper command", "sudo"),
     ]);
 }
 

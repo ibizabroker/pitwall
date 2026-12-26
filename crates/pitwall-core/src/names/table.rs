@@ -42,6 +42,10 @@ static INDEX: LazyLock<Index> = LazyLock::new(|| {
 
 const VERB_SPAN: usize = 8;
 
+pub(super) fn tool_name(word: &str) -> Option<&'static str> {
+    exact(&TOOLS, word, None).map(|(_, name)| name)
+}
+
 pub(super) fn app(name: Own<'_>) -> Option<Label<'_>> {
     find(&APPS, name, &[]).filter(|label| matches!(label.kind, App | Browser | Editor))
 }
