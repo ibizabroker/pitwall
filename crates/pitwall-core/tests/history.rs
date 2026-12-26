@@ -5,14 +5,17 @@ use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::Duration;
 
-use pitwall_core::collector::ReadingUpdate;
+use pitwall_core::DaemonSettings;
+use pitwall_core::assemble::Assembler;
+use pitwall_core::collector::{Attention, Demand, Partial, ReadingUpdate};
 use pitwall_core::history::{Past, Store};
 use pitwall_core::limits::{ReadingHistory, build_accounts};
+use pitwall_core::scheduler::{Engine, Msg};
 use pitwall_core::snapshot::{
-    AccountId, Event, EventKind, ExtraUsage, Harness, PressureLevel, Reading, ReadingSource,
-    ResetTime, WindowKind, WindowState,
+    AccountId, Arch, Event, EventKind, ExtraUsage, Harness, Host, Os, PressureLevel, ProcScope,
+    Reading, ReadingSource, ResetTime, SelfCost, Snapshot, Threshold, WindowKind, WindowState,
 };
-use pitwall_core::units::{Percent, UnixMillis, Usd};
+use pitwall_core::units::{Bytes, Cores, Percent, Pid, UnixMillis, Usd};
 use tempfile::TempDir;
 
 const T0: u64 = 1_800_000_000_000;
@@ -292,4 +295,238 @@ fn a_reset_time_outlives_the_reading_that_named_it() {
         accounts[0].windows[0].state,
         WindowState::Renewed { renewed_at, .. } if renewed_at == at(300)
     ));
+}
+
+fn host() -> Host {
+    Host {
+        os: Os::Macos,
+        os_version: "15.4".into(),
+        arch: Arch::Aarch64,
+        cpu_model: "Test CPU".into(),
+        logical_cores: 8,
+    }
+}
+
+fn cost() -> SelfCost {
+    SelfCost {
+        version: "0.0.0".into(),
+        config_hash: 0,
+        pid: Pid(1),
+        cpu: Cores(0.0),
+        rss: Bytes(0),
+        uptime_ms: 0,
+        clients: 0,
+    }
+}
+
+fn used(used: f32, observed_at: UnixMillis, reset: UnixMillis) -> Partial {
+    Partial::Readings(vec![ReadingUpdate {
+        account: AccountId {
+            harness: Harness::ClaudeCode,
+            dir: PathBuf::from("/home/u/.claude"),
+        },
+        window: WindowKind::ClaudeFiveHour,
+        length_s: None,
+        reading: Reading {
+            used: Percent::new(used),
+            resets_at: Some(ResetTime::Reported { at: reset }),
+            source: ReadingSource::ClaudeConfigCache,
+            observed_at,
+        },
+        extra: None,
+    }])
+}
+
+struct Runs(TempDir);
+
+impl Runs {
+    fn new() -> Self {
+        Self(tempfile::tempdir().unwrap())
+    }
+
+    fn run(&self, wall: u64, readings: &[(f32, u64, u64)]) -> Snapshot {
+        self.run_window(WindowKind::ClaudeFiveHour, wall, readings)
+    }
+
+    fn run_window(&self, window: WindowKind, wall: u64, readings: &[(f32, u64, u64)]) -> Snapshot {
+        let dir = self.0.path().join("pitwall");
+        let (mut store, past) = Store::open(&dir, at(wall)).unwrap();
+        let mut assembler = Assembler::new(host(), &DaemonSettings::default());
+        assembler.restore(past);
+        let mut last = None;
+        for (share, observed, reset) in readings {
+            let mut partial = used(*share, at(*observed), at(*reset));
+            if let Partial::Readings(updates) = &mut partial {
+                updates[0].window = window;
+            }
+            assembler.apply(partial);
+            let wall = at(wall.max(*observed));
+            last = Some(assembler.publish(wall, ProcScope::SessionsOnly, cost()));
+        }
+        store.record(assembler.events(), assembler.readings(), at(wall), true);
+        (*last.unwrap()).clone()
+    }
+}
+
+fn news(snapshot: &Snapshot) -> Vec<(UnixMillis, &'static str)> {
+    let name = |event: &Event| match event.kind {
+        EventKind::UsageRenewed { .. } => "renewed",
+        EventKind::UsageThreshold { threshold, .. } => match threshold {
+            Threshold::P50 => "50",
+            Threshold::P75 => "75",
+            _ => "other",
+        },
+        _ => "other",
+    };
+    let events = snapshot.events.iter();
+    events.map(|event| (event.at, name(event))).collect()
+}
+
+#[test]
+fn a_threshold_is_announced_once_however_often_the_daemon_restarts() {
+    let runs = Runs::new();
+    runs.run(10, &[(40.0, 10, 300), (55.0, 20, 300)]);
+    runs.run(30, &[(55.0, 20, 300), (60.0, 30, 300)]);
+    let last = runs.run(40, &[(61.0, 40, 300)]);
+    assert_eq!(news(&last), [(at(20), "50")]);
+    let shares: Vec<f32> = last.usage[0].windows[0]
+        .history
+        .iter()
+        .map(|point| point.used.get())
+        .collect();
+    assert_eq!(shares, [40.0, 55.0, 60.0, 61.0]);
+}
+
+#[test]
+fn a_threshold_crossed_while_nothing_ran_is_news_on_the_next_start() {
+    let runs = Runs::new();
+    assert_eq!(news(&runs.run(10, &[(40.0, 10, 300)])), []);
+    assert_eq!(news(&runs.run(100, &[(80.0, 100, 300)])), [(at(100), "75")]);
+}
+
+#[test]
+fn what_was_already_high_on_the_very_first_start_is_not_news() {
+    assert_eq!(news(&Runs::new().run(10, &[(80.0, 10, 300)])), []);
+}
+
+#[test]
+fn a_renewal_while_nothing_ran_is_dated_by_the_reset_and_told_once() {
+    let runs = Runs::new();
+    runs.run(10, &[(40.0, 10, 300), (55.0, 20, 300)]);
+    let stale = (55.0, 20, 300);
+    let expected = [(at(20), "50"), (at(300), "renewed")];
+    assert_eq!(news(&runs.run(400, &[stale])), expected);
+    assert_eq!(news(&runs.run(410, &[stale])), expected);
+
+    let fresh = runs.run(420, &[stale, (52.0, 420, 700)]);
+    assert_eq!(news(&fresh), [&expected[..], &[(at(420), "50")]].concat());
+    assert_eq!(fresh.usage[0].windows[0].history.len(), 1);
+    assert!(fresh.events.is_sorted_by(|a, b| a.seq < b.seq));
+}
+
+#[test]
+fn new_thresholds_do_not_repeat_or_invent_an_alert() {
+    let at_levels = |thresholds: &[Threshold]| DaemonSettings {
+        thresholds: thresholds.to_vec(),
+        ..DaemonSettings::default()
+    };
+    let mut assembler = Assembler::new(host(), &at_levels(&[Threshold::P50]));
+    let see = |assembler: &mut Assembler, share, minute| {
+        assembler.apply(used(share, at(minute), at(300)));
+        news(&assembler.publish(at(minute), ProcScope::SessionsOnly, cost()))
+    };
+    see(&mut assembler, 40.0, 10);
+    let told = see(&mut assembler, 80.0, 20);
+    assert_eq!(told, [(at(20), "50")]);
+
+    assembler.configure(&at_levels(&[Threshold::P50, Threshold::P75]));
+    assert_eq!(see(&mut assembler, 81.0, 30), told);
+    assembler.configure(&at_levels(&[]));
+    assert_eq!(see(&mut assembler, 95.0, 40), told);
+}
+
+#[test]
+fn a_running_engine_saves_on_exit_and_the_next_one_continues() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("pitwall");
+    let now = UnixMillis::now();
+    let reset = UnixMillis(now.0 + 3_600_000);
+    let run = |shares: &[(f32, u64)]| {
+        let saved = Store::open(&dir, UnixMillis::now()).unwrap();
+        let engine =
+            Engine::start_with(&DaemonSettings::default(), host(), Vec::new(), Some(saved));
+        engine.set_demand(Demand {
+            attention: Attention::Unfocused,
+            ..Demand::default()
+        });
+        let mut seq = 0;
+        let wait = std::time::Duration::from_secs(5);
+        for (share, ago) in shares {
+            let reading = used(*share, UnixMillis(now.0 - ago * 60_000), reset);
+            seq = engine
+                .wait_newer(seq, ProcScope::SessionsOnly, wait)
+                .map_or(seq, |snapshot| snapshot.seq);
+            engine.inbox().send(Msg::Partial(reading)).unwrap();
+        }
+        let last = engine
+            .wait_newer(seq, ProcScope::SessionsOnly, wait)
+            .unwrap();
+        engine.shutdown();
+        last
+    };
+
+    let first = run(&[(40.0, 30), (55.0, 20)]);
+    assert_eq!(first.events.len(), 1);
+    let second = run(&[(56.0, 1)]);
+    assert_eq!(second.events, first.events);
+    assert_eq!(second.usage[0].windows[0].history.len(), 3);
+}
+
+#[test]
+fn a_night_with_nothing_running_still_tells_the_renewal_and_the_crossing() {
+    let runs = Runs::new();
+    runs.run(10, &[(40.0, 10, 300), (55.0, 20, 300)]);
+    let morning = runs.run(700, &[(80.0, 700, 900)]);
+    let expected = [(at(20), "50"), (at(300), "renewed"), (at(700), "75")];
+    assert_eq!(news(&morning), expected);
+    assert_eq!(morning.usage[0].windows[0].history.len(), 1);
+}
+
+#[test]
+fn a_reading_from_a_wrong_clock_does_not_hide_the_ones_after_it() {
+    let runs = Runs::new();
+    runs.run(780, &[(40.0, 780, 900)]);
+    let share = |snapshot: &Snapshot| snapshot.usage[0].windows[0].used();
+    let corrected = runs.run(5, &[(20.0, 5, 200)]);
+    assert_eq!(share(&corrected), Some(Percent::new(20.0)));
+    let caught_up = runs.run(790, &[(25.0, 760, 1000)]);
+    assert_eq!(share(&caught_up), Some(Percent::new(25.0)));
+}
+
+#[test]
+fn a_renewal_too_old_for_the_event_list_is_not_told_at_every_start() {
+    let day = 24 * 60;
+    let runs = Runs::new();
+    let weekly = |wall: u64, seen: &[(f32, u64, u64)]| {
+        let past = runs.run_window(WindowKind::ClaudeSevenDay, wall, seen);
+        news(&past)
+            .into_iter()
+            .map(|(_, what)| what)
+            .collect::<Vec<_>>()
+    };
+    let idle = (40.0, 0, day);
+    weekly(0, &[(40.0, 0, day)]);
+    assert_eq!(weekly(2 * day, &[idle]), ["renewed"]);
+    assert_eq!(weekly(9 * day, &[idle]), [""; 0]);
+    assert_eq!(weekly(9 * day + 60, &[idle]), [""; 0]);
+}
+
+#[test]
+fn an_unused_window_has_nothing_to_renew() {
+    let runs = Runs::new();
+    for day in 0..3 {
+        let minute = day * 24 * 60;
+        let last = runs.run(minute, &[(0.0, minute, minute + 300)]);
+        assert_eq!(news(&last), []);
+    }
 }

@@ -138,6 +138,16 @@ impl ReadingHistory {
                 .map(move |reading| (account, *kind, window.length_s, reading))
         })
     }
+
+    pub(crate) fn as_last_read(&self) -> Vec<(AccountId, UsageWindow)> {
+        self.windows
+            .iter()
+            .filter_map(|((account, kind), window)| {
+                let wall = window.readings.last()?.observed_at;
+                Some((account.clone(), window_state(*kind, window, wall)?))
+            })
+            .collect()
+    }
 }
 
 fn keep_ms(length_s: Option<u32>, kind: WindowKind) -> u64 {

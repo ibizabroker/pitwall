@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 
 use crate::assemble::{Assembler, Published};
 use crate::collector::{Attention, CollectError, Collector, Ctx, Demand, Partial};
+use crate::history::{Past, Store};
 use crate::platform;
 use crate::settings::DaemonSettings;
 use crate::snapshot::{Host, ProcScope, SelfCost, Snapshot};
@@ -29,18 +30,23 @@ const PRIME_GAP: Duration = Duration::from_millis(250);
 pub struct Engine;
 
 impl Engine {
-    pub fn start(settings: DaemonSettings) -> EngineHandle {
+    pub fn start(settings: DaemonSettings, saved: Option<(Store, Past)>) -> EngineHandle {
         let collectors = platform::collectors(&settings);
-        Self::start_with(&settings, host::detect(), collectors)
+        Self::start_with(&settings, host::detect(), collectors, saved)
     }
 
     pub fn start_with(
         settings: &DaemonSettings,
         host: Host,
         collectors: Vec<Box<dyn Collector>>,
+        saved: Option<(Store, Past)>,
     ) -> EngineHandle {
         let (inbox, rx) = mpsc::channel();
-        let assembler = Assembler::new(host, settings);
+        let mut assembler = Assembler::new(host, settings);
+        let store = saved.map(|(store, past)| {
+            assembler.restore(past);
+            store
+        });
         let mut meter = SelfMeter::new(settings.config_hash());
         let first = assembler.unpublished(UnixMillis::now(), meter.measure(0));
         let shared = Arc::new(Shared {
@@ -60,6 +66,7 @@ impl Engine {
             dirty: false,
             out: Vec::new(),
             meter,
+            store,
         };
         let thread = thread::Builder::new()
             .name("pitwall-scheduler".into())
@@ -178,6 +185,7 @@ struct Scheduler {
     dirty: bool,
     out: Vec<Partial>,
     meter: SelfMeter,
+    store: Option<Store>,
 }
 
 impl Scheduler {
@@ -214,6 +222,10 @@ impl Scheduler {
                 self.publish();
             }
         }
+        if let Some(store) = &mut self.store {
+            let (events, readings) = (self.assembler.events(), self.assembler.readings());
+            store.finish(events, readings, UnixMillis::now());
+        }
     }
 
     fn handle(&mut self, msg: Msg) -> ControlFlow<()> {
@@ -231,6 +243,9 @@ impl Scheduler {
                     _ => self.prime,
                 };
                 self.reschedule();
+                if demand.attention == Attention::None {
+                    self.save(true);
+                }
             }
             Msg::Settings(settings) => {
                 for slot in &mut self.slots {
@@ -329,6 +344,14 @@ impl Scheduler {
             .publish_scopes(UnixMillis::now(), self.meter.measure(clients));
         *lock(&self.shared.latest) = Arc::new(published);
         self.shared.published.notify_all();
+        self.save(false);
+    }
+
+    fn save(&mut self, flush: bool) {
+        if let Some(store) = &mut self.store {
+            let (events, readings) = (self.assembler.events(), self.assembler.readings());
+            store.record(events, readings, UnixMillis::now(), flush);
+        }
     }
 }
 
