@@ -77,6 +77,15 @@ impl<'a> Agents<'a> {
         self.all().find(|who| who.session.agent == agent)
     }
 
+    pub fn busiest(&self, world: &World) -> Option<ProcKey> {
+        let load = |who: &&Who| world.load(who.session).0.0;
+        let most = |agents: &[Who]| {
+            let top = agents.iter().max_by(|a, b| load(a).total_cmp(&load(b)));
+            top.map(|who| who.session.agent)
+        };
+        most(&self.running).or_else(|| most(&self.waiting))
+    }
+
     pub fn still_reading(&self) -> bool {
         self.all().any(|who| who.session.reading_transcript)
     }

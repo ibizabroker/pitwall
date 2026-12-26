@@ -90,6 +90,7 @@ fn fits_every_size() {
             busy: false,
             at: crowd.taken_at,
         }),
+        ..State::default()
     };
     let mut leftovers = fixture();
     sessions(&mut leftovers).retain(|s| matches!(s.state, SessionState::Ended { .. }));
@@ -292,6 +293,23 @@ fn a_jump_says_how_it_stands_until_it_is_closed() {
 }
 
 #[test]
+fn a_big_window_shows_the_busiest_agent_up_close() {
+    let snapshot = fixture();
+    let mut state = State::default();
+    with(&snapshot, |world| update(&mut state, Msg::Shown, world));
+    let bench = seen(&snapshot, &state, 208, 72);
+    let text = bench.text();
+    for part in ["What it started", "localhost:3000", "only on this computer"] {
+        assert!(text.contains(part), "no {part:?}:\n{text}");
+    }
+    let (program, agent) = (key(&snapshot, 4180), key(&snapshot, 4100));
+    let row = Msg::Program { program, agent };
+    assert!(bench.hits.order().contains(&&Action::Agents(row.clone())));
+    let opened = with(&snapshot, |world| update(&mut state, row, world));
+    assert_eq!(opened, Some(Action::Session(agent)));
+}
+
+#[test]
 fn sessions_that_differ_only_by_branch_show_it_even_in_a_narrow_window() {
     let mut snapshot = crowd(8);
     let repo = fixture().sessions[0].repo.clone();
@@ -334,6 +352,32 @@ fn a_result_in_the_waiting_list_is_in_sight_and_moves_no_row() {
             "{width}x{height}:\n{sight}"
         );
     }
+}
+
+#[test]
+fn the_panel_stays_on_an_agent_until_another_one_is_reached() {
+    let snapshot = fixture();
+    let state = State::default();
+    let ids: Vec<ProcKey> = with(&snapshot, |world| {
+        let agents = Agents::of(world);
+        agents.all().map(|who| who.session.agent).collect()
+    });
+    let (first, other) = (ids[0], ids[1]);
+    let mut bench = Bench::new(204, 72);
+    let mut shown_at = |hover: Option<Action>, focus: Option<Action>| {
+        (bench.pointer.hover, bench.pointer.focus) = (hover, focus);
+        with(&snapshot, |world| {
+            let size = Size::of(208, 72);
+            bench.draw(size, |ui| draw(ui, Rect::new(0, 0, 204, 67), &state, world));
+        });
+        state.picked.get()
+    };
+    let row = |agent| Some(Action::Session(agent));
+    assert_eq!(shown_at(row(first), None), Some(first));
+    assert_eq!(shown_at(None, None), Some(first), "over the gap");
+    assert_eq!(shown_at(Some(go_to(first)), None), Some(first));
+    assert_eq!(shown_at(row(first), row(other)), Some(other), "by key");
+    assert_eq!(shown_at(row(first), Some(go_to(other))), Some(other));
 }
 
 #[test]

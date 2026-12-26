@@ -1,4 +1,4 @@
-use pitwall_core::snapshot::Session;
+use pitwall_core::snapshot::{ProcKey, Session};
 use ratatui::layout::Rect;
 
 use super::super::{World, words};
@@ -249,7 +249,7 @@ pub fn rows(ui: &Ui, room: u16, count: usize) -> u16 {
     natural.min(room.saturating_sub(1))
 }
 
-pub fn draw(ui: &mut Ui, area: Rect, agents: &[Who], world: &World) {
+pub fn draw(ui: &mut Ui, area: Rect, agents: &[Who], picked: Option<ProcKey>, world: &World) {
     if area.is_empty() || agents.is_empty() {
         return;
     }
@@ -286,7 +286,9 @@ pub fn draw(ui: &mut Ui, area: Rect, agents: &[Who], world: &World) {
         id: "agents-running",
         row_height: pitch,
         rows: rows.collect(),
-        selected: None,
+        selected: agents
+            .iter()
+            .position(|who| Some(who.session.agent) == picked),
     };
     for (index, row) in ui.list(outset(body), list) {
         let who = &agents[index];
