@@ -6,6 +6,7 @@
 
 Watch your machine like a race engineer.
 
+[![CI status](https://github.com/ibizabroker/pitwall/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/ibizabroker/pitwall/actions/workflows/ci.yml)
 [![License](https://img.shields.io/github/license/ibizabroker/pitwall)](LICENSE)
 [![Platforms: macOS, and Linux as an experiment](https://img.shields.io/badge/platforms-macOS%20%7C%20Linux%20(experimental)-2a4438)](#platform-support)
 [![Oldest supported Rust version](https://img.shields.io/badge/dynamic/toml?url=https%3A%2F%2Fraw.githubusercontent.com%2Fibizabroker%2Fpitwall%2Fmain%2FCargo.toml&query=%24.workspace.package%5B%27rust-version%27%5D&label=rust&suffix=%2B&color=2a4438)](#install)
