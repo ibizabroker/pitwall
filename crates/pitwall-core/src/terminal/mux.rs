@@ -41,6 +41,20 @@ pub fn focus(mux: &Mux, viewer: &ViewerEnv, attempt: &Attempt) -> MuxFocus {
     }
 }
 
+pub fn attach_hint(mux: &Mux) -> String {
+    match mux {
+        Mux::Tmux { socket, pane } => {
+            format!(
+                "attach with `tmux -S {} attach -t {pane}`",
+                socket.display()
+            )
+        }
+        Mux::Zellij { session, .. } => format!("attach with `zellij attach {session}`"),
+        Mux::Screen { sty, .. } => format!("attach with `screen -r {sty}`"),
+        Mux::Unknown => "attach to its multiplexer session".into(),
+    }
+}
+
 fn tmux(socket: &Path, pane: &str, viewer: &ViewerEnv, attempt: &Attempt) -> MuxFocus {
     if let Some(viewer_pane) = viewer_tmux_pane(socket, viewer) {
         let clients = tmux_clients(socket, None).run(attempt).unwrap_or_default();

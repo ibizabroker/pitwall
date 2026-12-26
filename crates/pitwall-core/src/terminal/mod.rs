@@ -242,8 +242,14 @@ pub struct ViewerEnv {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum JumpOutcome {
-    Focused { level: JumpLevel },
-    TextOnly { location: String },
+    Focused {
+        level: JumpLevel,
+        hint: Option<String>,
+    },
+    TextOnly {
+        location: String,
+        hint: Option<String>,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -255,7 +261,7 @@ pub enum JumpLevel {
 }
 
 const MAX_NESTING: usize = 3;
-
+const APP_BEHIND: &str = "its app may still be behind other windows";
 const RAISE_TIME: Duration = Duration::from_secs(1);
 
 pub fn jump(target: &TerminalRef, viewer: &ViewerEnv, attempt: &Attempt) -> JumpOutcome {
@@ -264,7 +270,7 @@ pub fn jump(target: &TerminalRef, viewer: &ViewerEnv, attempt: &Attempt) -> Jump
     for _ in 0..MAX_NESTING {
         let Some(m) = current.mux.take() else { break };
         match mux::focus(&m, viewer, attempt) {
-            mux::MuxFocus::Viewer(level) => return JumpOutcome::Focused { level },
+            mux::MuxFocus::Viewer(level) => return focused(level, None),
             mux::MuxFocus::Selected {
                 client: Some(client),
             } => {
@@ -277,7 +283,7 @@ pub fn jump(target: &TerminalRef, viewer: &ViewerEnv, attempt: &Attempt) -> Jump
             mux::MuxFocus::Selected { client: None }
                 if matches!(m, Mux::Tmux { .. }) && !attempt.ran_out() =>
             {
-                return text_only(target);
+                return text_only(target, Some(mux::attach_hint(&m)));
             }
             mux::MuxFocus::Selected { client: None } => {
                 through_mux = true;
@@ -286,47 +292,116 @@ pub fn jump(target: &TerminalRef, viewer: &ViewerEnv, attempt: &Attempt) -> Jump
             mux::MuxFocus::Failed => current.tty = None,
         }
     }
-    match focus_app(&current, attempt) {
-        Some(level) if through_mux && level >= JumpLevel::Tab => JumpOutcome::Focused {
-            level: JumpLevel::Pane,
-        },
-        Some(level) => JumpOutcome::Focused { level },
-        None => text_only(target),
+    let (level, stopped) = focus_app(&current, attempt);
+    let why = stopped.unwrap_or(Why::NotFound);
+    let behind = || {
+        stopped.map(|why| match why {
+            Why::Denied if cfg!(target_os = "macos") => {
+                "its app may be behind; check Automation in System Settings > Privacy & Security"
+                    .to_owned()
+            }
+            Why::NotShown => "Rex may still show another session".to_owned(),
+            _ => APP_BEHIND.to_owned(),
+        })
+    };
+    match level {
+        Some(level) if through_mux && level >= JumpLevel::Tab => focused(JumpLevel::Pane, behind()),
+        Some(JumpLevel::App) => focused(JumpLevel::App, app_hint(&current.app, why)),
+        Some(level) => focused(level, behind()),
+        None => text_only(
+            target,
+            hint(&current.app, why, || raiser_hint(&current.app)),
+        ),
     }
 }
 
-fn focus_app(target: &TerminalRef, attempt: &Attempt) -> Option<JumpLevel> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Why {
+    ToolMissing,
+    Denied,
+    NotFound,
+    NoAnswer,
+    NotShown,
+}
+
+fn focus_app(target: &TerminalRef, attempt: &Attempt) -> (Option<JumpLevel>, Option<Why>) {
     if let Some(level) = cli::jump(target, attempt) {
-        show_pane(target, attempt);
-        return Some(level);
+        return (Some(level), show_pane(target, attempt).err());
     }
-    applescript::jump(target, attempt).or_else(|| raise(target, attempt))
+    if let Some(level) = applescript::jump(target, attempt) {
+        return (Some(level), None);
+    }
+    let raised = raise(target, attempt);
+    if let Ok(level) = raised
+        && level > JumpLevel::App
+    {
+        return (Some(level), None);
+    }
+    let why = if attempt.ran_out() {
+        Why::NoAnswer
+    } else {
+        why_stopped(&target.app, raised.err(), on_path)
+    };
+    (raised.ok(), Some(why))
 }
 
-fn raise(target: &TerminalRef, attempt: &Attempt) -> Option<JumpLevel> {
+fn why_stopped(app: &TerminalApp, raise_failure: Option<Why>, has: impl Fn(&str) -> bool) -> Why {
+    let tools: &[&str] = match app {
+        TerminalApp::Konsole { .. } => &["qdbus", "qdbus6"],
+        TerminalApp::Rex { .. } => &["rex"],
+        TerminalApp::WezTerm { .. } => &["wezterm"],
+        TerminalApp::Kitty {
+            listen_on: None, ..
+        } => return Why::Denied,
+        TerminalApp::Kitty { .. } => &["kitten"],
+        _ => return raise_failure.unwrap_or(Why::NotFound),
+    };
+    if !tools.iter().any(|tool| has(tool)) {
+        Why::ToolMissing
+    } else if matches!(app, TerminalApp::Kitty { .. }) {
+        Why::Denied
+    } else {
+        Why::NotFound
+    }
+}
+
+fn on_path(tool: &str) -> bool {
+    std::env::var_os("PATH")
+        .is_some_and(|path| std::env::split_paths(&path).any(|dir| dir.join(tool).is_file()))
+}
+
+fn focused(level: JumpLevel, hint: Option<String>) -> JumpOutcome {
+    JumpOutcome::Focused { level, hint }
+}
+
+fn raise(target: &TerminalRef, attempt: &Attempt) -> Result<JumpLevel, Why> {
     if cfg!(target_os = "macos") {
         applescript::activate(&target.app, attempt)
     } else {
         attempt.leave(RAISE_TIME);
-        wm::jump(target, attempt)
+        wm::jump(target, attempt).ok_or(Why::NotFound)
     }
 }
 
-fn show_pane(target: &TerminalRef, attempt: &Attempt) {
-    if let TerminalApp::Rex { block } = &target.app
-        && cfg!(target_os = "macos")
-    {
-        let session = cli::rex_session(block, attempt);
-        if session.is_some_and(|s| applescript::show_rex_session(&s, attempt)) {
-            return;
-        }
+fn show_pane(target: &TerminalRef, attempt: &Attempt) -> Result<JumpLevel, Why> {
+    let TerminalApp::Rex { block } = &target.app else {
+        return raise(target, attempt);
+    };
+    if !cfg!(target_os = "macos") {
+        return raise(target, attempt);
     }
-    raise(target, attempt);
+    let session = cli::rex_session(block, attempt);
+    if session.is_some_and(|s| applescript::show_rex_session(&s, attempt)) {
+        return Ok(JumpLevel::Pane);
+    }
+    raise(target, attempt)?;
+    Err(Why::NotShown)
 }
 
-fn text_only(target: &TerminalRef) -> JumpOutcome {
+fn text_only(target: &TerminalRef, hint: Option<String>) -> JumpOutcome {
     JumpOutcome::TextOnly {
         location: location(target),
+        hint,
     }
 }
 
@@ -389,11 +464,160 @@ pub fn location(target: &TerminalRef) -> String {
     text
 }
 
+fn hint(app: &TerminalApp, why: Why, raiser: impl FnOnce() -> Option<String>) -> Option<String> {
+    setup_hint(app, why).or_else(|| {
+        if cfg!(target_os = "linux") {
+            raiser()
+        } else {
+            None
+        }
+    })
+}
+
+fn raiser_hint(app: &TerminalApp) -> Option<String> {
+    wm::hint(app, wm::Display::current(), on_path)
+}
+
+fn app_hint(app: &TerminalApp, why: Why) -> Option<String> {
+    let window = |name: &str| format!("pitwall can't tell which {name} window holds the Session");
+    match app {
+        TerminalApp::VsCode { fork } => Some(window(fork)),
+        TerminalApp::JetBrains => Some(window("JetBrains IDE")),
+        _ => setup_hint(app, why),
+    }
+}
+
+fn setup_hint(app: &TerminalApp, why: Why) -> Option<String> {
+    let automation = |name: &str| {
+        format!(
+            "allow your terminal to control {name} in System Settings > Privacy & Security > Automation"
+        )
+    };
+    let silent = "it did not answer in time";
+    let gone = |name: &str| format!("pitwall couldn't match this Session to a {name} session");
+    let scripted = matches!(
+        app,
+        TerminalApp::Iterm2 { .. } | TerminalApp::AppleTerminal | TerminalApp::Ghostty
+    );
+    match (app, why) {
+        (_, Why::NoAnswer) if cfg!(target_os = "macos") && scripted => {
+            let allow = setup_hint(app, Why::Denied)?;
+            Some(format!("{silent}. If macOS asked you, {allow}"))
+        }
+        (_, Why::NoAnswer) => Some(silent.into()),
+        (TerminalApp::Kitty { .. }, Why::ToolMissing) => Some("put `kitten` on your PATH".into()),
+        (TerminalApp::Kitty { listen_on: Some(_), .. }, _) => Some(
+            "kitty refused the request; check `allow_remote_control yes` and that the window still exists"
+                .into(),
+        ),
+        (TerminalApp::Kitty { .. }, _) => Some(
+            "set `allow_remote_control yes` and `listen_on unix:/tmp/kitty` in kitty.conf, then restart kitty".into(),
+        ),
+        (TerminalApp::Iterm2 { .. }, Why::Denied) => Some(automation("iTerm2")),
+        (TerminalApp::Iterm2 { .. }, _) => Some(gone("iTerm2")),
+        (TerminalApp::AppleTerminal, Why::Denied) => Some(automation("Terminal")),
+        (TerminalApp::AppleTerminal, _) => Some(gone("Terminal")),
+        (TerminalApp::Ghostty, Why::Denied) if cfg!(target_os = "macos") => {
+            Some(automation("Ghostty"))
+        }
+        (TerminalApp::WezTerm { .. }, Why::ToolMissing) => {
+            Some("put `wezterm` on your PATH".into())
+        }
+        (TerminalApp::WezTerm { .. }, _) => Some(gone("WezTerm")),
+        (TerminalApp::Rex { .. }, Why::ToolMissing) => Some("put `rex` on your PATH".into()),
+        (TerminalApp::Rex { .. }, _) => Some(gone("Rex")),
+        (TerminalApp::Konsole { .. }, Why::ToolMissing) => Some("install `qdbus`".into()),
+        (TerminalApp::Konsole { .. }, _) => Some(
+            "Konsole did not answer over D-Bus for this Session; its service may be stale".into(),
+        ),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
 
     use super::*;
+
+    #[test]
+    fn an_editor_brought_forward_says_its_window_is_unknown() {
+        let cursor = TerminalApp::VsCode {
+            fork: "cursor".into(),
+        };
+        let editor = app_hint(&cursor, Why::NotFound).expect("an editor hint");
+        assert!(editor.contains("which cursor window"), "{editor}");
+        let ide = app_hint(&TerminalApp::JetBrains, Why::NotFound).expect("a JetBrains hint");
+        assert!(ide.contains("JetBrains IDE window"), "{ide}");
+        assert!(!hint(&cursor, Why::NotFound, || None).is_some_and(|h| h.contains("window holds")));
+        let rex = TerminalApp::Rex { block: "b1".into() };
+        assert_eq!(
+            app_hint(&rex, Why::NotFound),
+            setup_hint(&rex, Why::NotFound)
+        );
+    }
+
+    #[test]
+    fn a_jump_that_failed_says_only_what_would_help() {
+        let iterm2 = TerminalApp::Iterm2 {
+            session_id: "w0t0p0:ABC".into(),
+        };
+        let konsole = TerminalApp::Konsole {
+            service: "org.kde.konsole-1".into(),
+            session: "/Sessions/1".into(),
+            window: None,
+        };
+        let rex = TerminalApp::Rex { block: "b1".into() };
+        let kitty = |listen_on: Option<&str>| TerminalApp::Kitty {
+            window: 1,
+            listen_on: listen_on.map(str::to_owned),
+        };
+        let (shut, open) = (kitty(None), kitty(Some("unix:/tmp/kitty-1")));
+        for (app, raise_failure, installed, why) in [
+            (&konsole, None, "", Why::ToolMissing),
+            (&konsole, None, "qdbus6", Why::NotFound),
+            (&iterm2, Some(Why::Denied), "osascript", Why::Denied),
+            (&iterm2, None, "osascript", Why::NotFound),
+            (&shut, None, "", Why::Denied),
+            (&open, None, "", Why::ToolMissing),
+            (&open, None, "kitten", Why::Denied),
+            (&rex, None, "rex", Why::NotFound),
+        ] {
+            let found = why_stopped(app, raise_failure, |tool| tool == installed);
+            assert_eq!(found, why, "{app:?}");
+        }
+        for (app, why, says, never) in [
+            (&konsole, Why::ToolMissing, "install `qdbus`", "stale"),
+            (&konsole, Why::NotFound, "did not answer", "install"),
+            (&iterm2, Why::Denied, "Automation", "couldn't match"),
+            (&iterm2, Why::NotFound, "couldn't match", "Automation"),
+            (&shut, Why::Denied, "listen_on", "refused"),
+            (&open, Why::ToolMissing, "kitten", "listen_on"),
+            (&open, Why::Denied, "refused", "listen_on"),
+            (&rex, Why::NotFound, "couldn't match", "PATH"),
+        ] {
+            let hint = setup_hint(app, why).unwrap();
+            assert!(hint.contains(says) && !hint.contains(never), "{hint}");
+        }
+        for app in [&rex, &TerminalApp::Ghostty] {
+            let hint = setup_hint(app, Why::NoAnswer).unwrap();
+            assert!(hint.contains("did not answer in time"), "{hint}");
+        }
+    }
+
+    #[test]
+    fn the_raiser_hint_is_a_last_resort_on_linux_only() {
+        let out = hint(&TerminalApp::Warp, Why::NotFound, || Some("x".into()));
+        assert_eq!(out.is_some(), cfg!(target_os = "linux"));
+        let kitty = TerminalApp::Kitty {
+            window: 1,
+            listen_on: None,
+        };
+        assert_eq!(
+            hint(&kitty, Why::Denied, || None),
+            setup_hint(&kitty, Why::Denied)
+        );
+    }
 
     #[test]
     fn location_names_the_mux_pane_app_and_tty() {

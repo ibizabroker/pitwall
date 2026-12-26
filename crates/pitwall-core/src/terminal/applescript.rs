@@ -1,4 +1,4 @@
-use super::{Attempt, Cmd, JumpLevel};
+use super::{Attempt, Cmd, JumpLevel, Why};
 use crate::snapshot::{TerminalApp, TerminalRef};
 
 pub fn jump(target: &TerminalRef, attempt: &Attempt) -> Option<JumpLevel> {
@@ -15,9 +15,13 @@ pub fn jump(target: &TerminalRef, attempt: &Attempt) -> Option<JumpLevel> {
     (cmd.run(attempt)? == FOUND).then_some(level)
 }
 
-pub fn activate(app: &TerminalApp, attempt: &Attempt) -> Option<JumpLevel> {
-    let found = activate_cmd(bundle_id(app)?).run(attempt)?;
-    (found == FOUND).then_some(JumpLevel::App)
+pub fn activate(app: &TerminalApp, attempt: &Attempt) -> Result<JumpLevel, Why> {
+    let cmd = activate_cmd(bundle_id(app).ok_or(Why::NotFound)?);
+    match cmd.run(attempt) {
+        Some(out) if out == FOUND => Ok(JumpLevel::App),
+        Some(_) => Err(Why::NotFound),
+        None => Err(Why::Denied),
+    }
 }
 
 pub fn show_rex_session(session: &str, attempt: &Attempt) -> bool {
