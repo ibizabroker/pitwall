@@ -7,6 +7,8 @@ pitwall is under the [MIT licence](LICENSE). This repository also includes the w
 | Prices from [LiteLLM](https://github.com/BerriAI/litellm) | `crates/pitwall-core/src/prices.json` | MIT | Copyright (c) 2023 Berri AI | [Below](#mit-licence-for-the-price-data) |
 | Prices from [models.dev](https://github.com/sst/models.dev) | `crates/pitwall-core/src/prices.json` | MIT | Copyright (c) 2025 models.dev | [Below](#mit-licence-for-the-price-data) |
 | [JetBrains Mono](https://github.com/JetBrains/JetBrainsMono) | `crates/pitwall-cli/src/tui/graphics/font/headline.ttf` | OFL-1.1 | Copyright 2020 The JetBrains Mono Project Authors | [OFL.txt](crates/pitwall-cli/src/tui/graphics/font/OFL.txt) |
+| [JetBrains Mono](https://github.com/JetBrains/JetBrainsMono) | `site/fonts/jetbrains-mono.woff2` | OFL-1.1 | Copyright 2020 The JetBrains Mono Project Authors | [jetbrains-mono-LICENSE.txt](site/fonts/jetbrains-mono-LICENSE.txt) |
+| [Archivo](https://github.com/Omnibus-Type/Archivo) | `site/fonts/archivo.woff2` | OFL-1.1 | Copyright 2020 The Archivo Project Authors | [archivo-LICENSE.txt](site/fonts/archivo-LICENSE.txt) |
 | [Preact](https://github.com/preactjs/preact) | `site/js/vendor/preact.js` | MIT | Copyright (c) 2015-present Jason Miller | [preact-LICENSE.txt](site/js/vendor/preact-LICENSE.txt) |
 | [htm](https://github.com/developit/htm) | `site/js/vendor/preact.js` | Apache-2.0 | Copyright 2018 Google Inc. | [htm-LICENSE.txt](site/js/vendor/htm-LICENSE.txt) |
 
