@@ -1,0 +1,7 @@
+{"timestamp":"2026-01-05T10:00:00.000Z","type":"session_meta","payload":{"id":"0193a000-0000-7000-8000-000000000002","cwd":"/work/other","source":"vscode"}}
+{"timestamp":"2026-01-05T10:00:01.000Z","type":"event_msg","payload":{"type":"task_started","turn_id":"t1"}}
+{"timestamp":"2026-01-05T10:00:02.000Z","type":"response_item","payload":{"type":"custom_tool_call","id":"ct1","status":"completed","call_id":"call_a","name":"apply_patch","input":"synthetic"}}
+{"timestamp":"2026-01-05T10:00:03.000Z","type":"response_item","payload":{"type":"custom_tool_call_output","call_id":"call_a","output":"done"}}
+{"timestamp":"2026-01-05T10:00:04.000Z","type":"response_item","payload":{"type":"function_call","id":"fc2","name":"exec","arguments":"{}","call_id":"call_b"}}
+{"timestamp":"2026-01-05T10:00:05.000Z","type":"event_msg","payload":{"type":"token_count","info":null,"rate_limits":null}}
+{"timestamp":"2026-01-05T10:00:06.000Z","type":"response_item","payload":{"type":"mess
