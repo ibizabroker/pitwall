@@ -1,3 +1,5 @@
+mod records;
+
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io;
@@ -7,6 +9,7 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use serde::Deserialize;
 
+use self::records::ProcessRecords;
 use crate::collector::{
     AccountInfo, CollectError, Collector, Ctx, DayUsage, Demand, ModelUse, Partial, ReadingUpdate,
     Tail, TranscriptState,
@@ -61,6 +64,7 @@ struct AccountState {
     projects: HashMap<PathBuf, Option<UnixMillis>>,
     full_scan_at: Option<UnixMillis>,
     sessions: HashMap<PathBuf, SessionFiles>,
+    records: ProcessRecords,
 }
 
 struct SessionFiles {
@@ -96,20 +100,22 @@ impl ClaudeReader {
     }
 
     fn read_transcripts(&mut self, cutoff: UnixMillis, budget: &mut ReadBudget) -> bool {
-        let mut finished_newest: Vec<(bool, Option<UnixMillis>, PathBuf, PathBuf)> = Vec::new();
+        let mut finished_running_newest: Vec<(bool, bool, Option<UnixMillis>, PathBuf, PathBuf)> =
+            Vec::new();
         for (dir, account) in &self.accounts {
             for (path, session) in &account.sessions {
-                finished_newest.push((
+                finished_running_newest.push((
                     session.ready(),
+                    account.records.claim(&session.session_id),
                     harness::stamp(path).ok().map(|s| s.mtime),
                     path.clone(),
                     dir.clone(),
                 ));
             }
         }
-        finished_newest.sort_unstable_by(|a, b| b.cmp(a));
+        finished_running_newest.sort_unstable_by(|a, b| b.cmp(a));
         let mut changed = false;
-        for (_, _, path, dir) in finished_newest {
+        for (_, running, _, path, dir) in finished_running_newest {
             let Some(account) = self.accounts.get_mut(&dir) else {
                 continue;
             };
@@ -122,7 +128,7 @@ impl ClaudeReader {
                     let horizon = TRANSCRIPT_HORIZON.as_millis() as u64;
                     session.forget_before(UnixMillis(cutoff.0.saturating_sub(horizon)));
                     let last_write = session.main.last_write();
-                    last_write.is_some_and(|at| at >= cutoff)
+                    running || last_write.is_some_and(|at| at >= cutoff)
                 }
                 Err(_) => false,
             };
@@ -199,6 +205,7 @@ impl Collector for ClaudeReader {
         let cutoff = UnixMillis(ctx.wall.0.saturating_sub(horizon)).min(midnight);
         let new_day = self.midnight.replace(midnight) != Some(midnight);
         let mut transcripts_changed = accounts_changed || new_day;
+        let mut claims_changed = accounts_changed;
         let mut readings = Vec::new();
 
         for id in ids {
@@ -211,6 +218,7 @@ impl Collector for ClaudeReader {
                 accounts_changed = true;
                 readings.extend(new);
             }
+            claims_changed |= state.refresh_claims();
             state.find_transcripts(ctx.wall, cutoff);
         }
         transcripts_changed |= self.read_transcripts(cutoff, &mut budget);
@@ -225,6 +233,13 @@ impl Collector for ClaudeReader {
         }
         if !readings.is_empty() {
             out.push(Partial::Readings(readings));
+        }
+        if claims_changed {
+            let claims = self
+                .accounts
+                .values()
+                .flat_map(|s| s.records.claims().to_vec());
+            out.push(Partial::TranscriptClaims(claims.collect()));
         }
         if transcripts_changed {
             let rows = self
@@ -251,7 +266,16 @@ impl AccountState {
             projects: HashMap::new(),
             full_scan_at: None,
             sessions: HashMap::new(),
+            records: ProcessRecords::default(),
         }
+    }
+
+    fn refresh_claims(&mut self) -> bool {
+        let refreshed = self.records.refresh(&self.id);
+        if refreshed.new_session {
+            self.projects.clear();
+        }
+        refreshed.changed
     }
 
     fn refresh_config(&mut self) -> Option<Vec<ReadingUpdate>> {
@@ -296,7 +320,12 @@ impl AccountState {
             if is_settled(mtime) {
                 self.projects.insert(project.clone(), mtime);
             }
-            let mut found = jsonl_files(&project, cutoff);
+            let claimed = |path: &Path| {
+                path.file_stem()
+                    .and_then(|stem| stem.to_str())
+                    .is_some_and(|stem| self.records.claim(stem))
+            };
+            let mut found = jsonl_files(&project, cutoff, claimed);
             found.retain(|path| !self.sessions.contains_key(path));
             for path in found {
                 if let Some(session) = SessionFiles::new(&path) {
@@ -377,7 +406,7 @@ impl SessionFiles {
         let mtime = dir_mtime(&dir);
         if self.subagent_scan != Some(mtime) {
             self.subagent_scan = is_settled(mtime).then_some(mtime);
-            for file in jsonl_files(&dir, UnixMillis(0)) {
+            for file in jsonl_files(&dir, UnixMillis(0), |_| true) {
                 if !self.subagents.contains_key(file.as_path()) {
                     let file = Arc::from(file);
                     let followed = Box::new(Followed::from_top(Arc::clone(&file)));
@@ -475,7 +504,7 @@ fn subdirs(dir: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
-fn jsonl_files(dir: &Path, cutoff: UnixMillis) -> Vec<PathBuf> {
+fn jsonl_files(dir: &Path, cutoff: UnixMillis, wanted: impl Fn(&Path) -> bool) -> Vec<PathBuf> {
     let Ok(entries) = fs::read_dir(dir) else {
         return Vec::new();
     };
@@ -484,7 +513,9 @@ fn jsonl_files(dir: &Path, cutoff: UnixMillis) -> Vec<PathBuf> {
         .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_file()))
         .map(|entry| entry.path())
         .filter(|path| path.extension().is_some_and(|ext| ext == "jsonl"))
-        .filter(|path| harness::stamp(path).is_ok_and(|stamp| stamp.mtime >= cutoff))
+        .filter(|path| {
+            wanted(path) || harness::stamp(path).is_ok_and(|stamp| stamp.mtime >= cutoff)
+        })
         .collect()
 }
 
