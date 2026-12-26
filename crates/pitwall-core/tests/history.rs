@@ -8,7 +8,7 @@ use std::time::Duration;
 use pitwall_core::DaemonSettings;
 use pitwall_core::assemble::Assembler;
 use pitwall_core::collector::{Attention, Demand, Partial, ReadingUpdate};
-use pitwall_core::history::{Past, Store};
+use pitwall_core::history::{self, LastSeen, Past, Store};
 use pitwall_core::limits::{ReadingHistory, build_accounts};
 use pitwall_core::scheduler::{Engine, Msg};
 use pitwall_core::snapshot::{
@@ -214,6 +214,7 @@ fn everything_is_private_and_nothing_else_is_written() {
     open(&dir, 0)
         .0
         .record(&[event(1, 1)], &readings([update(10.0, 1)]), at(1), true);
+    history::mark_seen_in(&dir, 1, at(1)).unwrap();
 
     let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
     assert_eq!(mode(&dir), 0o700);
@@ -224,7 +225,7 @@ fn everything_is_private_and_nothing_else_is_written() {
         names.push(path.file_name().unwrap().to_string_lossy().into_owned());
     }
     names.sort();
-    assert_eq!(names, ["history.jsonl", "history.lock"]);
+    assert_eq!(names, ["history.jsonl", "history.lock", "seen.json"]);
 }
 
 #[test]
@@ -232,6 +233,23 @@ fn a_directory_open_to_others_is_refused() {
     let root = tempfile::tempdir().unwrap();
     fs::set_permissions(root.path(), fs::Permissions::from_mode(0o755)).unwrap();
     assert!(Store::open(root.path(), at(0)).is_err());
+    assert!(history::mark_seen_in(root.path(), 1, at(0)).is_err());
+}
+
+#[test]
+fn the_last_seen_mark_only_moves_forward() {
+    let (_root, dir) = state();
+    let seen = |minutes| history::last_seen_in(&dir, at(minutes));
+    assert_eq!(seen(0), None);
+
+    history::mark_seen_in(&dir, 7, at(1)).unwrap();
+    history::mark_seen_in(&dir, 3, at(2)).unwrap();
+    assert_eq!(seen(2), Some(LastSeen { seq: 7, at: at(2) }));
+
+    fs::write(dir.join("seen.json"), "{\"seq\":").unwrap();
+    assert_eq!(seen(3), None);
+    history::mark_seen_in(&dir, 8, at(3)).unwrap();
+    assert_eq!(seen(3), Some(LastSeen { seq: 8, at: at(3) }));
 }
 
 #[test]
@@ -275,7 +293,10 @@ fn events_told_after_the_clock_was_set_back_are_kept() {
     open(&dir, 1)
         .0
         .record(std::slice::from_ref(&ahead), &readings([]), at(2), false);
+    history::mark_seen_in(&dir, ahead.seq, at(3)).unwrap();
     assert_eq!(seqs(&open(&dir, 30).1), [ahead.seq]);
+    let seen = history::last_seen_in(&dir, at(30));
+    assert_eq!(seen.map(|seen| seen.seq), Some(ahead.seq));
 }
 
 #[test]
@@ -295,6 +316,18 @@ fn a_reset_time_outlives_the_reading_that_named_it() {
         accounts[0].windows[0].state,
         WindowState::Renewed { renewed_at, .. } if renewed_at == at(300)
     ));
+}
+
+#[test]
+fn the_welcome_is_remembered_in_a_private_file() {
+    let (_root, dir) = state();
+    assert!(!history::welcomed_in(&dir));
+    history::mark_welcomed_in(&dir).unwrap();
+    history::mark_welcomed_in(&dir).unwrap();
+    assert!(history::welcomed_in(&dir));
+
+    let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+    assert_eq!((mode(&dir), mode(&dir.join("welcomed"))), (0o700, 0o600));
 }
 
 fn host() -> Host {

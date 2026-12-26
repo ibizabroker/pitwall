@@ -295,6 +295,47 @@ pub(crate) fn expire_events(events: &mut Vec<Event>, now: UnixMillis) {
     events.retain(|event| is_recent(event, now));
 }
 
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LastSeen {
+    pub seq: u64,
+    pub at: UnixMillis,
+}
+
+pub fn last_seen_in(dir: &Path, now: UnixMillis) -> Option<LastSeen> {
+    let seen: LastSeen = serde_json::from_slice(&fs::read(dir.join("seen.json")).ok()?).ok()?;
+    plausible_seq(seen.seq, now).then_some(seen)
+}
+
+pub fn mark_seen_in(dir: &Path, seq: u64, now: UnixMillis) -> io::Result<()> {
+    private_dir(dir)?;
+    let _lock = lock(dir)?;
+    let seen = LastSeen {
+        seq: last_seen_in(dir, now).map_or(seq, |before| before.seq.max(seq)),
+        at: now,
+    };
+    replace(&dir.join("seen.json"), &serde_json::to_vec(&seen)?)
+}
+
+pub fn welcomed() -> bool {
+    state_dir().is_none_or(|dir| welcomed_in(&dir))
+}
+
+pub fn mark_welcomed() -> io::Result<()> {
+    state_dir().map_or(Ok(()), |dir| mark_welcomed_in(&dir))
+}
+
+pub fn welcomed_in(dir: &Path) -> bool {
+    dir.join("welcomed").exists()
+}
+
+pub fn mark_welcomed_in(dir: &Path) -> io::Result<()> {
+    private_dir(dir)?;
+    private_file()
+        .append(true)
+        .open(dir.join("welcomed"))
+        .map(drop)
+}
+
 fn plausible(at: UnixMillis, now: UnixMillis) -> bool {
     at.0 <= now.0.saturating_add(CLOCK_SLACK_MS)
 }
