@@ -1,4 +1,5 @@
 pub mod agents;
+pub mod limits;
 pub mod machine;
 pub mod processes;
 pub mod session;
@@ -132,6 +133,7 @@ pub struct Screens {
     pub machine: machine::State,
     pub agents: agents::State,
     pub processes: processes::State,
+    pub limits: limits::State,
     pub session: session::State,
     pub stop: stop::State,
 
@@ -144,7 +146,7 @@ impl Screens {
             Screen::Tab(View::Machine) => machine::demand(&self.machine),
             Screen::Tab(View::Agents) => agents::demand(&self.agents),
             Screen::Tab(View::Processes) => processes::demand(&self.processes),
-            Screen::Tab(View::Limits) => Demand::SESSIONS,
+            Screen::Tab(View::Limits) => limits::demand(&self.limits),
             Screen::Tab(View::Activity) => Demand::SESSIONS,
             Screen::Session => session::demand(&self.session),
             Screen::Stop => stop::demand(&self.stop),
@@ -158,7 +160,7 @@ impl Screens {
             Screen::Tab(View::Machine) => machine::draw(ui, area, &self.machine, world),
             Screen::Tab(View::Agents) => agents::draw(ui, area, &self.agents, world),
             Screen::Tab(View::Processes) => processes::draw(ui, area, &self.processes, world),
-            Screen::Tab(View::Limits) => not_ready(ui, area),
+            Screen::Tab(View::Limits) => limits::draw(ui, area, &self.limits, world),
             Screen::Tab(View::Activity) => not_ready(ui, area),
             Screen::Session => session::draw(ui, area, &self.session, world),
             Screen::Stop => stop::draw(ui, area, &self.stop, world),

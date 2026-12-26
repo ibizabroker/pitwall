@@ -1,0 +1,285 @@
+use pitwall_core::Snapshot;
+use pitwall_core::snapshot::{
+    Forecast, ForecastOutcome, LiveCheckState, Pace, Reading, ReadingSource, ResetTime, UsagePoint,
+    UsageWindow, WindowKind, WindowState,
+};
+use pitwall_core::units::{Percent, UnixMillis};
+
+use super::*;
+use crate::config::Config;
+use crate::tui::History;
+use crate::tui::screens::testing::{fixture, sweep};
+use crate::tui::ui::Size;
+use crate::tui::ui::testing::Bench;
+
+const HOUR: u64 = 3_600_000;
+const DAY: u64 = 24 * HOUR;
+const NOW: u64 = 1_797_259_320_000;
+
+fn state() -> State {
+    State {
+        clock: Clock(|_| 0),
+    }
+}
+
+fn window(kind: WindowKind, length: u64, gone: u64, used: f32, out: u64) -> UsageWindow {
+    let start = NOW - gone;
+    let outcome = match out {
+        0 => ForecastOutcome::LastsUntilReset,
+        at => ForecastOutcome::RunsOutAt { at: UnixMillis(at) },
+    };
+    let point = |i: u64| UsagePoint {
+        at: UnixMillis(start + gone * i / 40),
+        used: Percent::new(used * i as f32 / 40.0),
+    };
+    UsageWindow {
+        kind,
+        length_s: Some(u32::try_from(length / 1000).unwrap()),
+        state: WindowState::Known {
+            reading: Reading {
+                used: Percent::new(used),
+                resets_at: Some(ResetTime::Reported {
+                    at: UnixMillis(start + length),
+                }),
+                source: ReadingSource::ClaudeLiveCheck,
+                observed_at: UnixMillis(NOW),
+            },
+            pace: Some(Pace {
+                elapsed: Percent::from_ratio(gone, length),
+            }),
+            forecast: Some(Forecast {
+                burn_per_hour: used / (gone as f32 / HOUR as f32),
+                outcome,
+            }),
+        },
+        history: (0..=40).map(point).collect(),
+    }
+}
+
+fn week() -> UsageWindow {
+    let gone = 18 * HOUR + HOUR / 2;
+    window(
+        WindowKind::ClaudeSevenDay,
+        7 * DAY,
+        gone,
+        43.0,
+        NOW + 24 * HOUR,
+    )
+}
+
+fn five_hours() -> UsageWindow {
+    window(WindowKind::ClaudeFiveHour, 5 * HOUR, 111 * 60_000, 18.0, 0)
+}
+
+fn with(windows: Vec<UsageWindow>) -> Snapshot {
+    let mut snapshot = fixture();
+    snapshot.taken_at = UnixMillis(NOW);
+    let mut usage = snapshot.usage.to_vec();
+    for account in &mut usage {
+        account.windows.clear();
+        account.extra = None;
+        account.live_check = LiveCheckState::Off;
+    }
+    usage[0].windows = windows;
+    usage[0].live_check = LiveCheckState::Scheduled {
+        next_at: UnixMillis(NOW + 45_000),
+    };
+    snapshot.usage = usage.into();
+    snapshot
+}
+
+fn on<T>(snapshot: &Snapshot, config: &Config, run: impl FnOnce(&World) -> T) -> T {
+    run(&World {
+        snapshot,
+        history: &History::default(),
+        config,
+        me: 501,
+    })
+}
+
+fn screen(snapshot: &Snapshot, state: &State, width: u16) -> Bench {
+    let mut bench = Bench::new(width, 64);
+    let area = Rect::new(0, 0, width, 60);
+    on(snapshot, &Config::default(), |world| {
+        bench.draw(Size::of(width + 4, 64), |ui| draw(ui, area, state, world));
+    });
+    bench
+}
+
+fn words_of(bench: &Bench) -> String {
+    bench
+        .text()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn reads(snapshot: &Snapshot) -> String {
+    words_of(&screen(snapshot, &state(), 72))
+}
+
+fn known(window: &mut UsageWindow) -> (&mut Reading, &mut Option<Pace>, &mut Option<Forecast>) {
+    match &mut window.state {
+        WindowState::Known {
+            reading,
+            pace,
+            forecast,
+        } => (reading, pace, forecast),
+        _ => panic!("the window is known"),
+    }
+}
+
+#[track_caller]
+fn assert_says(text: &str, wanted: &[&str]) {
+    for wanted in wanted {
+        assert!(text.contains(wanted), "no {wanted:?} in:\n{text}");
+    }
+}
+
+#[test]
+fn fits_every_size() {
+    sweep(|ui, area, world| draw(ui, area, &State::default(), world));
+}
+
+#[test]
+fn a_week_that_runs_out_is_the_headline_and_says_what_to_do() {
+    let text = reads(&with(vec![five_hours(), week()]));
+    assert_says(
+        &text,
+        &[
+            "Claude's week runs out tomorrow",
+            "Around 2:45 PM, if you keep going at this pace.",
+            "It renews on Sunday at 8:12 PM, 5 days later.",
+            "Claude week 43% used",
+            "To make it last, use Claude about one sixth as much as you have so far.",
+            "You used 43% in the first 18 hours. What is left comes to about 9% a day.",
+        ],
+    );
+}
+
+#[test]
+fn the_limit_that_runs_out_first_leads_and_a_used_up_one_leads_them_all() {
+    let mut soon = five_hours();
+    known(&mut soon).2.as_mut().unwrap().outcome = ForecastOutcome::RunsOutAt {
+        at: UnixMillis(NOW + HOUR),
+    };
+    let text = reads(&with(vec![week(), soon.clone()]));
+    assert_says(&text, &["Claude's 5 hours run out around 3:45 PM"]);
+    let mut empty = week();
+    known(&mut empty).0.used = Percent::new(100.0);
+    let text = reads(&with(vec![soon, empty]));
+    assert_says(
+        &text,
+        &[
+            "Claude's week is used up",
+            "It renews on Sunday at 8:12 PM.",
+            "That is in 6 days.",
+        ],
+    );
+    assert!(!text.contains("To make it last"), "{text}");
+}
+
+#[test]
+fn advice_is_left_out_when_the_readings_cannot_support_it() {
+    let mut no_forecast = week();
+    *known(&mut no_forecast).2 = None;
+    let early = window(
+        WindowKind::ClaudeSevenDay,
+        7 * DAY,
+        2 * HOUR,
+        9.0,
+        NOW + DAY,
+    );
+    let mut no_renewal = week();
+    let (reading, pace, _) = known(&mut no_renewal);
+    (reading.resets_at, *pace) = (None, None);
+    let renewed = UsageWindow {
+        state: WindowState::Renewed {
+            renewed_at: UnixMillis(NOW - DAY),
+            last: known(&mut week()).0.clone(),
+        },
+        history: Vec::new(),
+        ..week()
+    };
+    for window in [no_forecast, early, no_renewal, renewed] {
+        let text = reads(&with(vec![window]));
+        for advice in ["To make it last", "You used", "You can keep"] {
+            assert!(!text.contains(advice), "{text}");
+        }
+    }
+}
+
+#[test]
+fn a_fast_half_hour_is_compared_with_itself_when_the_average_is_fine() {
+    let mut late = window(
+        WindowKind::ClaudeSevenDay,
+        7 * DAY,
+        5 * DAY,
+        60.0,
+        NOW + 10 * HOUR,
+    );
+    known(&mut late).2.as_mut().unwrap().burn_per_hour = 4.0;
+    let text = reads(&with(vec![late]));
+    let advice = "use Claude about one fifth as much as in the last half hour.";
+    assert_says(&text, &[advice]);
+}
+
+#[test]
+fn renewed_and_old_readings_never_pass_for_the_present() {
+    let mut old = five_hours();
+    old.history.clear();
+    let (reading, _, forecast) = known(&mut old);
+    reading.observed_at = UnixMillis(NOW - 80 * 60_000);
+    *forecast = None;
+    let renewed = UsageWindow {
+        state: WindowState::Renewed {
+            renewed_at: UnixMillis(NOW - DAY),
+            last: known(&mut week()).0.clone(),
+        },
+        history: Vec::new(),
+        ..week()
+    };
+    let text = reads(&with(vec![old, renewed.clone()]));
+    assert_says(&text, &["No limit is about to run out"]);
+    assert!(!text.contains("43%"), "{text}");
+    let text = reads(&with(vec![renewed]));
+    assert_says(&text, &["Your limits have renewed"]);
+}
+
+#[test]
+fn a_time_rounded_past_midnight_belongs_to_the_next_day() {
+    let mut late = week();
+    let five_to_midnight = UnixMillis(NOW + DAY + 9 * HOUR + 13 * 60_000);
+    known(&mut late).2.as_mut().unwrap().outcome = ForecastOutcome::RunsOutAt {
+        at: five_to_midnight,
+    };
+    let text = reads(&with(vec![late]));
+    assert_says(&text, &["runs out on Wednesday Around 12 AM"]);
+}
+
+#[test]
+fn not_every_limit_lasts_while_one_is_unread() {
+    let unread = UsageWindow {
+        state: WindowState::Unknown,
+        ..week()
+    };
+    let text = reads(&with(vec![five_hours(), unread.clone()]));
+    assert_says(&text, &["No limit is about to run out"]);
+    let text = reads(&with(vec![unread]));
+    assert_says(&text, &["Your limits can't be read"]);
+    let text = reads(&with(Vec::new()));
+    assert_says(&text, &["No limits have been read yet"]);
+}
+
+#[test]
+fn a_window_of_unknown_length_shows_only_what_was_read() {
+    let mut window = window(WindowKind::CodexPrimary, DAY, 3 * HOUR, 20.0, 0);
+    window.length_s = None;
+    let (reading, pace, forecast) = known(&mut window);
+    (reading.resets_at, *pace, *forecast) = (None, None, None);
+    let text = reads(&with(vec![window]));
+    assert_says(&text, &["Claude limit 20% used"]);
+    for unknown in ["Even pace", "Renews"] {
+        assert!(!text.contains(unknown), "{text}");
+    }
+}
