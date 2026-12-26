@@ -322,14 +322,14 @@ fn kernel_name(bsd: &libc::proc_bsdinfo) -> KernelName {
     name
 }
 
-fn proc_key(bsd: &libc::proc_bsdinfo) -> ProcKey {
+pub(super) fn proc_key(bsd: &libc::proc_bsdinfo) -> ProcKey {
     ProcKey {
         pid: Pid(bsd.pbi_pid),
         start: bsd.pbi_start_tvsec * 1_000_000 + bsd.pbi_start_tvusec,
     }
 }
 
-fn list_pids(pids: &mut Vec<c_int>) -> Result<(), CollectError> {
+pub(super) fn list_pids(pids: &mut Vec<c_int>) -> Result<(), CollectError> {
     let failed =
         || CollectError::Transient(format!("proc_listpids: {}", io::Error::last_os_error()));
     loop {
@@ -353,7 +353,7 @@ fn list_pids(pids: &mut Vec<c_int>) -> Result<(), CollectError> {
     }
 }
 
-fn bsd_info(pid: c_int) -> Option<libc::proc_bsdinfo> {
+pub(super) fn bsd_info(pid: c_int) -> Option<libc::proc_bsdinfo> {
     unsafe { pid_info(pid, libc::PROC_PIDTBSDINFO) }
 }
 
