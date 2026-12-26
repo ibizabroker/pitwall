@@ -1,5 +1,6 @@
 pub mod agents;
 pub mod machine;
+pub mod session;
 pub mod stop;
 #[cfg(test)]
 pub mod testing;
@@ -43,6 +44,7 @@ pub enum Overlay {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Screen {
     Tab(View),
+    Session,
     Stop,
 
     Settings,
@@ -127,6 +129,7 @@ pub fn load(snapshot: &Snapshot, session: &Session) -> (Cores, Bytes) {
 pub struct Screens {
     pub machine: machine::State,
     pub agents: agents::State,
+    pub session: session::State,
     pub stop: stop::State,
 }
 
@@ -138,6 +141,7 @@ impl Screens {
             Screen::Tab(View::Processes) => Demand::SESSIONS,
             Screen::Tab(View::Limits) => Demand::SESSIONS,
             Screen::Tab(View::Activity) => Demand::SESSIONS,
+            Screen::Session => session::demand(&self.session),
             Screen::Stop => stop::demand(&self.stop),
 
             Screen::Settings => Demand::SESSIONS,
@@ -151,6 +155,7 @@ impl Screens {
             Screen::Tab(View::Processes) => not_ready(ui, area),
             Screen::Tab(View::Limits) => not_ready(ui, area),
             Screen::Tab(View::Activity) => not_ready(ui, area),
+            Screen::Session => session::draw(ui, area, &self.session, world),
             Screen::Stop => stop::draw(ui, area, &self.stop, world),
 
             Screen::Settings => not_ready(ui, area),
@@ -164,6 +169,7 @@ impl Screens {
             Screen::Tab(View::Processes) => Action::Nothing,
             Screen::Tab(View::Limits) => Action::Nothing,
             Screen::Tab(View::Activity) => Action::Nothing,
+            Screen::Session => Action::OneSession(session::Msg::Shown),
             Screen::Stop => Action::StopDialog(stop::Msg::Shown),
 
             Screen::Settings => Action::Nothing,
@@ -174,6 +180,7 @@ impl Screens {
         Ok(match action {
             Action::Machine(msg) => machine::update(&mut self.machine, msg, world),
             Action::Agents(msg) => agents::update(&mut self.agents, msg, world),
+            Action::OneSession(msg) => session::update(&mut self.session, msg, world),
             Action::StopDialog(msg) => stop::update(&mut self.stop, msg, world),
 
             shell => return Err(shell),

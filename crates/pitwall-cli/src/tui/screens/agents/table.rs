@@ -2,8 +2,8 @@ use pitwall_core::snapshot::Session;
 use ratatui::layout::Rect;
 
 use super::super::{World, words};
-use super::go_to;
 use super::who::Who;
+use crate::tui::actions::Action;
 use crate::tui::ui::text::width;
 use crate::tui::ui::{Cols, Fill, List, Slim, Surface, Tone, Ui, layout};
 
@@ -281,7 +281,7 @@ pub fn draw(ui: &mut Ui, area: Rect, agents: &[Who], world: &World) {
         }
     }
 
-    let rows = agents.iter().map(|who| go_to(who.session.agent));
+    let rows = agents.iter().map(|who| Action::Session(who.session.agent));
     let list = List {
         id: "agents-running",
         row_height: pitch,

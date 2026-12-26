@@ -316,13 +316,16 @@ fn a_result_is_always_somewhere_in_sight_until_it_was_read() {
         for (width, height) in [(40, 12), (56, 40), (80, 24), (132, 14)] {
             for session in world.snapshot.sessions.iter() {
                 let agent = session.agent;
-                for (from, to) in [("1", "2"), ("2", "2"), ("2", "4"), ("1", "3")] {
+                for (from, to) in [("1", "2"), ("2", "2"), ("2", "4"), ("1", ""), ("1", "3")] {
                     for (down, late) in [(0, false), (0, true), (99, false), (99, true)] {
                         let mut rig = Rig::new(width, height);
                         rig.keys(from, world);
                         if !late {
                             rig.told(agent, Stage::Failed, said, world);
                             glance(&mut rig);
+                        }
+                        if to.is_empty() {
+                            rig.shell.apply(Action::Session(agent), world);
                         }
                         rig.keys(to, world);
                         if late {
@@ -334,6 +337,28 @@ fn a_result_is_always_somewhere_in_sight_until_it_was_read() {
                         assert!(lines.contains("Couldn't"), "{case}\n{lines}");
                     }
                 }
+            }
+        }
+    });
+}
+
+#[test]
+fn a_session_tells_a_result_once_and_always_in_sight() {
+    with_world(|world| {
+        let session = world.snapshot.sessions.iter().find(|s| !s.ports.is_empty());
+        let agent = session.unwrap().agent;
+        let sizes = [(40, 12), (80, 24), (208, 72)];
+        let about = About::Jump(agent);
+        for (width, height) in sizes {
+            let mut rig = Rig::new(width, height);
+            rig.shell.apply(Action::Session(agent), world);
+            let (stage, said) = (Stage::Failed, "Couldn't open it.".into());
+            rig.shell.told(News { about, stage, said }, Some(world));
+            for scroll in 0..60 {
+                rig.shell.scroll = scroll;
+                let lines = rig.draw(world).join("\n");
+                let times = lines.matches("Couldn't").count();
+                assert_eq!(times, 1, "{width}x{height} {about:?} at {scroll}\n{lines}");
             }
         }
     });
@@ -372,14 +397,14 @@ fn a_result_that_its_own_page_shows_is_read_there() {
 
 fn open_stop_for_a_live_session(rig: &mut Rig, world: &World) {
     let agent = world.snapshot.sessions[0].agent;
-    rig.shell.apply(Action::Go(View::Agents), world);
+    rig.shell.apply(Action::Session(agent), world);
     rig.shell.apply(Action::AskStop(vec![agent]), world);
     assert_eq!(rig.shell.top(), Screen::Stop);
 }
 
 fn open_stop_for_a_helper(rig: &mut Rig, world: &World) -> (u16, u16) {
     let session = &world.snapshot.sessions[0];
-    rig.shell.apply(Action::Go(View::Agents), world);
+    rig.shell.apply(Action::Session(session.agent), world);
     let helper = Action::AskStop(vec![session.descendants[0]]);
     rig.shell.apply(helper, world);
     assert_eq!(rig.shell.top(), Screen::Stop);
@@ -441,11 +466,7 @@ fn the_dialog_says_that_it_is_stopping_and_then_what_came_of_it() {
         assert!(!over.contains("Stopping "), "{over}");
         rig.shell.settled_at = Instant::now();
         rig.key(KeyCode::Enter, world);
-        assert_eq!(
-            rig.shell.top(),
-            Screen::Tab(View::Agents),
-            "Enter closes it"
-        );
+        assert_eq!(rig.shell.top(), Screen::Session, "Enter closes it");
     });
 }
 
@@ -558,7 +579,7 @@ fn keys_and_clicks_meant_for_the_stopping_dialog_do_not_act_on_its_result() {
         assert!(shown.contains("node is still running."), "{shown}");
         rig.shell.settled_at = Instant::now();
         rig.click(" Close ", world);
-        assert_eq!(rig.shell.top(), Screen::Tab(View::Agents));
+        assert_eq!(rig.shell.top(), Screen::Session);
     });
 }
 
@@ -743,7 +764,8 @@ fn a_terminal_that_is_too_small_says_so_and_recovers() {
 fn a_short_terminal_scrolls_the_page_so_no_button_is_out_of_reach() {
     with_world(|world| {
         let mut rig = Rig::new(80, 16);
-        rig.shell.apply(Action::Go(View::Agents), world);
+        let agent = world.snapshot.sessions[0].agent;
+        rig.shell.apply(Action::Session(agent), world);
         let top = rig.draw(world);
         let body = (20, 8);
         assert!(rig.mouse(MouseEventKind::ScrollDown, body, world).1);

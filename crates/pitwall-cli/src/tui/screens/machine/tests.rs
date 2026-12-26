@@ -188,10 +188,13 @@ fn the_panel_of_the_problem_comes_first() {
 }
 
 #[test]
-fn a_row_opens_the_agents_or_the_processes() {
+fn a_row_opens_its_session_or_the_processes() {
     let mac = calm();
     let screen = view(&mac, 132, 40);
-    assert_eq!(click(&screen, "shop "), Some(Action::Go(View::Agents)));
+    assert_eq!(
+        click(&screen, "shop "),
+        Some(Action::Session(mac.sessions[0].agent))
+    );
     let processes = Action::Go(View::Processes);
     assert_eq!(click(&screen, "Chrome "), Some(processes));
     let line = screen
@@ -275,6 +278,8 @@ fn two_sessions_in_one_project_are_told_apart_by_branch() {
     second.repo.as_mut().unwrap().branch = Some("main".into());
     let screen = view(&mac, 132, 40);
     assert!(screen.text().contains("Claude, main"));
+    let open = Some(Action::Session(mac.sessions[1].agent));
+    assert_eq!(click(&screen, "Claude, main"), open);
 }
 
 #[test]

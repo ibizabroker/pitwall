@@ -90,7 +90,7 @@ mod tests {
     use crate::tui::ui::testing::Bench;
 
     fn row(pid: u32) -> Action {
-        Action::Jump(ProcKey {
+        Action::Session(ProcKey {
             pid: Pid(pid),
             start: 1,
         })

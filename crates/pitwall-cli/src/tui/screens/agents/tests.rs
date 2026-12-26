@@ -119,19 +119,20 @@ fn the_longest_wait_comes_first_and_running_does_not_repeat_it() {
 }
 
 #[test]
-fn a_card_and_a_whole_row_go_to_the_terminal() {
+fn a_card_offers_its_terminal_and_its_details_and_a_whole_row_opens_its_session() {
     let snapshot = fixture();
     let bench = at_first(&snapshot, 132, 40);
     for pid in [4700, 5200] {
         let agent = key(&snapshot, pid);
         assert!(bench.hits.order().contains(&&go_to(agent)));
+        assert!(bench.hits.order().contains(&&Action::Session(agent)));
     }
     let row = bench
         .lines()
         .iter()
         .position(|line| line.contains("● shop"));
     let y = u16::try_from(row.expect("a running row")).unwrap();
-    let shop = go_to(key(&snapshot, 4100));
+    let shop = Action::Session(key(&snapshot, 4100));
     for x in [2, 60, 125] {
         assert_eq!(bench.hits.at(x, y).map(|t| &t.action), Some(&shop));
     }
@@ -149,7 +150,8 @@ fn every_waiting_agent_is_reachable_when_the_cards_do_not_fit() {
         let more = more.unwrap_or_else(|_| panic!("{width}x{height}:\n{text}"));
         assert!(more < 30 && more + cards >= 30);
         for session in snapshot.sessions.iter() {
-            assert!(bench.hits.order().contains(&&go_to(session.agent)));
+            let details = Action::Session(session.agent);
+            assert!(bench.hits.order().contains(&&details));
         }
     }
 }
