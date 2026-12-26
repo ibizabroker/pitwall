@@ -3,11 +3,15 @@ mod side;
 #[cfg(test)]
 mod tests;
 
+use std::path::PathBuf;
+
 use pitwall_cli::clock::Clock;
+use pitwall_core::history::{self, LastSeen};
 use pitwall_core::snapshot::ProcKey;
+use pitwall_core::units::UnixMillis;
 use ratatui::layout::Rect;
 
-use super::{Demand, World};
+use super::{Demand, World, words};
 use crate::tui::actions::Action;
 use crate::tui::errands::{About, News};
 use crate::tui::ui::{Cols, Kind as Look, Surface, Tone, Ui, layout, text};
@@ -18,16 +22,36 @@ const SIDE: u16 = 56;
 const LINK: u16 = 17;
 const KIND: u16 = 12;
 
-#[derive(Default)]
 pub struct State {
+    before: Option<LastSeen>,
+    saved: Option<LastSeen>,
     only: Option<Kind>,
     going: Option<ProcKey>,
     clock: Clock,
+    store: Option<PathBuf>,
+}
+
+impl Default for State {
+    fn default() -> Self {
+        Self {
+            before: None,
+            saved: None,
+            only: None,
+            going: None,
+            clock: Clock::default(),
+            store: if cfg!(test) {
+                None
+            } else {
+                history::state_dir()
+            },
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Msg {
     Shown,
+    Seen,
     Only(Option<Kind>),
     Open(u64),
     Told(News),
@@ -40,7 +64,13 @@ pub fn demand(_state: &State) -> Demand {
 pub fn update(state: &mut State, msg: Msg, world: &World) -> Option<Action> {
     match msg {
         Msg::Shown => {
+            let store = state.store.as_deref();
+            state.before = store.and_then(|dir| history::last_seen_in(dir, UnixMillis::now()));
             state.only = None;
+            None
+        }
+        Msg::Seen => {
+            state.mark_seen(world);
             None
         }
         Msg::Only(kind) => {
@@ -55,22 +85,54 @@ pub fn update(state: &mut State, msg: Msg, world: &World) -> Option<Action> {
             None
         }
         Msg::Open(seq) => {
-            let rows = rows::rows(world, state.clock);
+            let rows = rows::rows(world, state.before, state.clock);
             let row = rows.into_iter().find(|row| row.seq == seq)?;
             row.goes.map(|(_, action)| action)
         }
     }
 }
 
+impl State {
+    fn mark_seen(&mut self, world: &World) {
+        const MINUTE_MS: u64 = 60_000;
+        let seen = LastSeen {
+            seq: world.snapshot.events.last().map_or(0, |event| event.seq),
+            at: world.now(),
+        };
+        let recent = |saved: LastSeen| seen.at.0.abs_diff(saved.at.0) < MINUTE_MS;
+        if self
+            .saved
+            .is_some_and(|saved| saved.seq >= seen.seq && recent(saved))
+        {
+            return;
+        }
+        let store = self.store.as_deref();
+        if store.is_none_or(|dir| history::mark_seen_in(dir, seen.seq, seen.at).is_ok()) {
+            self.saved = Some(seen);
+        }
+    }
+
+    pub fn shows_all(&self) -> bool {
+        self.only.is_none()
+    }
+
+    #[cfg(test)]
+    pub fn saved(&self) -> Option<u64> {
+        self.saved.map(|saved| saved.seq)
+    }
+}
+
 pub fn draw(ui: &mut Ui, area: Rect, state: &State, world: &World) {
     let area = ui.at_least(area, 16);
-    let mut rows = rows::rows(world, state.clock);
+    let mut rows = rows::rows(world, state.before, state.clock);
     for (label, action) in rows.iter_mut().filter_map(|row| row.goes.as_mut()) {
         if matches!(action, Action::Jump(agent) if state.going == Some(*agent)) {
             *label = "Going…";
         }
     }
-    let body = ui.headline(area, &headline(&rows), Tone::Ink, &[]);
+    let (title, notes) = headline(&rows, state, world);
+    let notes: Vec<&str> = notes.iter().map(String::as_str).collect();
+    let body = ui.headline(area, &title, Tone::Ink, &notes);
     if rows.is_empty() {
         let width = body.width.min(76);
         let at = Rect { width, ..body };
@@ -94,12 +156,51 @@ pub fn draw(ui: &mut Ui, area: Rect, state: &State, world: &World) {
     }
 }
 
-fn headline(rows: &[Row]) -> String {
-    match rows.iter().map(|row| row.times.len()).sum::<usize>() {
-        0 => "Nothing has happened yet".into(),
-        1 => "1 thing happened in the last 7 days".into(),
-        all => format!("{all} things happened in the last 7 days"),
-    }
+fn headline(rows: &[Row], state: &State, world: &World) -> (String, Vec<String>) {
+    let fresh: Vec<&Row> = rows.iter().filter(|row| row.new).collect();
+    let events = |rows: &[&Row]| rows.iter().map(|row| row.times.len()).sum::<usize>();
+    let Some(before) = state.before else {
+        return if rows.is_empty() {
+            ("Nothing has happened yet".into(), Vec::new())
+        } else {
+            let all = events(&rows.iter().collect::<Vec<_>>());
+            let things = if all == 1 { "thing" } else { "things" };
+            let title = format!("{all} {things} happened in the last 7 days");
+            (
+                title,
+                vec!["The next time you look, new ones are marked.".into()],
+            )
+        };
+    };
+    let earliest = fresh.iter().flat_map(|row| &row.times).min();
+    let agrees = before.at <= world.now() && earliest.is_none_or(|at| *at >= before.at);
+    let looked = words::moment(state.clock, before.at, world.now());
+    let mut notes = Vec::new();
+    notes.extend(agrees.then(|| format!("You last looked {looked}.")));
+    let waiting = fresh
+        .iter()
+        .filter(|row| row.kind == Kind::NeedsYou)
+        .count();
+    let of_them = match (waiting, events(&fresh)) {
+        (0, _) => None,
+        (1, 1) => Some("It is an agent waiting for you.".into()),
+        (1, _) => Some("One of them is an agent waiting for you.".into()),
+        (n, all) if n == all => Some("All of them are agents waiting for you.".into()),
+        (n, _) => {
+            let few = [
+                "Two", "Three", "Four", "Five", "Six", "Seven", "Eight", "Nine",
+            ];
+            let n = few.get(n - 2).map_or(n.to_string(), |n| n.to_string());
+            Some(format!("{n} of them are agents waiting for you."))
+        }
+    };
+    notes.extend(of_them);
+    let title = match events(&fresh) {
+        0 => "Nothing new since you last looked".into(),
+        1 => "1 new thing since you last looked".into(),
+        n => format!("{n} new things since you last looked"),
+    };
+    (title, notes)
 }
 
 fn chips(ui: &mut Ui, area: Rect, rows: &[Row], only: Option<Kind>) -> u16 {
@@ -154,7 +255,8 @@ fn lines(rows: &[&Row], double: bool, airy: bool) -> Vec<Line> {
 }
 
 fn list(ui: &mut Ui, area: Rect, rows: &[&Row]) {
-    let columns = Columns::of(area.width.saturating_sub(6), rows);
+    let marks = rows.iter().any(|row| row.new);
+    let columns = Columns::of(area.width.saturating_sub(6), marks, rows);
     let double = columns.double;
     let room = area.height.saturating_sub(2);
     let fits = |lines: &Vec<Line>| lines.len() <= usize::from(room);
@@ -241,21 +343,28 @@ fn target(ui: &mut Ui, area: Rect, row: &Row) {
 
 struct Columns {
     double: bool,
+    marks: bool,
     kinds: bool,
+    ago: bool,
 }
 
 impl Columns {
-    fn of(width: u16, rows: &[&Row]) -> Self {
+    fn of(width: u16, marks: bool, rows: &[&Row]) -> Self {
         let cut = |kinds: bool, who: u16| {
             let kinds = if kinds { KIND + 2 } else { 0 };
+            let before = if marks { 6 + 12 } else { 8 } + 3;
             rows.iter().any(|row| {
+                let ago = row.ago.as_ref().filter(|_| width >= 84);
+                let ago = ago.map_or(0, |ago| text::width(ago) + 2);
                 let says = text::width(&row.who).min(who) + 1 + text::width(&row.says);
-                8 + 3 + says + kinds + 2 + LINK > width
+                before + says + ago + kinds + 2 + LINK > width
             })
         };
         Self {
             double: width < 66 || (width < 94 && cut(false, u16::MAX)),
+            marks,
             kinds: width >= 94 && !cut(true, 24),
+            ago: width >= 84,
         }
     }
 }
@@ -264,7 +373,11 @@ fn row(ui: &mut Ui, area: Rect, row: &Row, columns: &Columns) {
     target(ui, area, row);
     let mut rest = area;
     if !columns.double {
-        let (time, after) = layout::left(rest, 8);
+        if columns.marks {
+            mark(ui, area, row);
+            rest = layout::left(rest, 6).1;
+        }
+        let (time, after) = layout::left(rest, if columns.marks { 12 } else { 8 });
         ui.right(time, &row.time, Tone::Mute);
         rest = layout::left(after, 3).1;
         let (before, link) = layout::right(rest, LINK);
@@ -282,6 +395,11 @@ fn row(ui: &mut Ui, area: Rect, row: &Row, columns: &Columns) {
             ui.text(kind, row.kind.name(), tone);
             rest = layout::right(before, 2).0;
         }
+        if let Some(ago) = row.ago.as_ref().filter(|_| columns.ago) {
+            let width = text::width(ago);
+            ui.right(rest, ago, Tone::Mute);
+            rest = layout::right(rest, width + 2).0;
+        }
     }
     let says = format!(" {}", row.says);
     let who = text::fit(
@@ -289,6 +407,13 @@ fn row(ui: &mut Ui, area: Rect, row: &Row, columns: &Columns) {
         rest.width.saturating_sub(text::width(&says)).max(12),
     );
     ui.spans(rest, &[(&who, Tone::Ink.bold()), (&says, Tone::Ink.into())]);
+}
+
+fn mark(ui: &mut Ui, area: Rect, row: &Row) {
+    let tone = row.tone();
+    if row.new {
+        ui.spans(area, &[("● ", tone.into()), ("New", tone.bold())]);
+    }
 }
 
 fn go(ui: &mut Ui, area: Rect, row: &Row, label: &str) {
@@ -303,5 +428,10 @@ fn more(ui: &mut Ui, area: Rect, row: &Row) {
     target(ui, area, row);
     let label = row.goes.as_ref().map_or("", |(label, _)| *label);
     let width = ui.right(area, label, Tone::Sky);
-    ui.text(layout::right(area, width + 1).0, &row.time, Tone::Mute);
+    let ago = row.ago.as_ref().map(|ago| format!("  {ago}"));
+    let when = format!("{}{}", row.time, ago.unwrap_or_default());
+    let used = if row.new { 7 } else { 0 };
+    mark(ui, area, row);
+    let rest = layout::left(layout::right(area, width + 1).0, used).1;
+    ui.text(rest, &when, Tone::Mute);
 }

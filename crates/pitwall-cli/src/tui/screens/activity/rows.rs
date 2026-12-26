@@ -1,4 +1,5 @@
 use pitwall_cli::clock::{self, Clock};
+use pitwall_core::history::LastSeen;
 use pitwall_core::snapshot::{
     Activity, Event, EventKind, Os, PressureLevel, ProcKey, Session, SessionState, Snapshot,
     WaitReason,
@@ -9,6 +10,7 @@ use super::Msg;
 use crate::tui::actions::Action;
 use crate::tui::screens::words::{self, limit_news};
 use crate::tui::screens::{View, World};
+use crate::tui::ui::Tone;
 
 const CLOSED: &str = "A closed session";
 
@@ -38,14 +40,17 @@ impl Kind {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Section {
+    New,
     Today { part: &'static str, now: bool },
     Day { day: i64, today: i64 },
 }
 
 impl Section {
-    fn of(at: UnixMillis, now: UnixMillis, clock: Clock) -> Self {
+    fn of(new: bool, at: UnixMillis, now: UnixMillis, clock: Clock) -> Self {
         let (then, today) = (clock.local(at), clock.local(now));
-        if then.day == today.day {
+        if new {
+            Self::New
+        } else if then.day == today.day {
             Self::Today {
                 part: part(then.hour),
                 now: part(then.hour) == part(today.hour),
@@ -60,6 +65,7 @@ impl Section {
 
     pub fn title(&self) -> String {
         match self {
+            Self::New => "Since you last looked".into(),
             Self::Today { part, now: true } => format!("Earlier this {part}"),
             Self::Today { part, now: false } => format!("This {part}"),
             Self::Day { day, today } if today - day == 1 => "Yesterday".into(),
@@ -79,9 +85,11 @@ fn part(hour: u8) -> &'static str {
 pub struct Row {
     pub seq: u64,
     pub at: UnixMillis,
+    pub new: bool,
     pub kind: Kind,
     pub section: Section,
     pub time: String,
+    pub ago: Option<String>,
     pub who: String,
     pub says: String,
     pub goes: Option<(&'static str, Action)>,
@@ -95,6 +103,14 @@ impl Row {
         Action::Activity(Msg::Open(self.seq))
     }
 
+    pub fn tone(&self) -> Tone {
+        if self.kind == Kind::NeedsYou {
+            Tone::Flag
+        } else {
+            Tone::Sky
+        }
+    }
+
     fn repeats(&self, other: &Row) -> bool {
         (self.kind, &self.who, &self.says, self.agent)
             == (other.kind, &other.who, &other.says, other.agent)
@@ -102,10 +118,10 @@ impl Row {
     }
 }
 
-pub fn rows(world: &World, clock: Clock) -> Vec<Row> {
+pub fn rows(world: &World, before: Option<LastSeen>, clock: Clock) -> Vec<Row> {
     let mut rows: Vec<Row> = Vec::new();
     for event in world.snapshot.events.iter().rev() {
-        let Some(row) = row(event, world, clock) else {
+        let Some(row) = row(event, world, before, clock) else {
             continue;
         };
         match rows.iter_mut().find(|earlier| earlier.repeats(&row)) {
@@ -123,19 +139,30 @@ pub fn rows(world: &World, clock: Clock) -> Vec<Row> {
             n => format!("{says}, {n} times"),
         };
     }
-    rows.sort_by_key(|row| std::cmp::Reverse(row.at));
+    rows.sort_by_key(|row| (!row.new, std::cmp::Reverse(row.at)));
     rows
 }
 
-fn row(event: &Event, world: &World, clock: Clock) -> Option<Row> {
+fn row(event: &Event, world: &World, before: Option<LastSeen>, clock: Clock) -> Option<Row> {
     let now = world.now();
+    let new = before.is_some_and(|before| event.seq > before.seq);
+    let same_day = clock.local(event.at).day == clock.local(now).day;
+    let time = clock.stamp(event.at);
     let said = say(event, world)?;
+    let age = words::duration(now.0.saturating_sub(event.at.0));
     Some(Row {
         seq: event.seq,
         at: event.at,
+        new,
         kind: said.kind,
-        section: Section::of(event.at, now, clock),
-        time: clock.stamp(event.at),
+        section: Section::of(new, event.at, now, clock),
+        time: if same_day || !new {
+            time
+        } else {
+            let day = clock::weekday(clock.local(event.at).day);
+            format!("{} {time}", &day[..3])
+        },
+        ago: new.then(|| format!("{age} ago")),
         who: said.who,
         says: said.says,
         goes: said.goes,

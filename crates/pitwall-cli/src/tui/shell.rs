@@ -42,6 +42,7 @@ pub struct Shell {
     told_in_sight: bool,
     pub focused: bool,
     pub online: bool,
+    unseen: bool,
     pub cost: Option<OwnCost>,
     pub theme: Theme,
     pub tier: Tier,
@@ -133,6 +134,7 @@ impl Shell {
             told_in_sight: false,
             focused: true,
             online: true,
+            unseen: false,
             cost: None,
             theme,
             tier,
@@ -171,6 +173,7 @@ impl Shell {
         match event {
             Event::FocusGained => {
                 self.focused = true;
+                self.unseen = true;
             }
             Event::FocusLost => self.focused = false,
             Event::Resize(width, height) => {
@@ -397,6 +400,7 @@ impl Shell {
         self.layers.clear();
         self.pointer.focus = None;
         self.scroll = 0;
+        self.unseen = true;
         Screens::shown(Screen::Tab(view))
     }
 
@@ -654,7 +658,11 @@ impl Shell {
         self.memory.reveal = false;
     }
 
-    pub fn presented(&mut self) {
+    pub fn fed(&mut self) {
+        self.unseen = true;
+    }
+
+    pub fn presented(&mut self, world: Option<&World>) {
         let clear = self.focused
             && !self.top().is_dialog()
             && !Size::of(self.screen.width, self.screen.height).too_small();
@@ -669,6 +677,17 @@ impl Shell {
         let newest = self.ended.len().saturating_sub(1);
         for (at, ended) in self.ended.iter_mut().enumerate() {
             ended.seen.after_a_frame(footer && at == newest);
+        }
+        let in_front = self.focused
+            && self.top() == Screen::Tab(View::Activity)
+            && !Size::of(self.screen.width, self.screen.height).too_small()
+            && self.scroll == 0
+            && self.memory.scroll(activity::LIST) == 0
+            && self.screens.activity.shows_all();
+        if let Some(world) = world.filter(|_| self.unseen && in_front) {
+            self.unseen = false;
+            let seen = Action::Activity(activity::Msg::Seen);
+            let _ = self.screens.update(seen, world);
         }
     }
 
