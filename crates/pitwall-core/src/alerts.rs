@@ -1,12 +1,21 @@
 use std::collections::{BTreeSet, HashMap};
 
+use crate::limits::{renewed_between, window_begin};
 use crate::snapshot::{
-    Activity, BindScope, Event, EventKind, PressureLevel, ProcKey, Session, SessionState, Snapshot,
+    Account, AccountId, Activity, BindScope, Event, EventKind, PressureLevel, ProcKey, Session,
+    SessionState, Snapshot, Threshold, UsageWindow, WindowKind,
 };
 use crate::units::UnixMillis;
 
-pub fn detect(prev: &Snapshot, next: &Snapshot) -> Vec<EventKind> {
+const SAME_RENEWAL_MS: u64 = 60_000;
+
+pub fn detect(prev: &Snapshot, next: &Snapshot, thresholds: &[Threshold]) -> Vec<EventKind> {
     let mut events = Vec::new();
+    for account in next.usage.iter() {
+        for window in &account.windows {
+            usage_events(prev, account, window, thresholds, &mut events);
+        }
+    }
     if let Some(level) = pressure_change(prev, next) {
         events.push(EventKind::MemoryPressure { level });
     }
@@ -26,6 +35,115 @@ pub fn detect(prev: &Snapshot, next: &Snapshot) -> Vec<EventKind> {
         );
     }
     events
+}
+
+pub fn occurred_at(
+    kind: &EventKind,
+    prev: &Snapshot,
+    next: &Snapshot,
+    wall: UnixMillis,
+) -> UnixMillis {
+    let EventKind::UsageRenewed { account, window } = kind else {
+        return wall;
+    };
+    let seen = |snapshot| find_window(snapshot, account, *window);
+    seen(prev)
+        .zip(seen(next))
+        .and_then(|(before, after)| renewed_between(before, after))
+        .map_or(wall, |at| at.min(wall))
+}
+
+fn find_window<'a>(
+    snapshot: &'a Snapshot,
+    account: &AccountId,
+    kind: WindowKind,
+) -> Option<&'a UsageWindow> {
+    let account = snapshot.usage.iter().find(|known| known.id == *account)?;
+    account.windows.iter().find(|window| window.kind == kind)
+}
+
+fn usage_events(
+    prev: &Snapshot,
+    account: &Account,
+    window: &UsageWindow,
+    thresholds: &[Threshold],
+    events: &mut Vec<EventKind>,
+) {
+    let before = find_window(prev, &account.id, window.kind);
+    let renewed_at = before.and_then(|before| renewed_between(before, window));
+    let is_news = renewed_at.is_some_and(|at| !renewal_known(prev, &account.id, window.kind, at));
+    if is_news {
+        events.push(EventKind::UsageRenewed {
+            account: account.id.clone(),
+            window: window.kind,
+        });
+    }
+
+    let Some(used) = window.used() else { return };
+    let Some(reached) = Threshold::reached(used, thresholds) else {
+        return;
+    };
+    let shown = before
+        .filter(|_| renewed_at.is_none())
+        .and_then(UsageWindow::used)
+        .and_then(|used| Threshold::reached(used, thresholds));
+    let fired = if is_news {
+        None
+    } else {
+        fired_this_period(prev, &account.id, window)
+    };
+    let announced = shown.into_iter().chain(fired).max_by(by_level);
+    if announced.is_none_or(|announced| by_level(&reached, &announced).is_gt()) {
+        events.push(EventKind::UsageThreshold {
+            account: account.id.clone(),
+            window: window.kind,
+            threshold: reached,
+            used,
+        });
+    }
+}
+
+fn renewal_known(prev: &Snapshot, account: &AccountId, kind: WindowKind, at: UnixMillis) -> bool {
+    prev.events.iter().rev().any(|event| {
+        matches!(&event.kind, EventKind::UsageRenewed { account: renewed, window }
+            if renewed == account && *window == kind)
+            && event.at.0.saturating_add(SAME_RENEWAL_MS) >= at.0
+    })
+}
+
+fn fired_this_period(
+    prev: &Snapshot,
+    account: &AccountId,
+    window: &UsageWindow,
+) -> Option<Threshold> {
+    let kind = window.kind;
+    let begin = window_begin(window);
+    prev.events
+        .iter()
+        .rev()
+        .filter(|event| event.at >= begin)
+        .map_while(|event| match &event.kind {
+            EventKind::UsageRenewed {
+                account: renewed,
+                window,
+            } if renewed == account && *window == kind => None,
+            other => Some(other),
+        })
+        .filter_map(|event| match event {
+            EventKind::UsageThreshold {
+                account: fired,
+                window,
+                threshold,
+                ..
+            } if fired == account && *window == kind => Some(*threshold),
+            _ => None,
+        })
+        .max_by(by_level)
+}
+
+fn by_level(a: &Threshold, b: &Threshold) -> std::cmp::Ordering {
+    let level = |threshold: &Threshold| threshold.percent().map_or(-1.0, |p| p.get());
+    level(a).total_cmp(&level(b))
 }
 
 fn pressure_change(prev: &Snapshot, next: &Snapshot) -> Option<PressureLevel> {

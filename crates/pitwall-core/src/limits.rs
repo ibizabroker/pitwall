@@ -292,6 +292,36 @@ fn window_state(kind: WindowKind, window: &WindowHistory, wall: UnixMillis) -> O
     })
 }
 
+pub(crate) fn window_begin(window: &UsageWindow) -> UnixMillis {
+    match &window.state {
+        WindowState::Known { reading, .. } => {
+            period_begin(reading, length_ms(window.length_s, window.kind))
+        }
+        WindowState::Renewed { renewed_at, .. } => *renewed_at,
+        WindowState::Unknown => UnixMillis(0),
+    }
+}
+
+pub(crate) fn renewed_between(before: &UsageWindow, after: &UsageWindow) -> Option<UnixMillis> {
+    let WindowState::Known { reading: old, .. } = &before.state else {
+        return None;
+    };
+    if old.used.get() < RENEWAL_DROP {
+        return None;
+    }
+    match &after.state {
+        WindowState::Renewed { renewed_at, .. } => Some(*renewed_at),
+        WindowState::Known { reading: new, .. } => {
+            let len_ms = length_ms(before.length_s, before.kind);
+            lapses_at(old, len_ms)
+                .filter(|at| *at <= new.observed_at.0)
+                .map(UnixMillis)
+                .or_else(|| period_turned(old, new).then_some(new.observed_at))
+        }
+        WindowState::Unknown => None,
+    }
+}
+
 fn lapses_at(reading: &Reading, len_ms: Option<u64>) -> Option<u64> {
     let reset = reading.resets_at.as_ref().and_then(reset_ms);
     reset.or_else(|| len_ms.map(|len| reading.observed_at.0 + len))
