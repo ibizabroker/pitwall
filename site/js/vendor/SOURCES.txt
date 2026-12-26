@@ -1,0 +1,6 @@
+preact.js
+  From: npm package htm 3.1.1, file preact/standalone.module.js, unchanged
+  Holds: htm 3.1.1, Preact 10 and its hooks in one ES module
+  Licences: htm is Apache-2.0, Preact is MIT
+  https://github.com/developit/htm
+  https://github.com/preactjs/preact
