@@ -173,7 +173,11 @@ impl Library<'_> {
                 };
                 row(settings::title(*setting), also, "Opens Settings")
             }
-
+            Subject::Page(Overlay::Welcome) => row(
+                "Help",
+                "welcome keys mouse start",
+                "Shows how pitwall works",
+            ),
             Subject::Page(Overlay::Search) => return None,
             Subject::StopLeftovers => {
                 self.leftovers().first()?;
@@ -347,7 +351,7 @@ impl Library<'_> {
 
 pub fn screens() -> impl Iterator<Item = Subject> {
     let tabs = View::ALL.into_iter().map(|(view, _)| Subject::Screen(view));
-    tabs.chain([Subject::Page(Overlay::Settings)])
+    tabs.chain([Overlay::Settings, Overlay::Welcome].map(Subject::Page))
 }
 
 pub fn can_go(session: &Session) -> bool {

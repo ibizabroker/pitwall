@@ -374,6 +374,7 @@ impl Shell {
             KeyCode::Esc => Action::Back,
             KeyCode::Char('q') if global => Action::Quit,
             KeyCode::Char('/') if global => Action::Open(Overlay::Search),
+            KeyCode::Char('?') if global => Action::Open(Overlay::Welcome),
             KeyCode::Char(',') if global => Action::Open(Overlay::Settings),
             KeyCode::Char(c @ '1'..='5') if global => {
                 Action::Go(View::ALL[usize::from(c as u8 - b'1')].0)
@@ -419,6 +420,13 @@ impl Shell {
         }
         self.scroll = 0;
         Some(Screens::shown(screen))
+    }
+
+    pub fn greet(&mut self, world: &World, first_time: impl FnOnce() -> bool) {
+        if self.layers.is_empty() && first_time() {
+            let _ = self.apply(Action::Open(Overlay::Welcome), world);
+            self.pointer.focus = Some(Action::Back);
+        }
     }
 
     fn put_notice_away(&mut self) {
@@ -857,13 +865,21 @@ fn header(
 ) {
     let narrow = ui.size.cols == Cols::Narrow;
     let full = ui.size.cols >= Cols::Wide;
-    let (search, search_wide) = if full { ("/ Search", 13) } else { ("/", 4) };
-    let links = [Tab {
-        label: "Settings",
+    let (search, help) = if full {
+        ("/ Search", "? Help")
+    } else {
+        ("/", "?")
+    };
+    let link = |label, overlay| Tab {
+        label,
         badge: None,
-        action: Action::Open(Overlay::Settings),
-    }];
-    let links_wide = 10;
+        action: Action::Open(overlay),
+    };
+    let links = [
+        link("Settings", Overlay::Settings),
+        link(help, Overlay::Welcome),
+    ];
+    let (links_wide, search_wide) = if full { (19, 13) } else { (14, 4) };
     let beside = chrome
         .header
         .width
@@ -881,7 +897,11 @@ fn header(
     } else {
         ui.text(brand_at, "pitwall", Tone::Flag.bold());
     }
-    let on = (page == Screen::Settings).then_some(0);
+    let on = match page {
+        Screen::Settings => Some(0),
+        Screen::Welcome => Some(1),
+        _ => None,
+    };
     if !narrow {
         ui.tabs_like(layout::right(rest, 1).0, tabs, like, active);
     } else if !covered && chrome.footer.height > 1 {
