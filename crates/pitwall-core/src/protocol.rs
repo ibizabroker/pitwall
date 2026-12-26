@@ -7,7 +7,7 @@ use serde::de::value::MapAccessDeserializer;
 use serde::de::{DeserializeOwned, Deserializer, Error, IgnoredAny, MapAccess, Visitor};
 use serde::{Deserialize, Serialize};
 
-use crate::snapshot::{ProcScope, Snapshot};
+use crate::snapshot::{ProcKey, ProcScope, Snapshot};
 
 pub const PROTOCOL: u32 = 1;
 pub const MAX_LINE: usize = 8 * 1024 * 1024;
@@ -21,9 +21,20 @@ pub struct Envelope {
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum Request {
-    Get { scope: ProcScope },
-    Watch { demand: ViewDemand },
-    SetDemand { demand: ViewDemand },
+    Get {
+        scope: ProcScope,
+    },
+    Watch {
+        demand: ViewDemand,
+    },
+    SetDemand {
+        demand: ViewDemand,
+    },
+    Kill {
+        targets: Vec<ProcKey>,
+        tree: bool,
+        allow_agent: bool,
+    },
     Shutdown,
 }
 
@@ -44,8 +55,16 @@ pub struct Reply {
 #[derive(Serialize, Clone, Debug, PartialEq)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Response {
-    Snapshot { snapshot: Box<Snapshot> },
-    Error { error: ProtoError },
+    Snapshot {
+        snapshot: Box<Snapshot>,
+    },
+    Killed {
+        signaled: Vec<ProcKey>,
+        stale: Vec<ProcKey>,
+    },
+    Error {
+        error: ProtoError,
+    },
     Unknown,
 }
 
@@ -69,6 +88,7 @@ impl<'de> Visitor<'de> for TypeFirst {
         #[serde(rename_all = "snake_case")]
         enum Type {
             Snapshot,
+            Killed,
             Error,
             #[serde(other)]
             Unknown,
@@ -76,6 +96,11 @@ impl<'de> Visitor<'de> for TypeFirst {
         #[derive(Deserialize)]
         struct Published {
             snapshot: Box<Snapshot>,
+        }
+        #[derive(Deserialize)]
+        struct Killed {
+            signaled: Vec<ProcKey>,
+            stale: Vec<ProcKey>,
         }
         #[derive(Deserialize)]
         struct Failed {
@@ -90,6 +115,10 @@ impl<'de> Visitor<'de> for TypeFirst {
             Type::Snapshot => Response::Snapshot {
                 snapshot: Published::deserialize(rest)?.snapshot,
             },
+            Type::Killed => {
+                let Killed { signaled, stale } = Killed::deserialize(rest)?;
+                Response::Killed { signaled, stale }
+            }
             Type::Error => Response::Error {
                 error: Failed::deserialize(rest)?.error,
             },
@@ -210,6 +239,7 @@ pub fn own_uid() -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::units::Pid;
 
     #[test]
     fn requests_are_tagged_by_op_inside_a_versioned_envelope() {
@@ -223,6 +253,20 @@ mod tests {
             serde_json::to_string(&get).unwrap(),
             r#"{"v":1,"req":{"op":"get","scope":"all"}}"#
         );
+
+        let kill: Envelope = serde_json::from_str(
+            r#"{"v":1,"req":{"op":"kill","targets":[{"pid":7,"start":99}],"tree":true,"allow_agent":false}}"#,
+        )
+        .unwrap();
+        let expected = Request::Kill {
+            targets: vec![ProcKey {
+                pid: Pid(7),
+                start: 99,
+            }],
+            tree: true,
+            allow_agent: false,
+        };
+        assert_eq!(kill.req, expected);
     }
 
     #[test]
@@ -298,9 +342,17 @@ mod tests {
     #[test]
     fn every_response_reads_back_as_it_was_written() {
         let text = include_str!("../tests/fixtures/snapshot-v1.json");
+        let key = ProcKey {
+            pid: Pid(7),
+            start: 99,
+        };
         for body in [
             Response::Snapshot {
                 snapshot: serde_json::from_str(text).unwrap(),
+            },
+            Response::Killed {
+                signaled: vec![key],
+                stale: Vec::new(),
             },
             Response::Error {
                 error: ProtoError::AgentGuard,
