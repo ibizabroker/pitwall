@@ -88,6 +88,25 @@ fn start_shows_without_scrolling_and_every_link_is_drawn() {
 }
 
 #[test]
+fn what_is_not_real_is_called_an_example() {
+    let empty = text(&quiet(fixture()));
+    assert!(empty.contains("No agents are open"), "{empty}");
+    assert_eq!(empty.matches("An example").count(), 3, "{empty}");
+    assert!(!text(&fixture()).contains("An example"));
+    let bench = page(
+        (132, 40),
+        &State::default(),
+        &quiet(fixture()),
+        &Config::default(),
+    );
+    let acts = |action: &&Action| matches!(action, Action::Jump(_) | Action::AskStop(_));
+    assert!(
+        !bench.hits.order().iter().any(acts),
+        "an example does nothing"
+    );
+}
+
+#[test]
 fn only_a_click_says_that_the_mouse_works() {
     let mut state = State::default();
     let bench = page((132, 40), &state, &fixture(), &Config::default());
@@ -178,4 +197,27 @@ fn in_hours(hours: i64) -> Option<ForecastOutcome> {
     let now = i64::try_from(now().0).unwrap();
     let at = UnixMillis(u64::try_from(now + hours * 3_600_000).unwrap());
     Some(ForecastOutcome::RunsOutAt { at })
+}
+
+#[test]
+fn a_limit_is_only_described_as_far_as_it_is_known() {
+    let lasts = Some(ForecastOutcome::LastsUntilReset);
+    for (share, outcome, says) in [
+        (99.0, None, "Too early to say"),
+        (100.0, None, "Used up"),
+        (100.0, in_hours(-1), "Used up"),
+        (97.0, in_hours(-1), "About to run out"),
+        (40.0, lasts, "Not about to run out"),
+    ] {
+        let shown = limits(&[(share, outcome)]);
+        assert!(shown.contains(says), "{says} in {shown}");
+    }
+}
+
+#[test]
+fn the_limit_that_stops_the_user_first_is_shown() {
+    let shown = limits(&[(80.0, in_hours(48)), (60.0, in_hours(1))]);
+    assert!(shown.contains("60% used"), "{shown}");
+    let shown = limits(&[(45.0, in_hours(1)), (100.0, None), (99.0, None)]);
+    assert!(shown.contains("100% used"), "{shown}");
 }
