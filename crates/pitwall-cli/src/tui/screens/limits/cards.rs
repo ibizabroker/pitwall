@@ -4,7 +4,7 @@ use pitwall_core::units::UnixMillis;
 use ratatui::layout::Rect;
 
 use super::model::{Key, Limit};
-use super::{GAP, Msg};
+use super::{GAP, Msg, chart};
 use crate::tui::actions::Action;
 use crate::tui::screens::words::{self, limit_news};
 use crate::tui::screens::{Overlay, World};
@@ -13,6 +13,7 @@ use crate::tui::ui::{Kind, List, Surface, Tone, Ui, layout, text};
 const EVEN_PACE: &str = "The tick marks an even pace.";
 const SETTINGS: &str = "Open Settings";
 const MOST_NEWS: usize = 12;
+const SMALL_CHART: u16 = 13;
 
 type Says = (String, Tone);
 
@@ -32,11 +33,13 @@ pub struct Side<'a> {
 #[derive(Clone, Copy, PartialEq)]
 enum Style {
     Cards,
+    Charts,
     List(u16),
 }
 
 pub struct Plan {
     listed: bool,
+    charts: bool,
     places: Vec<Rect>,
     pub rows: u16,
 }
@@ -68,7 +71,11 @@ impl<'a> Side<'a> {
         list.into_iter().chain(&self.rest).collect()
     }
 
-    pub fn plan(&self, width: u16, count: u16, most: u16) -> Plan {
+    pub fn plan(&self, width: u16, count: u16, spare: u16, most: u16) -> Plan {
+        let charts = self.place(width, count, Style::Charts);
+        if charts.rows <= spare {
+            return charts;
+        }
         let cards = self.place(width, count, Style::Cards);
         if cards.rows <= most {
             return cards;
@@ -83,15 +90,16 @@ impl<'a> Side<'a> {
     fn place(&self, width: u16, count: u16, style: Style) -> Plan {
         let (listed, list_rows) = match style {
             Style::List(rows) => (true, rows),
-            Style::Cards => (false, 0),
+            Style::Cards | Style::Charts => (false, 0),
         };
+        let charts = style == Style::Charts;
         let area = Rect::new(0, 0, width, u16::MAX);
         let columns = layout::columns(area, count, 2);
         let mut ends = vec![0u16; columns.len()];
         let mut places = Vec::new();
         let limits = self.limits.iter().filter(|_| !listed);
         let rows = |width: u16| {
-            let limits = limits.map(move |limit| self.limit_rows(limit, width));
+            let limits = limits.map(move |limit| self.limit_rows(limit, width, charts));
             let rest = self.cards(listed);
             let rest = rest
                 .into_iter()
@@ -110,25 +118,31 @@ impl<'a> Side<'a> {
         let rows = ends.into_iter().max().unwrap_or(0).saturating_sub(GAP);
         Plan {
             listed,
+            charts,
             places,
             rows,
         }
     }
 
-    fn limit_rows(&self, limit: &Limit, width: u16) -> u16 {
-        let lines = self.lines(limit);
+    fn limit_rows(&self, limit: &Limit, width: u16, chart: bool) -> u16 {
+        let lines = self.lines(limit, chart);
         let rows: u16 = lines
             .iter()
             .map(|(says, _)| words::rows(says, width - 4))
             .sum();
-        4 + rows + if limit.reading().is_some() { 2 } else { 0 }
+        4 + rows
+            + match (limit.reading(), chart) {
+                (None, _) => 0,
+                (Some(_), false) => 2,
+                (Some(_), true) => SMALL_CHART + 1,
+            }
     }
 
-    fn lines(&self, limit: &Limit) -> Vec<Says> {
+    fn lines(&self, limit: &Limit, chart: bool) -> Vec<Says> {
         let mut lines = vec![limit.verdict(self.clock, self.now)];
         if let Some(stale) = limit.stale(self.now) {
             lines.push((format!("{stale}."), Tone::Mute));
-        } else if limit.pace(self.now).is_some() {
+        } else if limit.pace(self.now).is_some() && !chart {
             lines.push((EVEN_PACE.into(), Tone::Mute));
         }
         lines
@@ -144,7 +158,7 @@ impl<'a> Side<'a> {
             moved.intersection(area)
         });
         for (limit, at) in self.limits.iter().filter(|_| !plan.listed).zip(&mut places) {
-            self.limit(ui, at, limit);
+            self.limit(ui, at, limit, plan.charts);
         }
         for (card, at) in self.cards(plan.listed).into_iter().zip(places) {
             match card {
@@ -163,7 +177,7 @@ impl<'a> Side<'a> {
         }
     }
 
-    fn limit(&self, ui: &mut Ui, area: Rect, limit: &Limit) {
+    fn limit(&self, ui: &mut Ui, area: Rect, limit: &Limit, chart: bool) {
         let action = Action::Limits(Msg::Show(limit.key.clone()));
         let surface = if ui.touch(&action).hover {
             Surface::Raised
@@ -178,11 +192,15 @@ impl<'a> Side<'a> {
         ui.text(title, &limit.name.title(), Tone::Ink.bold());
         let mut rest = layout::top(inner, 2).1;
         if limit.reading().is_some() {
-            let (at, below) = layout::top(rest, 1);
-            ui.meter(at, limit.used(), limit.tone(), limit.pace(self.now));
+            let (at, below) = layout::top(rest, if chart { SMALL_CHART } else { 1 });
+            if chart {
+                chart::draw(ui, at, limit, self.clock, self.now);
+            } else {
+                ui.meter(at, limit.used(), limit.tone(), limit.pace(self.now));
+            }
             rest = layout::top(below, 1).1;
         }
-        for (says, tone) in self.lines(limit) {
+        for (says, tone) in self.lines(limit, chart) {
             let rows = paragraph(ui, rest, &says, tone);
             rest = layout::top(rest, rows).1;
         }

@@ -1,5 +1,6 @@
 use pitwall_core::snapshot::{
-    AccountId, ForecastOutcome, Reading, ResetTime, Snapshot, UsageWindow, WindowKind, WindowState,
+    AccountId, ForecastOutcome, Reading, ResetTime, Snapshot, UsagePoint, UsageWindow, WindowKind,
+    WindowState,
 };
 use pitwall_core::units::UnixMillis;
 
@@ -197,6 +198,20 @@ impl Limit<'_> {
         let renewal = self.renewal.filter(|renewal| renewal.reported)?;
         let start = renewal.at.0.checked_sub(self.length_ms()?)?;
         Some(UnixMillis(start))
+    }
+
+    pub fn points(&self) -> Vec<UsagePoint> {
+        let Some(reading) = self.reading() else {
+            return Vec::new();
+        };
+        let newest = UsagePoint {
+            at: reading.observed_at,
+            used: reading.used,
+        };
+        let earlier = self.window.history.iter().copied();
+        let mut points: Vec<UsagePoint> = earlier.filter(|p| p.at < newest.at).collect();
+        points.push(newest);
+        points
     }
 
     pub fn stale(&self, now: UnixMillis) -> Option<String> {
