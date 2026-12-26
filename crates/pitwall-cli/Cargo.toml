@@ -1,0 +1,22 @@
+[package]
+name = "pitwall-cli"
+edition.workspace = true
+version.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[[bin]]
+name = "pitwall"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+clap = { version = "4.6.10", features = ["derive"] }
+pitwall-core = { version = "0.0.0", path = "../pitwall-core" }
+serde = { version = "1.0.230", features = ["derive"] }
+toml = "1.2.3"
+
