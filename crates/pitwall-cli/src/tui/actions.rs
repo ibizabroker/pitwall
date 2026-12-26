@@ -3,14 +3,20 @@ use std::path::Path;
 
 use pitwall_core::Snapshot;
 use pitwall_core::client::{Client, ClientError, Killed};
+use pitwall_core::collector::AllowedEnv;
 use pitwall_core::names::{self, ProcessKind};
 use pitwall_core::protocol::ProtoError;
 use pitwall_core::settings::DaemonConfig;
-use pitwall_core::snapshot::{ProcKey, Process, Session, SessionState};
+use pitwall_core::snapshot::{
+    Mux, ProcKey, Process, Session, SessionState, TerminalApp, TerminalRef,
+};
+use pitwall_core::terminal::{self, Attempt, JumpLevel, JumpOutcome, ViewerEnv};
 use pitwall_core::units::Bytes;
 
+use super::errands::Stage;
 use super::screens::{Overlay, View, machine, stop, words};
-use super::stopping::Stage;
+
+const MISSED: &str = "pitwall couldn't switch to it";
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Action {
@@ -19,6 +25,7 @@ pub enum Action {
     Open(Overlay),
     Back,
     Quit,
+    Jump(ProcKey),
     AskStop(Vec<ProcKey>),
     Stop(StopPlan),
     Machine(machine::Msg),
@@ -212,6 +219,105 @@ fn subtree(snapshot: &Snapshot, root: ProcKey) -> Vec<ProcKey> {
 
 pub fn is_live(session: &Session) -> bool {
     matches!(session.state, SessionState::Live { .. })
+}
+
+pub fn terminal(snapshot: &Snapshot, agent: ProcKey) -> Result<TerminalRef, String> {
+    let Some(session) = snapshot.sessions.iter().find(|s| s.agent == agent) else {
+        return Err("That session has gone.".into());
+    };
+    match (&session.state, &session.terminal) {
+        (SessionState::Ended { .. }, _) => Err("That session has ended.".into()),
+        (_, None) => Err(format!(
+            "{MISSED}. It does not know which terminal that is."
+        )),
+        (_, Some(target)) => Ok(target.clone()),
+    }
+}
+
+fn destination(target: &TerminalRef) -> &'static str {
+    let direct = target.mux.is_none();
+    let app = words::terminal_name(target).filter(|_| direct);
+    app.unwrap_or("its terminal")
+}
+
+pub fn going(target: &TerminalRef) -> String {
+    format!("Switching to {}…", destination(target))
+}
+
+pub fn may_ask(target: &TerminalRef) -> String {
+    let app = destination(target);
+    format!(
+        "Choose Allow if macOS asks to let your terminal control {app}. \
+         pitwall waits up to a minute."
+    )
+}
+
+pub fn go(target: &TerminalRef, attempt: &Attempt) -> (Stage, String) {
+    let viewer =
+        ViewerEnv {
+            env: AllowedEnv::from_vars(std::env::vars_os().filter_map(|(key, value)| {
+                Some((key.into_string().ok()?, value.into_string().ok()?))
+            })),
+        };
+    let outcome = terminal::jump(target, &viewer, attempt);
+    let stage = match outcome {
+        JumpOutcome::Focused { .. } => Stage::Done,
+        JumpOutcome::TextOnly { .. } => Stage::Failed,
+    };
+    (stage, jumped(target, outcome))
+}
+
+fn jumped(target: &TerminalRef, outcome: JumpOutcome) -> String {
+    let app = words::terminal_name(target).unwrap_or("its terminal");
+    let place = place(target);
+    let (done, hint) = match outcome {
+        JumpOutcome::Focused { level, hint } => {
+            let done = match level {
+                JumpLevel::App => format!(
+                    "Look for it in {place}. {app} is in front, but pitwall couldn't pick the \
+                     exact window."
+                ),
+                _ if hint.is_some() => "pitwall chose its place in the terminal.".into(),
+                JumpLevel::Window => "Brought its window to the front.".into(),
+                JumpLevel::Tab => "Brought its tab to the front.".into(),
+                JumpLevel::Pane => "Brought its pane to the front.".into(),
+            };
+            (done, hint)
+        }
+        JumpOutcome::TextOnly { hint, .. } => (format!("Look for it in {place}. {MISSED}."), hint),
+    };
+    match hint {
+        Some(hint) => format!("{done} {}", sentence(&hint)),
+        None => done,
+    }
+}
+
+fn place(target: &TerminalRef) -> String {
+    let app = words::terminal_name(target).unwrap_or("a terminal pitwall does not know");
+    let part = match (&target.mux, &target.tty) {
+        (Some(Mux::Tmux { pane, .. }), _) => format!("tmux pane {pane}"),
+        (Some(Mux::Zellij { session, pane }), _) => {
+            format!("Zellij session {session}, pane {pane}")
+        }
+        (Some(Mux::Screen { window, .. }), _) => format!("screen window {window}"),
+        (_, Some(_)) if matches!(target.app, TerminalApp::Rex { .. }) => return app.into(),
+        (_, Some(tty)) => format!("tab {}", tty.trim_start_matches("/dev/")),
+        _ => return app.into(),
+    };
+    format!("{app}, {part}")
+}
+
+fn sentence(hint: &str) -> String {
+    let mut chars = hint.chars();
+    let names_itself = ["pitwall", "kitty"]
+        .iter()
+        .any(|name| hint.starts_with(name));
+    let first: String = match chars.next() {
+        Some(first) if names_itself => first.into(),
+        Some(first) => first.to_uppercase().collect(),
+        None => return String::new(),
+    };
+    format!("{first}{}.", chars.as_str().trim_end_matches('.'))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -463,5 +569,77 @@ mod tests {
         let system = [key(&alone, 4180)];
         assert_eq!(plan(ME, &alone, &system), None);
         assert!(nothing_to_stop(ME, &alone, &system).starts_with("That belongs to the system"));
+    }
+
+    #[test]
+    fn jumping_explains_itself_when_it_cannot_go() {
+        let snapshot = fixture();
+        assert_eq!(
+            terminal(&snapshot, key(&snapshot, 6410)),
+            Err("That session has gone.".into())
+        );
+        let ended = snapshot.sessions.iter().find(|s| !is_live(s)).unwrap();
+        let why = terminal(&snapshot, ended.agent).unwrap_err();
+        assert_eq!(why, "That session has ended.");
+    }
+
+    #[test]
+    fn a_jump_that_did_not_get_there_says_so_and_where_to_look() {
+        let ghostty = TerminalRef {
+            app: TerminalApp::Ghostty,
+            mux: None,
+            tty: Some("/dev/ttys001".into()),
+        };
+        let missed = |hint: Option<&str>| {
+            jumped(
+                &ghostty,
+                JumpOutcome::TextOnly {
+                    location: "Ghostty (/dev/ttys001)".into(),
+                    hint: hint.map(str::to_string),
+                },
+            )
+        };
+        let plain = "Look for it in Ghostty, tab ttys001. pitwall couldn't switch to it.";
+        assert_eq!(missed(None), plain);
+        let hint = "put `rex` on your PATH";
+        assert_eq!(
+            missed(Some(hint)),
+            format!("{plain} Put `rex` on your PATH.")
+        );
+        let reached = |level| jumped(&ghostty, JumpOutcome::Focused { level, hint: None });
+        assert_eq!(reached(JumpLevel::Tab), "Brought its tab to the front.");
+        let behind = JumpOutcome::Focused {
+            level: JumpLevel::Pane,
+            hint: Some("its app may still be behind other windows".into()),
+        };
+        assert_eq!(
+            jumped(&ghostty, behind),
+            "pitwall chose its place in the terminal. \
+             Its app may still be behind other windows."
+        );
+        let app = reached(JumpLevel::App);
+        assert!(app.starts_with("Look for it in Ghostty, tab ttys001. "));
+        assert!(app.ends_with("Ghostty is in front, but pitwall couldn't pick the exact window."));
+        let rex = TerminalRef {
+            app: TerminalApp::Rex { block: "b".into() },
+            ..ghostty
+        };
+        assert_eq!(place(&rex), "Rex", "Rex never shows a tty");
+    }
+
+    #[test]
+    fn inside_a_multiplexer_the_place_names_the_pane() {
+        let inside = |app, mux| {
+            place(&TerminalRef {
+                app,
+                mux: Some(mux),
+                tty: Some("/dev/ttys004".into()),
+            })
+        };
+        let tmux = Mux::Tmux {
+            socket: "/tmp/tmux".into(),
+            pane: "%4".into(),
+        };
+        assert_eq!(inside(TerminalApp::Ghostty, tmux), "Ghostty, tmux pane %4");
     }
 }

@@ -90,8 +90,10 @@ mod tests {
     use crate::tui::ui::testing::Bench;
 
     fn row(pid: u32) -> Action {
-        let pid = Pid(pid);
-        Action::AskStop(vec![ProcKey { pid, start: 1 }])
+        Action::Jump(ProcKey {
+            pid: Pid(pid),
+            start: 1,
+        })
     }
 
     fn draw(bench: &mut Bench, count: u32) -> Vec<usize> {

@@ -1,6 +1,7 @@
 pub mod actions;
 pub mod cost;
 pub mod display;
+pub mod errands;
 pub mod graphics;
 pub mod history;
 pub mod link;
@@ -29,6 +30,7 @@ use pitwall_core::Snapshot;
 use pitwall_core::client::{Client, DemandSender};
 use pitwall_core::protocol::{ViewDemand, own_uid, socket_path};
 use pitwall_core::scheduler::own_use;
+use pitwall_core::terminal::Patience;
 use ratatui::backend::CrosstermBackend;
 use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
 use signal_hook::iterator::Signals;
@@ -37,6 +39,7 @@ use crate::config::{Config, ThemeChoice};
 use actions::StopPlan;
 use cost::Meter;
 use display::Display;
+use errands::{Errand, Errands};
 use graphics::Painter;
 pub use history::History;
 use pace::Pace;
@@ -50,6 +53,7 @@ use ui::theme::{Depth, Look, Theme};
 pub enum Flow {
     Continue,
     Quit,
+    Start(Errand),
     Stop(StopPlan),
 }
 
@@ -83,6 +87,7 @@ impl Feed {
 
 enum Msg {
     Link(link::Update),
+    Errands(errands::Step),
     Stopped(Stopped),
     Input(Event),
     Terminate,
@@ -135,6 +140,11 @@ impl Line {
     }
 }
 
+struct Work<E, S> {
+    errands: Errands<E>,
+    stops: Stops<S>,
+}
+
 pub fn run(config: &Config) -> crate::Result {
     let depth = Depth::detect(|name| std::env::var(name).ok());
     let mut shell = Shell::new(Theme::new(look(config.theme), depth), Tier::Standard);
@@ -155,10 +165,15 @@ pub fn run(config: &Config) -> crate::Result {
     link::spawn(watch, wanted, move |update| {
         feed_tx.send(Msg::Link(update)).is_ok()
     });
+    let errands_tx = tx.clone();
+    let errands = Errands::new(Patience::default(), move |step| {
+        let _ = errands_tx.send(Msg::Errands(step));
+    });
     let stops_tx = tx.clone();
-    let mut stops = Stops::new(socket_path(), move |stopped| {
+    let stops = Stops::new(socket_path(), move |stopped| {
         let _ = stops_tx.send(Msg::Stopped(stopped));
     });
+    let mut work = Work { errands, stops };
     spawn_signals(tx.clone())?;
 
     let on_panic = std::panic::take_hook();
@@ -183,12 +198,13 @@ pub fn run(config: &Config) -> crate::Result {
                 &rx,
                 config,
                 &mut shell,
-                &mut stops,
+                &mut work,
                 &mut painter,
                 &mut line,
             )
         });
-    let unsure = stops.leave();
+    drop(work.errands);
+    let unsure = work.stops.leave();
     restore_terminal();
     shell.unread().for_each(say);
     if let Some(why) = unsure {
@@ -202,7 +218,10 @@ fn event_loop(
     rx: &Receiver<Msg>,
     config: &Config,
     shell: &mut Shell,
-    stops: &mut Stops<impl Fn(Stopped) + Clone + Send + 'static>,
+    work: &mut Work<
+        impl Fn(errands::Step) + Clone + Send + 'static,
+        impl Fn(Stopped) + Clone + Send + 'static,
+    >,
     painter: &mut Painter,
     line: &mut Line,
 ) -> crate::Result {
@@ -245,8 +264,14 @@ fn event_loop(
                     painter.moved();
                     dirty = true;
                 }
+                Msg::Errands(step) => {
+                    if let Some(news) = work.errands.step(step) {
+                        shell.told(news);
+                        dirty = true;
+                    }
+                }
                 Msg::Stopped(stopped) => {
-                    stops.over();
+                    work.stops.over();
                     shell.stopped(stopped);
                     dirty = true;
                 }
@@ -264,7 +289,13 @@ fn event_loop(
                         Flow::Quit => return Ok(()),
                         Flow::Continue => {}
                         Flow::Stop(plan) => {
-                            stops.start(plan, config);
+                            work.stops.start(plan, config);
+                            dirty = true;
+                        }
+                        Flow::Start(errand) => {
+                            if let Some(news) = work.errands.start(errand) {
+                                shell.told(news);
+                            }
                             dirty = true;
                         }
                     }

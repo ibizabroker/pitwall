@@ -10,8 +10,9 @@ use ratatui::layout::Rect;
 use super::Flow;
 use super::actions::{self, Action};
 use super::cost::OwnCost;
+use super::errands::{Errand, News, Stage};
 use super::screens::{Overlay, Screen, Screens, View, World, words};
-use super::stopping::{Stage, Stopped};
+use super::stopping::Stopped;
 use super::ui::hit::{HitMap, Memory, Pointer};
 use super::ui::{
     Cols, Fill, Size, Tab, Theme, Tier, Tone, Ui, Underlay, layout, page_rows, tabs_width,
@@ -40,6 +41,7 @@ pub struct Shell {
     pub theme: Theme,
     pub tier: Tier,
     notice: Option<String>,
+    news: Option<(News, Seen)>,
     pub under: Vec<Underlay>,
     screen: Rect,
     layout: Layout,
@@ -128,6 +130,7 @@ impl Shell {
             theme,
             tier,
             notice: None,
+            news: None,
             under: Vec::new(),
             screen: Rect::default(),
             layout: Layout::Stale,
@@ -362,6 +365,11 @@ impl Shell {
     fn put_notice_away(&mut self) {
         self.notice = None;
         self.ended.retain(|ended| !ended.seen.is_read());
+        let covers = is_narrow(self.screen) && !is_roomy(self.screen);
+        self.news.take_if(|(news, seen)| match news.is_busy() {
+            true => covers && seen.0.is_some(),
+            false => seen.is_read(),
+        });
     }
 
     fn apply(&mut self, action: Action, world: &World) -> Flow {
@@ -389,6 +397,14 @@ impl Shell {
                     None
                 }
                 Action::Open(overlay) => self.open(overlay.into()),
+                Action::Jump(agent) => {
+                    if self.top().is_dialog() {
+                        self.layers.pop();
+                        self.pointer.focus = self.resume.take();
+                    }
+                    let target = actions::terminal(world.snapshot, agent);
+                    return Flow::Start(Errand::Jump(agent, target));
+                }
                 Action::AskStop(roots) => match actions::plan(world.me, world.snapshot, &roots) {
                     Some(plan) => {
                         self.screens.stop.plan = Some(plan);
@@ -456,11 +472,14 @@ impl Shell {
 
     pub fn unread(&self) -> impl Iterator<Item = &str> {
         let unread = self.ended.iter().filter(|ended| !ended.seen.is_read());
+        let failed = self.news.as_ref();
+        let failed = failed.filter(|(news, seen)| news.stage == Stage::Failed && !seen.is_read());
         let in_dialog = self.screens.stop.said.as_ref();
         let in_dialog = in_dialog.filter(|_| self.top() == Screen::Stop);
         unread
             .map(|ended| &ended.said)
             .chain(in_dialog)
+            .chain(failed.map(|(news, _)| &news.said))
             .map(String::as_str)
     }
 
@@ -468,9 +487,23 @@ impl Shell {
         Instant::now() < self.settled_at
     }
 
-    fn footer_says(&self) -> Option<String> {
+    pub fn told(&mut self, news: News) {
+        self.layout = Layout::Stale;
+        self.news = Some((news, Seen::default()));
+    }
+
+    fn footer_says(&self, world: Option<&World>) -> Option<String> {
+        let news = self.news.as_ref().map(|(news, _)| {
+            let session = world.and_then(|world| world.session(news.about.agent()));
+            let name = session.map_or("That session".into(), words::session_name);
+            let name = super::ui::text::fit(&name, self.screen.width / 3);
+            format!("{name}: {}", news.said)
+        });
         let ended = self.ended.last().map(|ended| &ended.said);
-        self.notice.as_ref().or(ended).cloned()
+        match (self.notice.as_ref().or(ended), news) {
+            (Some(notice), Some(news)) => Some(format!("{notice} {news}")),
+            (notice, news) => notice.cloned().or(news),
+        }
     }
 
     pub fn draw(&mut self, buf: &mut Buffer, world: Option<&World>) {
@@ -490,6 +523,10 @@ impl Shell {
             && !self.top().is_dialog()
             && !Size::of(self.screen.width, self.screen.height).too_small();
         let footer = clear && self.notice.is_none();
+        let first = footer && self.ended.is_empty();
+        if let Some((_, seen)) = &mut self.news {
+            seen.after_a_frame(first);
+        }
         let newest = self.ended.len().saturating_sub(1);
         for (at, ended) in self.ended.iter_mut().enumerate() {
             ended.seen.after_a_frame(footer && at == newest);
@@ -507,7 +544,7 @@ impl Shell {
             && tabs_width(&tabs[1]) > screen.width.saturating_sub(margins);
         let chrome = Chrome::of(screen, 1 + u16::from(cramped));
         let (shown, top) = (self.page(), self.top());
-        let mut says = self.footer_says();
+        let mut says = self.footer_says(world);
         let behind = match top.is_dialog() {
             true => Tier::Standard,
             false => self.tier,

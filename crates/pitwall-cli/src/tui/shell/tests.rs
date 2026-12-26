@@ -1,9 +1,10 @@
 use pitwall_core::Snapshot;
-use pitwall_core::snapshot::{EventKind, ProcKey, ProcScope};
+use pitwall_core::snapshot::{EventKind, ProcKey, ProcScope, TerminalApp, TerminalRef};
 use pitwall_core::units::{Bytes, Cores};
 
 use super::*;
 use crate::tui::actions::StopPlan;
+use crate::tui::errands::About;
 use crate::tui::screens::testing::with_world;
 use crate::tui::ui::theme::{Depth, Look};
 
@@ -78,6 +79,11 @@ impl Rig {
         let (flow, _) = self.shell.on_event(event, Some(world));
         self.draw(world);
         flow
+    }
+
+    fn told(&mut self, agent: ProcKey, stage: Stage, said: &str) {
+        let (about, said) = (About::Jump(agent), said.into());
+        self.shell.told(News { about, stage, said });
     }
 
     fn keys(&mut self, keys: &str, world: &World) {
@@ -217,6 +223,111 @@ fn tab_and_arrows_move_the_focus_and_enter_presses_it() {
     });
 }
 
+#[test]
+fn jumping_from_a_dialog_closes_it_so_the_footer_can_be_read() {
+    with_world(|world| {
+        let ended = world
+            .snapshot
+            .sessions
+            .iter()
+            .find(|s| !actions::is_live(s));
+        let mut rig = Rig::new(132, 40);
+        rig.draw(world);
+        rig.keys("/", world);
+        let ended = ended.unwrap().agent;
+        let flow = rig.shell.apply(Action::Jump(ended), world);
+        let Flow::Start(Errand::Jump(agent, Err(said))) = flow else {
+            panic!("{flow:?}")
+        };
+        rig.told(agent, Stage::Failed, &said);
+        assert_eq!(rig.shell.top(), Screen::Tab(View::Machine));
+        let footer = rig.draw(world).pop().unwrap();
+        assert!(footer.contains("That session has ended."), "{footer}");
+    });
+}
+
+#[test]
+fn the_footer_names_the_agent_on_every_page() {
+    with_world(|world| {
+        let agent = world.snapshot.sessions[0].agent;
+        let mut rig = Rig::new(132, 40);
+        rig.draw(world);
+        rig.told(agent, Stage::Busy, "Switching to Rex…");
+        let footer = |rig: &mut Rig| rig.draw(world).pop().unwrap();
+        let said = format!(
+            "{}: Switching",
+            words::session_name(&world.snapshot.sessions[0])
+        );
+        assert!(footer(&mut rig).contains(&said));
+        rig.keys("4", world);
+        assert!(footer(&mut rig).contains(&said), "still under way");
+
+        let mut rig = Rig::new(80, 24);
+        rig.draw(world);
+        let ghostty = TerminalRef {
+            app: TerminalApp::Ghostty,
+            mux: None,
+            tty: None,
+        };
+        rig.told(agent, Stage::Busy, &actions::may_ask(&ghostty));
+        let asks = "Choose Allow if macOS asks to let your terminal control Gho";
+        assert!(footer(&mut rig).contains(asks));
+
+        for (height, covers) in [(20, true), (40, false)] {
+            let mut rig = Rig::new(56, height);
+            rig.draw(world);
+            rig.told(agent, Stage::Busy, "Switching to Rex…");
+            rig.keys("5", world);
+            assert!(rig.footer(world).contains("Switching"), "not shown before");
+            assert_eq!(!rig.footer(world).contains("Limits"), covers);
+            rig.shell.presented();
+            rig.keys("4", world);
+            assert!(rig.footer(world).contains("Limits"), "the tabs are back");
+            assert_eq!(!rig.footer(world).contains("Switching"), covers);
+        }
+    });
+}
+
+fn glance(rig: &mut Rig) {
+    rig.shell.presented();
+    let news = rig.shell.news.iter_mut().map(|(_, seen)| seen);
+    let ended = rig.shell.ended.iter_mut().map(|ended| &mut ended.seen);
+    for seen in news.chain(ended) {
+        let later = Instant::now() + Duration::from_secs(3600);
+        seen.0 = seen.0.map(|_| later);
+    }
+}
+
+#[test]
+fn a_result_is_always_somewhere_in_sight_until_it_was_read() {
+    with_world(|world| {
+        let said = "Couldn't find it";
+        for (width, height) in [(40, 12), (56, 40), (80, 24), (132, 14)] {
+            for session in world.snapshot.sessions.iter() {
+                let agent = session.agent;
+                for (from, to) in [("1", "2"), ("2", "2"), ("2", "4"), ("1", "3")] {
+                    for (down, late) in [(0, false), (0, true), (99, false), (99, true)] {
+                        let mut rig = Rig::new(width, height);
+                        rig.keys(from, world);
+                        if !late {
+                            rig.told(agent, Stage::Failed, said);
+                            glance(&mut rig);
+                        }
+                        rig.keys(to, world);
+                        if late {
+                            rig.told(agent, Stage::Failed, said);
+                        }
+                        rig.shell.scroll = down;
+                        let lines = rig.draw(world).join("\n");
+                        let case = format!("{width}x{height} {from}>{to} at {down}, {late}");
+                        assert!(lines.contains("Couldn't"), "{case}\n{lines}");
+                    }
+                }
+            }
+        }
+    });
+}
+
 fn open_stop_for_a_live_session(rig: &mut Rig, world: &World) {
     let agent = world.snapshot.sessions[0].agent;
     rig.shell.apply(Action::Go(View::Agents), world);
@@ -331,6 +442,51 @@ fn only_time_in_sight_counts_as_reading() {
             (rig.shell.notice, rig.shell.focused) = (None, true);
             rig.shell.layers.clear();
         }
+    });
+}
+
+#[test]
+fn a_long_name_leaves_room_for_where_to_look() {
+    with_world(|world| {
+        let mut snapshot = world.snapshot.clone();
+        let mut session = snapshot.sessions[0].clone();
+        (session.repo, session.cwd) = (None, "/made/up/a-name-that-goes-on-and-on-and-on".into());
+        let agent = session.agent;
+        snapshot.sessions = vec![session].into();
+        let snapshot = &snapshot;
+        let world = &World { snapshot, ..*world };
+        for width in [56, 80, 100] {
+            let mut rig = Rig::new(width, 24);
+            rig.draw(world);
+            rig.told(agent, Stage::Failed, "Look for it in Ghostty.");
+            let footer = rig.footer(world);
+            assert!(footer.contains("Look for it in Ghostty."), "{footer}");
+        }
+    });
+}
+
+#[test]
+fn news_behind_how_a_stop_ended_is_kept_for_the_next_look() {
+    with_world(|world| {
+        let mut rig = Rig::new(80, 24);
+        let plan = confirm_stop(&mut rig, world);
+        ended(&mut rig, &plan, Stage::Done, "Stopped node.");
+        let news = News {
+            about: About::Jump(world.snapshot.sessions[0].agent),
+            stage: Stage::Failed,
+            said: "Couldn't find it.".into(),
+        };
+        rig.shell.told(news);
+        rig.shell.settled_at = Instant::now();
+        rig.keys("1", world);
+        let both = rig.footer(world);
+        assert!(both.contains("Stopped node. "), "{both}");
+        assert!(both.contains("Couldn't find it."), "{both}");
+        read(&mut rig);
+        rig.keys("4", world);
+        let footer = rig.footer(world);
+        assert!(!footer.contains("Stopped node."), "{footer}");
+        assert!(footer.contains("Couldn't find it."), "{footer}");
     });
 }
 

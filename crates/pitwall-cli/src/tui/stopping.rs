@@ -7,17 +7,12 @@ use pitwall_core::kill::{GRACE, process_key};
 use pitwall_core::snapshot::ProcKey;
 
 use super::actions::{self, NotStopped, StopPlan};
+use super::errands::Stage;
 use crate::config::Config;
 
 const CLOSE_WAIT: Duration = GRACE.saturating_add(Duration::from_secs(2));
 const LEAVE_WAIT: Duration = Duration::from_millis(500);
 const POLL: Duration = Duration::from_millis(50);
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Stage {
-    Done,
-    Failed,
-}
 
 pub struct Stopped {
     pub plan: StopPlan,
