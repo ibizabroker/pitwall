@@ -255,7 +255,7 @@ fn allowed_env(bytes: &[u8]) -> AllowedEnv {
     }))
 }
 
-fn pids(root: &Path) -> Result<Vec<Pid>, CollectError> {
+pub(super) fn pids(root: &Path) -> Result<Vec<Pid>, CollectError> {
     let entries = fs::read_dir(root).map_err(|error| CollectError::Transient(error.to_string()))?;
     let mut pids: Vec<Pid> = entries
         .filter_map(|entry| {
@@ -271,23 +271,23 @@ fn parse_pid(name: &OsStr) -> Option<Pid> {
     name.to_str()?.parse().ok().map(Pid)
 }
 
-fn read(path: &Path) -> Option<String> {
+pub(super) fn read(path: &Path) -> Option<String> {
     fs::read_to_string(path).ok()
 }
 
 #[derive(Debug, PartialEq, Eq)]
-struct Stat {
-    comm: String,
-    ppid: u32,
-    pgrp: u32,
-    tty_nr: i32,
-    flags: u32,
-    utime: u64,
-    stime: u64,
-    starttime: u64,
+pub(super) struct Stat {
+    pub comm: String,
+    pub ppid: u32,
+    pub pgrp: u32,
+    pub tty_nr: i32,
+    pub flags: u32,
+    pub utime: u64,
+    pub stime: u64,
+    pub starttime: u64,
 }
 
-fn parse_stat(text: &str) -> Option<Stat> {
+pub(super) fn parse_stat(text: &str) -> Option<Stat> {
     let open = text.find('(')?;
     let close = text.rfind(')')?;
     let comm = text.get(open + 1..close)?.to_string();
@@ -361,7 +361,7 @@ fn tty_name(tty_nr: i32) -> Option<String> {
 }
 
 #[cfg(test)]
-mod fake {
+pub(super) mod fake {
     use std::fs;
     use std::os::unix::fs::symlink;
     use std::path::{Path, PathBuf};
@@ -389,6 +389,7 @@ mod fake {
         pub fn new() -> Self {
             let dir = tempfile::tempdir().unwrap();
             fs::write(dir.path().join("stat"), "cpu  1 2 3 4\nbtime 1766000000\n").unwrap();
+            fs::create_dir(dir.path().join("net")).unwrap();
             Self { dir }
         }
 
@@ -402,7 +403,7 @@ mod fake {
 
         pub fn spawn(&self, p: &FakePid) {
             let dir = self.pid_dir(p.pid);
-            fs::create_dir_all(&dir).unwrap();
+            fs::create_dir_all(dir.join("fd")).unwrap();
             fs::write(
                 dir.join("stat"),
                 format!(
