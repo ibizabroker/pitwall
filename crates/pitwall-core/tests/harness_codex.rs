@@ -1,11 +1,14 @@
-use std::fs;
-use std::path::PathBuf;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::time::Instant;
 
-use pitwall_core::collector::Tail;
-use pitwall_core::harness::codex::{Rollout, WindowReading};
-use pitwall_core::harness::parse_timestamp;
-use pitwall_core::snapshot::{Reading, ReadingSource, ResetTime, TokenTotals, WindowKind};
+use pitwall_core::collector::{Ctx, Partial, ReadingUpdate, Tail, TranscriptState};
+use pitwall_core::harness::codex::{CodexReader, Rollout, WindowReading};
+use pitwall_core::harness::{Homes, parse_timestamp};
+use pitwall_core::snapshot::{Harness, Reading, ReadingSource, ResetTime, TokenTotals, WindowKind};
 use pitwall_core::units::{Percent, UnixMillis};
+use pitwall_core::{Collector, DaemonSettings};
 
 fn fixture(name: &str) -> String {
     let path = format!(
@@ -13,6 +16,116 @@ fn fixture(name: &str) -> String {
         env!("CARGO_MANIFEST_DIR")
     );
     fs::read_to_string(path).unwrap()
+}
+
+struct Sampled {
+    transcripts: Vec<TranscriptState>,
+    readings: Vec<ReadingUpdate>,
+    plan: Option<String>,
+}
+
+fn sample(reader: &mut CodexReader, home: &Path, wall: UnixMillis) -> Sampled {
+    let agent_dirs = [(Harness::Codex, home.to_path_buf())];
+    let ctx = Ctx {
+        now: Instant::now(),
+        wall,
+        dt: None,
+        agent_dirs: &agent_dirs,
+    };
+    let mut out = Vec::new();
+    reader.sample(&ctx, &mut out).unwrap();
+    let mut sampled = Sampled {
+        transcripts: Vec::new(),
+        readings: Vec::new(),
+        plan: None,
+    };
+    for partial in out {
+        match partial {
+            Partial::Transcripts {
+                harness: Harness::Codex,
+                rows,
+            } => {
+                sampled.transcripts = rows;
+            }
+            Partial::Readings(rows) => {
+                sampled.readings = rows;
+            }
+            Partial::Accounts {
+                harness: Harness::Codex,
+                rows,
+            } => {
+                let [row] = rows.try_into().expect("only the test's account");
+                sampled.plan = row.plan;
+            }
+            other => panic!("unexpected partial {other:?}"),
+        }
+    }
+    sampled
+}
+
+#[test]
+fn follows_live_rollouts_and_takes_readings_from_archived_ones() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join(".codex-test");
+    let day = home.join("sessions/2026/01/05");
+    let old_day = home.join("sessions/2025/06/01");
+    fs::create_dir_all(&day).unwrap();
+    fs::create_dir_all(&old_day).unwrap();
+    fs::create_dir_all(home.join("archived_sessions")).unwrap();
+    let live: PathBuf = day.join("rollout-2026-01-05T09-00-00-a.jsonl");
+    fs::write(&live, fixture("turn-ended.jsonl")).unwrap();
+    fs::write(
+        old_day.join("rollout-2025-06-01T09-00-00-b.jsonl"),
+        fixture("tool-pending.jsonl"),
+    )
+    .unwrap();
+    fs::write(
+        home.join("archived_sessions/rollout-2026-01-05T11-00-00-c.jsonl"),
+        fixture("buckets.jsonl"),
+    )
+    .unwrap();
+    let wall = parse_timestamp("2026-01-05T12:00:00Z").unwrap();
+    let mut reader = CodexReader::new(&DaemonSettings::default(), Homes::default());
+
+    let first = sample(&mut reader, &home, wall);
+
+    assert_eq!(
+        first.transcripts.len(),
+        1,
+        "only the live, recent rollout is a transcript"
+    );
+    let row = &first.transcripts[0];
+    assert_eq!(row.path, live);
+    assert_eq!(row.session_id, "0193a000-0000-7000-8000-000000000001");
+    assert_eq!(row.tail, Tail::TurnEnded);
+    assert_eq!(row.model.as_deref(), Some("model-a"));
+    let mut windows: Vec<_> = first
+        .readings
+        .iter()
+        .map(|r| (r.window, r.reading.used.get()))
+        .collect();
+    windows.sort_by_key(|(w, _)| *w as u8);
+    assert_eq!(
+        windows,
+        vec![
+            (WindowKind::CodexPrimary, 7.0),
+            (WindowKind::CodexSecondary, 40.0)
+        ]
+    );
+    assert_eq!(first.plan.as_deref(), Some("plus"));
+
+    let second = sample(&mut reader, &home, wall);
+    assert!(second.readings.is_empty(), "a Reading is sent once");
+    assert_eq!(second.transcripts.len(), 1);
+
+    let mut file = OpenOptions::new().append(true).open(&live).unwrap();
+    writeln!(
+        file,
+        r#"{{"timestamp":"2026-01-05T12:00:00Z","type":"event_msg","payload":{{"type":"task_started","turn_id":"t2"}}}}"#
+    )
+    .unwrap();
+    let third = sample(&mut reader, &home, wall);
+    assert_eq!(third.transcripts[0].tail, Tail::InProgress);
 }
 
 fn rollout(name: &str) -> Rollout {
