@@ -2,7 +2,7 @@ use pitwall_core::snapshot::ProcScope;
 use ratatui::layout::Rect;
 
 use super::super::{View, World};
-use super::users::{Resource, User, most};
+use super::users::{Leftovers, Resource, User, most};
 use crate::tui::actions::Action;
 use crate::tui::ui::text::width;
 use crate::tui::ui::{Fill, Kind, Slim, Tone, Ui, layout};
@@ -86,8 +86,12 @@ pub fn list(ui: &mut Ui, area: Rect, panels: &Panels, of: Resource, title: &str)
         let (rest, value) = layout::right(row, value_width);
         let (rest, _) = layout::right(rest, 2);
         let (rest, meter) = layout::right(rest, bar_width);
-        let share = Slim::OfLargest((user.amount(of) / top) as f32);
-        ui.slim(meter, share, Tone::Mint);
+        let tone = if user.leftover {
+            Tone::Flag
+        } else {
+            Tone::Mint
+        };
+        ui.slim(meter, Slim::OfLargest((user.amount(of) / top) as f32), tone);
         let rest = layout::right(rest, 2).0;
         let (name, kind) = layout::right(rest, kind_width);
         let name = layout::right(name, u16::from(kind_width > 0)).0;
@@ -112,6 +116,7 @@ pub fn list_and_side(
 pub struct Panels<'a> {
     pub world: &'a World<'a>,
     pub users: &'a [User],
+    pub leftovers: Option<&'a Leftovers>,
 }
 
 #[derive(Clone, Copy)]
