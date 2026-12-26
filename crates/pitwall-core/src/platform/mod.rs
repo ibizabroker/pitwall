@@ -14,7 +14,9 @@ use crate::collector::{AllowedEnv, Collector};
 use crate::settings::DaemonSettings;
 
 pub fn collectors(settings: &DaemonSettings) -> Vec<Box<dyn Collector>> {
-    os::collectors(settings)
+    let mut all = os::collectors(settings);
+    all.extend(crate::harness::collectors(settings));
+    all
 }
 
 pub fn process_env(pid: u32) -> Option<AllowedEnv> {
