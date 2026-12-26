@@ -8,6 +8,7 @@ Watch your machine like a race engineer.
 
 [![CI status](https://github.com/ibizabroker/pitwall/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/ibizabroker/pitwall/actions/workflows/ci.yml)
 [![License](https://img.shields.io/github/license/ibizabroker/pitwall)](LICENSE)
+[![Latest release](https://img.shields.io/github/v/release/ibizabroker/pitwall?label=release&color=2a4438)](https://github.com/ibizabroker/pitwall/releases/latest)
 [![Platforms: macOS, and Linux as an experiment](https://img.shields.io/badge/platforms-macOS%20%7C%20Linux%20(experimental)-2a4438)](#platform-support)
 [![Oldest supported Rust version](https://img.shields.io/badge/dynamic/toml?url=https%3A%2F%2Fraw.githubusercontent.com%2Fibizabroker%2Fpitwall%2Fmain%2FCargo.toml&query=%24.workspace.package%5B%27rust-version%27%5D&label=rust&suffix=%2B&color=2a4438)](#install)
 
@@ -84,13 +85,21 @@ When pitwall can't switch, it tells you where to look. On macOS the system may a
 
 ## Install
 
-You need [Rust](https://rustup.rs) 1.100 or later and a C compiler. On macOS the compiler comes with the Xcode command line tools.
+With [Homebrew](https://brew.sh), on macOS 15 or later on Apple silicon, and on Linux (x86_64 and arm64) as an experiment. You don't need Rust.
+
+```sh
+brew install ibizabroker/tap/pitwall
+```
+
+Or build it with Cargo. You need [Rust](https://rustup.rs) 1.100 or later and a C compiler. On macOS the compiler comes with the Xcode command line tools.
 
 ```sh
 cargo install --locked --git https://github.com/ibizabroker/pitwall
 ```
 
 Cargo puts the `pitwall` program in `~/.cargo/bin`.
+
+To update, run `brew upgrade pitwall`, or run the Cargo command again. A newer version of pitwall replaces an older background helper by itself.
 
 ## Quick start
 
@@ -231,7 +240,8 @@ Account emails never appear in the app, and `--json` leaves them out unless you 
 Quit pitwall, wait two minutes for the helper to exit, and remove the program.
 
 ```sh
-cargo uninstall pitwall-cli
+brew uninstall pitwall        # if you installed with Homebrew
+cargo uninstall pitwall-cli   # if you installed with Cargo
 ```
 
 To remove your settings and history too, delete these folders.
