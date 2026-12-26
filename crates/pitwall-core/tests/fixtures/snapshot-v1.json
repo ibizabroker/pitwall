@@ -1,0 +1,723 @@
+{
+  "schema": 1,
+  "seq": 4821,
+  "taken_at": 1798000000000,
+  "host": {
+    "os": "macos",
+    "os_version": "27.2",
+    "arch": "aarch64",
+    "cpu_model": "Apple M4 Pro",
+    "logical_cores": 14
+  },
+  "system": {
+    "cpu": {
+      "at": 1798000000000,
+      "usage": 37.5,
+      "classes": [
+        {
+          "class": "performance",
+          "core_ids": [
+            4,
+            5,
+            6,
+            7,
+            8,
+            9,
+            10,
+            11,
+            12,
+            13
+          ],
+          "usage": 44.25
+        },
+        {
+          "class": "efficiency",
+          "core_ids": [
+            0,
+            1,
+            2,
+            3
+          ],
+          "usage": 20.5
+        }
+      ],
+      "cores": [
+        22.0,
+        19.5,
+        21.0,
+        19.5,
+        81.0,
+        64.5,
+        52.0,
+        47.5,
+        40.0,
+        38.5,
+        36.0,
+        33.0,
+        28.5,
+        21.5
+      ],
+      "load_avg": [
+        3.25,
+        2.75,
+        2.5
+      ]
+    },
+    "memory": {
+      "at": 1798000000000,
+      "total": 51539607552,
+      "used": 31138512896,
+      "wired": 4294967296,
+      "compressed": 2147483648,
+      "cached": 9663676416,
+      "swap_used": 536870912,
+      "swap_total": 2147483648,
+      "pressure": {
+        "kind": "level",
+        "level": "warning"
+      }
+    },
+    "gpus": [
+      {
+        "at": 1797999999000,
+        "vendor": "apple",
+        "index": 0,
+        "name": "Apple M4 Pro",
+        "usage": 18.5,
+        "power": 2.25,
+        "temp": 48.5,
+        "freq_mhz": 1398
+      }
+    ],
+    "power": {
+      "at": 1797999999000,
+      "quality": "measured",
+      "system": 24.5,
+      "cpu": 9.75,
+      "gpu": 2.25,
+      "ane": 0.0,
+      "ram": 1.5,
+      "package": 12.25
+    },
+    "thermal": {
+      "at": 1797999999000,
+      "cpu": 61.5,
+      "gpu": 48.5,
+      "hottest": {
+        "label": "pACC MTR Temp Sensor4",
+        "temp": 72.25
+      }
+    },
+    "fans": {
+      "at": 1797999999000,
+      "fans": [
+        {
+          "label": "Left",
+          "rpm": 2310,
+          "max_rpm": 6550
+        },
+        {
+          "label": "Right",
+          "rpm": 2480,
+          "max_rpm": 7100
+        }
+      ]
+    },
+    "battery": {
+      "at": 1797999980000,
+      "charge": 78.0,
+      "state": {
+        "kind": "discharging",
+        "empty_in_s": 14400
+      },
+      "draw": 24.5,
+      "cycles": 112
+    },
+    "network": {
+      "at": 1798000000000,
+      "rx": 184320,
+      "tx": 20480
+    }
+  },
+  "processes": {
+    "at": 1797999999000,
+    "scope": "sessions_only",
+    "rows": [
+      {
+        "key": {
+          "pid": 4100,
+          "start": 1797990000000000
+        },
+        "ppid": 900,
+        "pgid": 4100,
+        "uid": 501,
+        "started_at": 1797990000000,
+        "exe": "claude",
+        "argc": 0,
+        "args": "",
+        "cpu": 0.75,
+        "mem": 612368384,
+        "power": 1.5
+      },
+      {
+        "key": {
+          "pid": 4180,
+          "start": 1797990300000000
+        },
+        "ppid": 4100,
+        "pgid": 4100,
+        "uid": 501,
+        "started_at": 1797990300000,
+        "exe": "node",
+        "argc": 3,
+        "args": "node_modules/.bin/vite --port 3000",
+        "cpu": 0.125,
+        "mem": 251658240,
+        "disk_read": 0,
+        "disk_write": 4096
+      },
+      {
+        "key": {
+          "pid": 4205,
+          "start": 1797990301000000
+        },
+        "ppid": 4100,
+        "pgid": 4100,
+        "uid": 501,
+        "started_at": 1797990301000,
+        "exe": "node",
+        "argc": 2,
+        "args": "mcp-server.js --stdio",
+        "cpu": 0.0,
+        "mem": 94371840
+      },
+      {
+        "key": {
+          "pid": 4700,
+          "start": 1797995000000000
+        },
+        "ppid": 900,
+        "pgid": 4700,
+        "uid": 501,
+        "started_at": 1797995000000,
+        "exe": "claude",
+        "argc": 2,
+        "args": "--resume 01JFZK3V",
+        "cpu": 0.0,
+        "mem": 402653184
+      },
+      {
+        "key": {
+          "pid": 5200,
+          "start": 1797996000000000
+        },
+        "ppid": 900,
+        "pgid": 5200,
+        "uid": 501,
+        "started_at": 1797996000000,
+        "exe": "codex",
+        "argc": 0,
+        "args": "",
+        "cpu": 0.0,
+        "mem": 188743680
+      },
+      {
+        "key": {
+          "pid": 5230,
+          "start": 1797999900000000
+        },
+        "ppid": 5200,
+        "pgid": 5200,
+        "uid": 501,
+        "started_at": 1797999900000,
+        "exe": "cargo",
+        "argc": 2,
+        "args": "test --workspace",
+        "cpu": 3.5,
+        "mem": 734003200,
+        "power": 6.25,
+        "disk_read": 1048576,
+        "disk_write": 2097152
+      },
+      {
+        "key": {
+          "pid": 6410,
+          "start": 1797980500000000
+        },
+        "ppid": 1,
+        "pgid": 6410,
+        "uid": 501,
+        "started_at": 1797980500000,
+        "exe": "node",
+        "argc": 4,
+        "args": "node_modules/.bin/vite --host 0.0.0.0 --port 3000",
+        "cpu": 0.0,
+        "mem": 209715200
+      }
+    ]
+  },
+  "sessions": [
+    {
+      "agent": {
+        "pid": 4100,
+        "start": 1797990000000000
+      },
+      "harness": "claude_code",
+      "account": {
+        "harness": "claude_code",
+        "dir": "/Users/dev/.claude"
+      },
+      "cwd": "/Users/dev/code/shop",
+      "repo": {
+        "root": "/Users/dev/code/shop",
+        "branch": "feat/checkout"
+      },
+      "transcript": {
+        "session_id": "00000000-0000-4000-8000-000000000001",
+        "path": "/Users/dev/.claude/projects/-Users-dev-code-shop/00000000-0000-4000-8000-000000000001.jsonl",
+        "last_write": 1797999996000,
+        "tokens": {
+          "input": 18250,
+          "output": 9120,
+          "cache_read": 1450000,
+          "cache_write": 96000
+        },
+        "model": "claude-opus-4-8",
+        "cost": {
+          "usd": 3410000,
+          "basis": "price_table"
+        },
+        "today": {
+          "since": 1797926400000,
+          "tokens": {
+            "input": 8000,
+            "output": 4200,
+            "cache_read": 610000,
+            "cache_write": 41000
+          },
+          "cost": {
+            "usd": 1480000,
+            "basis": "price_table"
+          }
+        }
+      },
+      "state": {
+        "kind": "live",
+        "activity": {
+          "kind": "working",
+          "since": 1797999958000
+        }
+      },
+      "descendants": [
+        {
+          "pid": 4180,
+          "start": 1797990300000000
+        },
+        {
+          "pid": 4205,
+          "start": 1797990301000000
+        }
+      ],
+      "ports": [
+        {
+          "port": 3000,
+          "addr": "127.0.0.1",
+          "scope": "loopback",
+          "owner": {
+            "pid": 4180,
+            "start": 1797990300000000
+          }
+        },
+        {
+          "port": 8811,
+          "addr": "::1",
+          "scope": "loopback",
+          "owner": {
+            "pid": 4205,
+            "start": 1797990301000000
+          }
+        }
+      ],
+      "terminal": {
+        "app": {
+          "kind": "ghostty"
+        },
+        "mux": {
+          "kind": "tmux",
+          "socket": "/private/tmp/tmux-501/default",
+          "pane": "%4"
+        },
+        "tty": "/dev/ttys004"
+      }
+    },
+    {
+      "agent": {
+        "pid": 4700,
+        "start": 1797995000000000
+      },
+      "harness": "claude_code",
+      "account": {
+        "harness": "claude_code",
+        "dir": "/Users/dev/.claude-work"
+      },
+      "cwd": "/Users/dev/code/infra",
+      "repo": {
+        "root": "/Users/dev/code/infra"
+      },
+      "state": {
+        "kind": "live",
+        "activity": {
+          "kind": "waiting",
+          "since": 1797999905000,
+          "reason": "turn_done"
+        }
+      },
+      "descendants": [],
+      "ports": [],
+      "terminal": {
+        "app": {
+          "kind": "iterm2",
+          "session_id": "w0t2p0:6C1B0F5E-7B1A-4E0F-9F0A-2C3D4E5F6A7B"
+        },
+        "tty": "/dev/ttys007"
+      }
+    },
+    {
+      "agent": {
+        "pid": 5200,
+        "start": 1797996000000000
+      },
+      "harness": "codex",
+      "account": {
+        "harness": "codex",
+        "dir": "/Users/dev/.codex"
+      },
+      "cwd": "/Users/dev/code/pitwall",
+      "repo": {
+        "root": "/Users/dev/code/pitwall",
+        "branch": "main"
+      },
+      "transcript": {
+        "session_id": "00000000-0000-7000-8000-000000000002",
+        "path": "/Users/dev/.codex/sessions/2026/12/20/rollout-2026-12-20T09-14-03-00000000-0000-7000-8000-000000000002.jsonl",
+        "last_write": 1797999390000,
+        "tokens": {
+          "input": 64000,
+          "output": 12800,
+          "cache_read": 512000,
+          "cache_write": 0
+        },
+        "model": "gpt-5.3-codex"
+      },
+      "state": {
+        "kind": "live",
+        "activity": {
+          "kind": "waiting",
+          "since": 1797999400000,
+          "reason": "permission"
+        }
+      },
+      "descendants": [
+        {
+          "pid": 5230,
+          "start": 1797999900000000
+        }
+      ],
+      "ports": [],
+      "terminal": {
+        "app": {
+          "kind": "rex",
+          "block": "b-7f3a"
+        }
+      }
+    },
+    {
+      "agent": {
+        "pid": 6400,
+        "start": 1797980000000000
+      },
+      "harness": "opencode",
+      "account": {
+        "harness": "opencode",
+        "dir": "/Users/dev/.local/share/opencode"
+      },
+      "cwd": "/Users/dev/code/blog",
+      "transcript": {
+        "session_id": "ses_6b1f0c2d",
+        "path": "/Users/dev/.local/share/opencode/opencode.db",
+        "last_write": 1797996400000,
+        "tokens": {
+          "input": 9000,
+          "output": 2100,
+          "cache_read": 0,
+          "cache_write": 0
+        },
+        "model": "claude-sonnet-4-6",
+        "cost": {
+          "usd": 120000,
+          "basis": "reported"
+        }
+      },
+      "state": {
+        "kind": "ended",
+        "ended_at": 1797996500000
+      },
+      "descendants": [
+        {
+          "pid": 6410,
+          "start": 1797980500000000
+        }
+      ],
+      "ports": [
+        {
+          "port": 3000,
+          "addr": "0.0.0.0",
+          "scope": "all_interfaces",
+          "owner": {
+            "pid": 6410,
+            "start": 1797980500000000
+          }
+        }
+      ]
+    }
+  ],
+  "usage": [
+    {
+      "id": {
+        "harness": "claude_code",
+        "dir": "/Users/dev/.claude"
+      },
+      "label": "claude",
+      "plan": "max",
+      "windows": [
+        {
+          "kind": "claude_five_hour",
+          "length_s": 18000,
+          "state": {
+            "kind": "known",
+            "reading": {
+              "used": 62.0,
+              "resets_at": {
+                "kind": "reported",
+                "at": 1798005400000
+              },
+              "source": "claude_live_check",
+              "observed_at": 1797999940000
+            },
+            "pace": {
+              "elapsed": 70.0
+            },
+            "forecast": {
+              "burn_per_hour": 31.5,
+              "outcome": {
+                "kind": "runs_out_at",
+                "at": 1798004342000
+              }
+            }
+          }
+        },
+        {
+          "kind": "claude_seven_day",
+          "length_s": 604800,
+          "state": {
+            "kind": "known",
+            "reading": {
+              "used": 91.5,
+              "resets_at": {
+                "kind": "reported",
+                "at": 1798086400000
+              },
+              "source": "claude_config_cache",
+              "observed_at": 1797999760000
+            },
+            "pace": {
+              "elapsed": 85.5
+            },
+            "forecast": {
+              "burn_per_hour": 0.25,
+              "outcome": {
+                "kind": "lasts_until_reset"
+              }
+            }
+          }
+        },
+        {
+          "kind": "claude_seven_day_opus",
+          "length_s": 604800,
+          "state": {
+            "kind": "renewed",
+            "renewed_at": 1797992800000,
+            "last": {
+              "used": 100.0,
+              "resets_at": {
+                "kind": "reported",
+                "at": 1797992800000
+              },
+              "source": "claude_config_cache",
+              "observed_at": 1797991000000
+            }
+          }
+        }
+      ],
+      "extra": {
+        "used": 12500000,
+        "limit": 50000000,
+        "resets_at": 1798950400000
+      },
+      "live_check": {
+        "kind": "scheduled",
+        "next_at": 1798000045000
+      }
+    },
+    {
+      "id": {
+        "harness": "claude_code",
+        "dir": "/Users/dev/.claude-work"
+      },
+      "label": "claude-work",
+      "email": "dev@example.com",
+      "plan": "team",
+      "windows": [],
+      "live_check": {
+        "kind": "running",
+        "since": 1797999997000
+      }
+    },
+    {
+      "id": {
+        "harness": "codex",
+        "dir": "/Users/dev/.codex"
+      },
+      "label": "codex",
+      "plan": "plus",
+      "windows": [
+        {
+          "kind": "codex_primary",
+          "length_s": 18000,
+          "state": {
+            "kind": "known",
+            "reading": {
+              "used": 12.0,
+              "resets_at": {
+                "kind": "inferred",
+                "at": 1798009000000
+              },
+              "source": "codex_session_log",
+              "observed_at": 1797999390000
+            }
+          }
+        },
+        {
+          "kind": "codex_secondary",
+          "length_s": 604800,
+          "state": {
+            "kind": "known",
+            "reading": {
+              "used": 40.5,
+              "source": "codex_session_log",
+              "observed_at": 1797999390000
+            }
+          }
+        }
+      ],
+      "live_check": {
+        "kind": "failed",
+        "next_at": 1798000540000,
+        "failures": 2,
+        "error": "timeout"
+      }
+    },
+    {
+      "id": {
+        "harness": "opencode",
+        "dir": "/Users/dev/.local/share/opencode"
+      },
+      "label": "opencode",
+      "windows": [],
+      "live_check": {
+        "kind": "off"
+      }
+    }
+  ],
+  "events": [
+    {
+      "seq": 101,
+      "at": 1797992800001,
+      "kind": {
+        "kind": "usage_renewed",
+        "account": {
+          "harness": "claude_code",
+          "dir": "/Users/dev/.claude"
+        },
+        "window": "claude_seven_day_opus"
+      }
+    },
+    {
+      "seq": 102,
+      "at": 1797996500000,
+      "kind": {
+        "kind": "session_ended",
+        "agent": {
+          "pid": 6400,
+          "start": 1797980000000000
+        },
+        "orphans": 1
+      }
+    },
+    {
+      "seq": 103,
+      "at": 1797996501000,
+      "kind": {
+        "kind": "port_exposed",
+        "agent": {
+          "pid": 6400,
+          "start": 1797980000000000
+        },
+        "port": 3000
+      }
+    },
+    {
+      "seq": 104,
+      "at": 1797999100000,
+      "kind": {
+        "kind": "memory_pressure",
+        "level": "warning"
+      }
+    },
+    {
+      "seq": 105,
+      "at": 1797999400000,
+      "kind": {
+        "kind": "session_waiting",
+        "agent": {
+          "pid": 5200,
+          "start": 1797996000000000
+        },
+        "reason": "permission"
+      }
+    },
+    {
+      "seq": 106,
+      "at": 1797999760000,
+      "kind": {
+        "kind": "usage_threshold",
+        "account": {
+          "harness": "claude_code",
+          "dir": "/Users/dev/.claude"
+        },
+        "window": "claude_seven_day",
+        "threshold": "p90",
+        "used": 91.5
+      }
+    }
+  ],
+  "pitwall": {
+    "version": "0.0.0",
+    "config_hash": 1311768467463790320,
+    "pid": 900,
+    "cpu": 0.004,
+    "rss": 7340032,
+    "uptime_ms": 5400000,
+    "clients": 1
+  }
+}
