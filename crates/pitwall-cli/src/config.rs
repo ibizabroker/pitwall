@@ -1,3 +1,6 @@
+mod edit;
+mod store;
+
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::path::PathBuf;
@@ -9,6 +12,9 @@ use pitwall_core::snapshot::Threshold;
 use pitwall_core::units::UnixMillis;
 use pitwall_core::{DaemonConfig, DaemonSettings, ViewSettings};
 use serde::Deserialize;
+
+pub use edit::Change;
+pub use store::save;
 
 #[derive(clap::Args)]
 pub struct ConfigArgs {
@@ -117,30 +123,99 @@ pub enum GraphicsChoice {
     Off,
 }
 
+impl GraphicsChoice {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::On => "on",
+            Self::Off => "off",
+        }
+    }
+}
+
 const GRAPHICS_ENV: &str = "PITWALL_GRAPHICS";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Setting {
+    Theme,
+    Mouse,
+    Graphics,
+    Thresholds,
+    Interval,
+    IdleExit,
+    LiveChecks,
+    ShowAccountEmail,
+    FullCmd,
+}
+
+impl ThemeChoice {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::RacingGreen => "racing-green",
+            Self::Paper => "paper",
+            Self::Terminal => "terminal",
+        }
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Thresholds(pub Vec<Threshold>);
 
 #[derive(Clone)]
 pub struct Config {
+    pub file: Option<PathBuf>,
     pub path: Option<PathBuf>,
     pub daemon: DaemonConfig,
     pub view: ViewSettings,
     pub theme: ThemeChoice,
     pub mouse: bool,
     pub graphics: GraphicsChoice,
+    flags: Overrides,
+}
+
+impl Config {
+    pub fn overridden(&self, setting: Setting) -> bool {
+        let flags = &self.flags;
+        match setting {
+            Setting::Theme => flags.theme.is_some(),
+            Setting::Mouse => flags.mouse.is_some(),
+            Setting::Graphics => flags.graphics.is_some(),
+            Setting::Thresholds => flags.thresholds.is_some(),
+            Setting::Interval => flags.interval.is_some(),
+            Setting::IdleExit => flags.idle_exit.is_some(),
+            Setting::LiveChecks => flags.live_checks.is_some(),
+            Setting::ShowAccountEmail => flags.show_account_email.is_some(),
+            Setting::FullCmd => flags.full_cmd.is_some(),
+        }
+    }
+
+    pub fn change(&self, change: Change) -> crate::Result<Config> {
+        let file = self
+            .file
+            .as_deref()
+            .ok_or("nowhere to save settings: set HOME or pass --config")?;
+        let mut next = save(file, change)?;
+        next.layer(self.flags.clone());
+        Ok(next)
+    }
+
+    fn layer(&mut self, flags: Overrides) {
+        flags.clone().apply(self);
+        self.flags = flags;
+    }
 }
 
 impl Default for Config {
     fn default() -> Self {
         Self {
+            file: None,
             path: None,
             daemon: DaemonConfig::new(DaemonSettings::default(), None, UnixMillis(0)),
             view: ViewSettings::default(),
             theme: ThemeChoice::default(),
             mouse: true,
             graphics: GraphicsChoice::default(),
+            flags: Overrides::default(),
         }
     }
 }
@@ -153,10 +228,13 @@ pub fn load(args: &ConfigArgs) -> crate::Result<Config> {
             false,
         ),
     };
-    let mut config = Config::default();
+    let mut config = Config {
+        file: path.clone(),
+        ..Config::default()
+    };
     let read_at = UnixMillis::now();
-    if let Some(path) = &path {
-        match fs::read_to_string(path) {
+    if let Some(path) = path {
+        match fs::read_to_string(&path) {
             Ok(text) => {
                 let parsed = parse(&text).map_err(|err| format!("{}: {err}", path.display()))?;
                 for key in &parsed.unknown {
@@ -166,16 +244,16 @@ pub fn load(args: &ConfigArgs) -> crate::Result<Config> {
                     );
                 }
                 parsed.overrides.apply(&mut config);
-                config.path = Some(path.clone());
+                config.path = Some(path);
             }
             Err(err) if err.kind() == io::ErrorKind::NotFound && !required => {}
             Err(err) => return Err(format!("{}: {err}", path.display()).into()),
         }
     }
-    config.daemon = DaemonConfig::new(config.daemon.settings, path.as_deref(), read_at);
+    config.daemon = DaemonConfig::new(config.daemon.settings, config.file.as_deref(), read_at);
     let mut flags = Overrides::from(args);
     flags.graphics = graphics_override(args.graphics, env::var_os(GRAPHICS_ENV))?;
-    flags.apply(&mut config);
+    config.layer(flags);
     Ok(config)
 }
 
@@ -532,6 +610,29 @@ format = "{used} {reset}"
             err.contains("PITWALL_GRAPHICS") && err.contains("auto, on, off"),
             "{err}"
         );
+    }
+
+    #[test]
+    fn only_what_the_command_line_named_is_overridden_even_without_a_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        fs::write(&path, "theme = 'paper'\n").unwrap();
+        let config = load(&args(&[
+            "--config",
+            path.to_str().unwrap(),
+            "--no-mouse",
+            "--interval",
+            "2s",
+        ]))
+        .unwrap();
+        assert!(config.overridden(Setting::Mouse));
+        assert!(config.overridden(Setting::Interval));
+        assert!(!config.overridden(Setting::Theme));
+        assert!(!config.overridden(Setting::LiveChecks));
+        assert_eq!(config.daemon.interval, Duration::from_secs(2));
+        assert_eq!(config.daemon.saved.settings, DaemonSettings::default());
+        assert_eq!(config.file.as_deref(), Some(path.as_path()));
+        assert_eq!(config.path.as_deref(), Some(path.as_path()));
     }
 
     #[test]
