@@ -3,14 +3,16 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use pitwall_core::client::{Client, ClientError};
-use pitwall_core::collector::{Attention, Demand};
+use pitwall_core::collector::{Attention, CollectError, Collector, Ctx, Demand, Partial};
 use pitwall_core::daemon::{Bound, DaemonError, Source};
 use pitwall_core::protocol::{ProtoError, Reply, Response};
+use pitwall_core::scheduler::Engine;
 use pitwall_core::snapshot::{ProcScope, Snapshot};
 use pitwall_core::units::UnixMillis;
 use pitwall_core::{DaemonConfig, DaemonSettings};
@@ -154,6 +156,14 @@ fn read_reply(reader: &mut BufReader<UnixStream>) -> Reply {
     serde_json::from_str(&read_line(reader)).unwrap()
 }
 
+fn eventually(what: &str, mut check: impl FnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !check() {
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
 #[test]
 fn get_returns_the_published_snapshot_stamped_with_the_config_hash() {
     let dir = tempfile::tempdir().unwrap();
@@ -244,6 +254,51 @@ fn shutdown_closes_the_socket_and_stops_the_source() {
     daemon.join().unwrap().unwrap();
     assert!(!path.exists());
     assert!(source.stopped());
+}
+
+struct Hung(Arc<AtomicUsize>);
+
+impl Collector for Hung {
+    fn name(&self) -> &'static str {
+        "hung"
+    }
+
+    fn cadence(&self, demand: &Demand) -> Option<Duration> {
+        demand.interval(Duration::from_secs(1), Duration::from_secs(1))
+    }
+
+    fn sample(&mut self, _: &Ctx, _: &mut Vec<Partial>) -> Result<(), CollectError> {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        loop {
+            thread::park();
+        }
+    }
+}
+
+#[test]
+fn a_reading_that_hangs_ends_the_daemon_while_the_client_still_waits() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = socket_in(&dir);
+    let readings = Arc::new(AtomicUsize::new(0));
+    let hung = Hung(Arc::clone(&readings));
+    let settings = DaemonSettings::default();
+    let host = (*unpublished_fixture().host).clone();
+    let engine = Engine::start_with(&settings, host, vec![Box::new(hung)], None);
+    engine.set_demand(Demand {
+        attention: Attention::Focused,
+        ..Demand::default()
+    });
+    eventually("a hung reading", || readings.load(Ordering::SeqCst) == 1);
+    let bound = Bound::bind(&path, config()).unwrap();
+    let daemon = thread::spawn(move || bound.serve(engine));
+    let asked = Instant::now();
+    raw(&path, "{\"v\":1,\"req\":{\"op\":\"shutdown\"}}\n")
+        .read_to_end(&mut Vec::new())
+        .unwrap();
+    let waited = asked.elapsed();
+    assert!(!path.exists(), "not stopped after {waited:?}");
+    assert!(waited < Duration::from_secs(5), "{waited:?}");
+    daemon.join().unwrap().unwrap();
 }
 
 #[test]

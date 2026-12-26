@@ -8,16 +8,20 @@ use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt,
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
+use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
 
 use crate::collector::{Attention, Demand};
+use crate::history::{self, Store};
 use crate::protocol::{self, Envelope, PROTOCOL, ProtoError, Reply, Request, Response};
+use crate::scheduler::{Engine, EngineHandle};
 use crate::settings::DaemonConfig;
 use crate::snapshot::{ProcScope, SCHEMA, Snapshot};
+use crate::units::UnixMillis;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub(crate) const REPLY_WAIT: Duration = Duration::from_secs(5);
@@ -26,6 +30,7 @@ const NOT_READY: &str = "no snapshot yet: the first sample is still running, try
 const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 const LOCK_WAIT: Duration = Duration::from_secs(1);
+const ENGINE_WAIT: Duration = REPLY_WAIT.saturating_sub(Duration::from_secs(1));
 
 #[derive(Debug)]
 pub enum DaemonError {
@@ -61,6 +66,48 @@ pub trait Source: Send + Sync + 'static {
 
     fn set_clients(&self, clients: u16);
     fn shutdown(&self);
+}
+
+impl Source for EngineHandle {
+    fn latest(&self, scope: ProcScope) -> Arc<Snapshot> {
+        EngineHandle::latest(self, scope)
+    }
+
+    fn wait_newer(&self, after: u64, scope: ProcScope, timeout: Duration) -> Option<Arc<Snapshot>> {
+        EngineHandle::wait_newer(self, after, scope, timeout)
+    }
+
+    fn set_demand(&self, demand: Demand) {
+        EngineHandle::set_demand(self, demand);
+    }
+
+    fn set_clients(&self, clients: u16) {
+        EngineHandle::set_clients(self, clients);
+    }
+
+    fn shutdown(&self) {
+        let engine = self.clone();
+        let (done, stopped) = mpsc::channel();
+        thread::spawn(move || {
+            EngineHandle::shutdown(&engine);
+            let _ = done.send(());
+        });
+        if stopped.recv_timeout(ENGINE_WAIT).is_err() {
+            eprintln!("pitwall: a reading took too long, so the last save was skipped");
+        }
+    }
+}
+
+pub fn run(config: DaemonConfig) -> Result<(), DaemonError> {
+    let settings = config.settings.clone();
+    let bound = Bound::bind(&protocol::socket_path(), config)?;
+    bound.stop_on_signals()?;
+    let store = history::state_dir().and_then(|dir| {
+        Store::open(&dir, UnixMillis::now())
+            .inspect_err(|err| eprintln!("pitwall: history is off: {err}"))
+            .ok()
+    });
+    bound.serve(Engine::start(settings, store))
 }
 
 pub struct Bound {
@@ -126,6 +173,17 @@ impl Bound {
         })
     }
 
+    fn stop_on_signals(&self) -> io::Result<()> {
+        for signal in [SIGTERM, SIGINT, SIGHUP] {
+            if signal != SIGTERM && ignored(signal)? {
+                continue;
+            }
+            signal_hook::flag::register(signal, Arc::clone(&self.stopping))?;
+            signal_hook::low_level::pipe::register(signal, self.wake_tx.try_clone()?)?;
+        }
+        Ok(())
+    }
+
     pub fn serve<S: Source>(self, source: S) -> Result<(), DaemonError> {
         let Bound {
             listener,
@@ -187,6 +245,14 @@ fn remove_own(path: &Path, socket: FileId) -> io::Result<()> {
         fs::remove_file(path)?;
     }
     Ok(())
+}
+
+fn ignored(signal: libc::c_int) -> io::Result<bool> {
+    let mut now: libc::sigaction = unsafe { std::mem::zeroed() };
+    if unsafe { libc::sigaction(signal, std::ptr::null(), &mut now) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(now.sa_sigaction == libc::SIG_IGN)
 }
 
 fn write_pid_file(mut file: &File) -> io::Result<()> {
