@@ -197,10 +197,15 @@ fn collectors_know_when_a_viewer_waits_for_the_first_snapshot() {
     let collector = NotesPriming(Arc::clone(&noted), false);
     let settings = DaemonSettings::default();
     let engine = Engine::start_with(&settings, host(), vec![Box::new(collector)], None);
-    engine.set_demand(demand(Attention::Focused));
-    wait_until(|| noted.lock().unwrap().last() == Some(&false));
+    for _ in 0..2 {
+        engine.set_demand(demand(Attention::Focused));
+        wait_until(|| noted.lock().unwrap().last() == Some(&false));
+        engine.set_demand(demand(Attention::None));
+        wait_until(|| engine.demand_cell().get().attention == Attention::None);
+        let samples = std::mem::take(&mut *noted.lock().unwrap());
+        assert_eq!(samples[..2], [true, true]);
+    }
     engine.shutdown();
-    assert_eq!(noted.lock().unwrap()[..2], [true, true]);
 }
 
 #[test]
