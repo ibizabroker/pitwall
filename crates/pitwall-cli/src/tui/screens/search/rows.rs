@@ -29,7 +29,7 @@ pub enum Block<'a> {
 }
 
 fn height(block: &Block, room: Room) -> u16 {
-    let session = |s: &Subject| matches!(s, Subject::Session(_));
+    let session = |s: &Subject| matches!(s, Subject::Session(_) | Subject::StopSession(_));
     match block {
         Block::Best(subject) if session(subject) && room.tall => 5,
         Block::Best(subject) | Block::Plain(subject) if session(subject) => 2,
@@ -183,7 +183,7 @@ fn draw_result(ui: &mut Ui, area: Rect, subject: &Subject, look: Look, best: boo
         inside = layout::bottom(layout::top(inside, 1).1, 1).0;
     }
     let session = match subject {
-        Subject::Session(key) => library.world.session(*key),
+        Subject::Session(key) | Subject::StopSession(key) => library.world.session(*key),
         _ => None,
     };
     match session {
@@ -219,8 +219,13 @@ fn draw_session(
     best: bool,
 ) {
     let Look { library, room } = look;
-    let goes = find::can_go(session);
-    let label = if goes { "Go to it" } else { "Details" };
+    let stopping = matches!(subject, Subject::StopSession(_));
+    let goes = !stopping && find::can_go(session);
+    let label = match (stopping, goes) {
+        (true, _) => "Stop it…",
+        (false, true) => "Go to it",
+        (false, false) => "Details",
+    };
     let card = area.height == 3;
     let more_action = details(subject, library, room);
     let (rest, more) = layout::right(area, if more_action.is_some() { 13 } else { 0 });
