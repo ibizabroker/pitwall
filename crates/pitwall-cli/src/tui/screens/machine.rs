@@ -1,5 +1,6 @@
 mod memory;
 mod panel;
+mod processor;
 #[cfg(test)]
 mod tests;
 mod trend;
@@ -8,15 +9,17 @@ mod verdict;
 
 use std::cell::RefCell;
 
-use pitwall_core::snapshot::{Host, Os, ProcScope};
+use pitwall_core::snapshot::{Cpu, Host, Memory, Os, ProcScope, System};
 use ratatui::layout::Rect;
 use ratatui::style::Color;
 
 use super::{Demand, World};
 use crate::tui::actions::Action;
 use crate::tui::ui::{Surface, Tone, Ui, layout, text};
-use panel::Panels;
-use verdict::{Verdict, verdict};
+use panel::{Need, Panels};
+use verdict::{Subject, Verdict, verdict};
+
+const HOT_CELSIUS: f32 = 85.0;
 
 #[derive(Default)]
 pub struct State {
@@ -70,25 +73,85 @@ fn headline(ui: &mut Ui, area: Rect, world: &World) -> (Rect, Verdict) {
     (rest, verdict)
 }
 
+fn stack(area: Rect, needs: &[Need]) -> Vec<Rect> {
+    let gaps = u16::try_from(needs.len()).unwrap_or(1).saturating_sub(1);
+    let least: u16 = needs.iter().map(|need| need.least).sum();
+    let mut spare = area.height.saturating_sub(least + gaps);
+    let mut rows: Vec<u16> = needs.iter().map(|need| need.least).collect();
+    while spare > 0 && rows.iter().zip(needs).any(|(rows, need)| *rows < need.most) {
+        for (rows, need) in rows.iter_mut().zip(needs) {
+            if *rows < need.most && spare > 0 {
+                (*rows, spare) = (*rows + 1, spare - 1);
+            }
+        }
+    }
+    let mut rest = area;
+    rows.into_iter()
+        .map(|rows| {
+            let (panel, below) = layout::top(rest, rows);
+            rest = layout::top(below, 1).1;
+            panel
+        })
+        .collect()
+}
+
+enum Panel<'a> {
+    Memory(&'a Memory),
+    Processor(&'a Cpu),
+}
+
+impl Panel<'_> {
+    fn subject(&self) -> Subject {
+        match self {
+            Self::Memory(_) => Subject::Memory,
+            Self::Processor(_) => Subject::Processor,
+        }
+    }
+}
+
+impl Subject {
+    fn panel(self, system: &System) -> Option<Panel<'_>> {
+        match self {
+            Self::Memory => system.memory.as_ref().map(Panel::Memory),
+            Self::Processor => system.cpu.as_ref().map(Panel::Processor),
+        }
+    }
+}
+
 pub fn draw(ui: &mut Ui, area: Rect, state: &State, world: &World) {
+    let system = &world.snapshot.system;
     let (body, Verdict { trouble, tone, .. }) = headline(ui, area, world);
-    let Some(memory) = &world.snapshot.system.memory else {
-        return;
-    };
     let users = users::users(world, &mut state.names.borrow_mut());
     let panels = Panels {
         world,
         users: &users,
     };
-    let need = panels.memory_need(memory, body.width);
-    let body = ui.at_least(body, need.least);
-    let surface = match trouble {
-        true if tone == Tone::Red => Surface::Alarm,
-        true => Surface::Flagged,
-        false => Surface::Card,
+    let mut subjects = vec![Subject::Memory, Subject::Processor];
+    if let Some(trouble) = trouble {
+        subjects.retain(|subject| *subject != trouble);
+        subjects.insert(0, trouble);
+    }
+    let shown: Vec<Panel> = subjects.iter().filter_map(|s| s.panel(system)).collect();
+    let need = |(index, panel): (usize, &Panel)| match panel {
+        Panel::Memory(memory) => panels.memory_need(memory, body.width, index == 0),
+        Panel::Processor(cpu) => panels.processor_need(cpu, body.width, index == 0),
     };
-    let rows = body.height.min(need.most);
-    panels.memory(ui, layout::top(body, rows).0, memory, surface);
+    let needs: Vec<Need> = shown.iter().enumerate().map(need).collect();
+    let gaps = u16::try_from(needs.len()).unwrap_or(1).saturating_sub(1);
+    let least = needs.iter().map(|need| need.least).sum::<u16>() + gaps;
+    let body = ui.at_least(body, least);
+    let placed = stack(body, &needs);
+    for (panel, at) in shown.iter().zip(&placed) {
+        let surface = match trouble == Some(panel.subject()) {
+            true if tone == Tone::Red => Surface::Alarm,
+            true => Surface::Flagged,
+            false => Surface::Card,
+        };
+        match panel {
+            Panel::Memory(memory) => panels.memory(ui, *at, memory, surface),
+            Panel::Processor(cpu) => panels.processor(ui, *at, cpu, surface),
+        }
+    }
 }
 
 pub fn update(_state: &mut State, msg: Msg, _world: &World) -> Option<Action> {

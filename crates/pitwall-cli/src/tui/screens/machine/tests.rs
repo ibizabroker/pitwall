@@ -49,6 +49,10 @@ fn heat(snapshot: &mut Snapshot, degrees: f32) {
     snapshot.system.thermal.as_mut().unwrap().cpu = Some(Celsius(degrees));
 }
 
+fn busy(snapshot: &mut Snapshot, percent: f32) {
+    snapshot.system.cpu.as_mut().unwrap().usage = Percent::new(percent);
+}
+
 fn view(snapshot: &Snapshot, width: u16, height: u16) -> Bench {
     let (mut history, config) = (History::default(), config());
     history.push(snapshot);
@@ -140,6 +144,34 @@ fn many_cores(count: u16) -> Snapshot {
 }
 
 #[test]
+fn the_headline_names_the_most_important_true_problem() {
+    let mut mac = calm();
+    assert_eq!(title(&mac), "Your Mac is running well");
+    busy(&mut mac, 97.0);
+    assert_eq!(title(&mac), "The processor is flat out");
+    heat(&mut mac, 92.0);
+    assert_eq!(title(&mac), "The processor is hot");
+    level(&mut mac, PressureLevel::Warning);
+    assert_eq!(title(&mac), "Memory is getting tight");
+    level(&mut mac, PressureLevel::Critical);
+    assert_eq!(title(&mac), "Memory is almost full");
+}
+
+#[test]
+fn the_panel_of_the_problem_comes_first() {
+    let row = |snapshot: &Snapshot, label: &str| {
+        let lines = view(snapshot, 132, 40).lines();
+        lines
+            .iter()
+            .position(|line| line.starts_with(&format!("  {label}")))
+    };
+    let mut mac = calm();
+    assert!(row(&mac, "Memory") < row(&mac, "Processor"));
+    heat(&mut mac, 92.0);
+    assert!(row(&mac, "Processor") < row(&mac, "Memory"));
+}
+
+#[test]
 fn a_row_opens_the_agents_or_the_processes() {
     let mac = calm();
     let screen = view(&mac, 132, 40);
@@ -154,6 +186,32 @@ fn a_row_opens_the_agents_or_the_processes() {
         line.unwrap().contains("1.5 GB"),
         "the app and its helpers together"
     );
+}
+
+#[test]
+fn what_is_unknown_is_left_out() {
+    let mut mac = calm();
+    let whole = view(&mac, 132, 40).text();
+    assert!(whole.contains("Memory, heat and the processor are all fine."));
+    mac.system.thermal = None;
+    let bare = view(&mac, 132, 40).text();
+    assert!(bare.contains("Memory and the processor are fine."));
+}
+
+#[test]
+fn every_core_is_shown_however_many_there_are() {
+    let screen = view(&many_cores(8), 132, 40).text();
+    assert!(!screen.contains("Fast cores") && screen.contains("100%"));
+    let screen = view(&many_cores(64), 132, 40).text();
+    assert_eq!(screen.matches('▇').count(), 64);
+}
+
+#[test]
+fn nobody_is_blamed_before_all_processes_are_known() {
+    let mut mac = calm();
+    assert!(view(&mac, 132, 40).text().contains("is using the most"));
+    mac.processes.scope = ProcScope::SessionsOnly;
+    assert!(!view(&mac, 132, 40).text().contains("is using the most"));
 }
 
 #[test]
@@ -318,4 +376,27 @@ fn full_memory_is_a_problem_even_when_the_system_does_not_judge_it() {
     memory.pressure = MemoryPressure::Unknown;
     memory.used = Bytes(memory.total.0 / 100 * 99);
     assert_eq!(title(&linux), "Memory is almost full");
+}
+
+#[test]
+fn every_list_is_ranked_by_what_its_panel_is_about() {
+    let mut mac = calm();
+    let mut add = |pid, name, cores, megabytes| {
+        mac.processes
+            .rows
+            .push(process(pid, name, cores, megabytes));
+    };
+    add(9300, "Slack", 0.1, 30_000);
+    add(9301, "Spotify", 9.0, 10);
+    mac.processes.rows.sort_by_key(|row| row.key);
+    let first = |snapshot: &Snapshot, nth: usize| {
+        let lines = view(snapshot, 208, 72).lines();
+        let mut lists = (0..lines.len()).filter(|y| lines[*y].contains("Who is using it"));
+        let row = &lines[lists.nth(nth).unwrap() + 2];
+        row.split_whitespace().next().unwrap().to_string()
+    };
+    assert_eq!(
+        (first(&mac, 0), first(&mac, 1)),
+        ("Slack".into(), "Spotify".into())
+    );
 }
