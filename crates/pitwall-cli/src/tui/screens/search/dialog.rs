@@ -10,7 +10,7 @@ use crate::tui::screens::World;
 use crate::tui::ui::text::{self, width};
 use crate::tui::ui::{Cols, Kind, TextEdit, Tone, Ui, layout};
 
-const EMPTY: &str = "Find an agent or screen";
+const EMPTY: &str = "Find an agent, screen or action";
 
 pub fn draw(ui: &mut Ui, _area: Rect, state: &State, world: &World) {
     let library = state.library(world);
@@ -24,9 +24,10 @@ pub fn draw(ui: &mut Ui, _area: Rect, state: &State, world: &World) {
         airy: most >= 29,
     };
     let best = results.list.first().map(|(_, subject)| subject);
-    let suggested: Vec<Subject> = match results.missed {
-        false => Vec::new(),
-        true => find::screens().collect(),
+    let suggested: Vec<Subject> = match (results.missed, state.stopping) {
+        (false, _) => Vec::new(),
+        (true, true) => vec![Subject::Everything],
+        (true, false) => find::screens().collect(),
     };
     let missing = missing(state, best.is_some());
     let (field_rows, space) = if room.tall { (3, 1) } else { (1, 0) };
@@ -60,7 +61,7 @@ pub fn draw(ui: &mut Ui, _area: Rect, state: &State, world: &World) {
     let body = layout::bottom(body, space).0;
 
     name_targets(ui, &results, &suggested, &library, room);
-    draw_field(ui, field, state, results.list.len());
+    draw_field(ui, field, state, results.total);
     ui.prefer(edit(TextEdit::Focus));
     if state.first_draw() {
         ui.memory.set_scroll(ID, 0);
@@ -80,9 +81,12 @@ pub fn draw(ui: &mut Ui, _area: Rect, state: &State, world: &World) {
 }
 
 fn missing(state: &State, turned_up: bool) -> String {
-    match turned_up {
-        true => "Something with that name just opened. It is below.".into(),
-        false => format!("Nothing here is called “{}”.", state.query.trim()),
+    let query = state.query.trim();
+    match (turned_up, state.stopping) {
+        (true, _) => "Something with that name just opened. It is below.".into(),
+        (false, true) if query.is_empty() => "No session is open now.".into(),
+        (false, true) => format!("No open session is called “{query}”."),
+        (false, false) => format!("Nothing here is called “{query}”."),
     }
 }
 
@@ -109,7 +113,12 @@ fn name_targets(
 fn draw_field(ui: &mut Ui, area: Rect, state: &State, total: usize) {
     let (field, close) = layout::right(area, 9);
     let field = layout::right(field, 1).0;
-    ui.text_field(field, &state.query, EMPTY, edit);
+    let placeholder = if state.stopping {
+        "Which session?"
+    } else {
+        EMPTY
+    };
+    ui.text_field(field, &state.query, placeholder, edit);
     ui.button(close, "Close", Kind::Plain, Action::Back);
     let count = match total {
         1 => "1 match".to_string(),

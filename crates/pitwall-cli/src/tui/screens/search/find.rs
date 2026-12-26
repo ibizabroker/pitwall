@@ -2,16 +2,32 @@ use std::ops::Range;
 
 use pitwall_core::snapshot::{ProcKey, Session};
 
+use crate::config::Setting;
 use crate::tui::actions::{self, Action};
-use crate::tui::screens::{Overlay, View, World, words};
+use crate::tui::screens::{Overlay, View, World, settings, words};
 use crate::tui::ui::text;
+
+const SETTINGS: [Setting; 9] = [
+    Setting::Theme,
+    Setting::Graphics,
+    Setting::Thresholds,
+    Setting::Interval,
+    Setting::IdleExit,
+    Setting::LiveChecks,
+    Setting::ShowAccountEmail,
+    Setting::FullCmd,
+    Setting::Mouse,
+];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Section {
     Waiting,
     Sessions,
+    StopWhich,
     Screens,
     Others,
+    Settings,
+    Actions,
 
     Late,
 }
@@ -21,8 +37,11 @@ impl Section {
         match self {
             Self::Waiting => "Waiting for you",
             Self::Sessions => "Sessions",
+            Self::StopWhich => "Which session do you want to stop?",
             Self::Screens => "Screens",
             Self::Others => "Also open",
+            Self::Settings => "Settings",
+            Self::Actions => "Actions",
 
             Self::Late => "Just opened",
         }
@@ -32,8 +51,14 @@ impl Section {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Subject {
     Session(ProcKey),
+    StopSession(ProcKey),
     Screen(View),
     Page(Overlay),
+    Setting(Setting),
+    StopLeftovers,
+    PickOneToStop,
+    Everything,
+    Quit,
 }
 
 pub struct Row {
@@ -61,6 +86,11 @@ pub struct Library<'w> {
 }
 
 impl Library<'_> {
+    fn leftovers(&self) -> Vec<ProcKey> {
+        let orphans = self.world.snapshot.orphans();
+        orphans.iter().map(|process| process.key).collect()
+    }
+
     pub fn row(&self, subject: &Subject) -> Option<Row> {
         let row = |title: &str, also, does: &str| Row {
             title: title.into(),
@@ -86,6 +116,7 @@ impl Library<'_> {
                 session_row(key, "goes to its terminal")?
             }
             Subject::Session(key) => session_row(key, "opens its details")?,
+            Subject::StopSession(key) => session_row(key, "shows what will stop, then asks")?,
             Subject::Screen(view) => {
                 let also = match view {
                     View::Machine => {
@@ -104,7 +135,48 @@ impl Library<'_> {
                 "preferences options",
                 "Opens the look, alerts and more",
             ),
+            Subject::Setting(setting) => {
+                let also = match setting {
+                    Setting::Theme => "settings theme colours colors paper dark light racing green",
+                    Setting::Graphics => "settings graphics kitty pictures",
+                    Setting::Thresholds => "settings alerts warnings percent",
+                    Setting::Interval => "settings speed battery interval seconds",
+                    Setting::IdleExit => "settings background idle minutes",
+                    Setting::LiveChecks => "settings live checks online network usage",
+                    Setting::ShowAccountEmail => "settings privacy address",
+                    Setting::FullCmd => "settings privacy json arguments passwords",
+                    Setting::Mouse => "settings click scroll select text",
+                };
+                row(settings::title(*setting), also, "Opens Settings")
+            }
+
             Subject::Page(Overlay::Search) => return None,
+            Subject::StopLeftovers => {
+                self.leftovers().first()?;
+                row(
+                    "Stop leftovers…",
+                    "clean up end kill orphans",
+                    "Shows what will stop, then asks",
+                )
+            }
+            Subject::PickOneToStop => {
+                self.live().next()?;
+                row(
+                    "Stop a session…",
+                    "end kill agent",
+                    "Lets you pick one, then asks",
+                )
+            }
+            Subject::Everything => row(
+                "Search everything again",
+                "back",
+                "Goes back to every result",
+            ),
+            Subject::Quit => row(
+                "Quit pitwall",
+                "close exit leave",
+                "Closes it. Your agents keep running.",
+            ),
         })
     }
 
@@ -112,14 +184,25 @@ impl Library<'_> {
         Some(match subject {
             Subject::Session(key) if can_go(self.world.session(*key)?) => Action::Jump(*key),
             Subject::Session(key) => Action::Session(*key),
+            Subject::StopSession(key) => Action::AskStop(vec![*key]),
             Subject::Screen(view) => Action::Go(*view),
             Subject::Page(overlay) => Action::Open(*overlay),
+            Subject::Setting(_) => Action::Open(Overlay::Settings),
+            Subject::StopLeftovers => Action::AskStop(self.leftovers()),
+            Subject::Quit => Action::Quit,
+
+            Subject::PickOneToStop | Subject::Everything => return None,
         })
     }
 
-    pub fn matches(&self) -> Vec<(Section, Subject)> {
+    fn live(&self) -> impl Iterator<Item = &Session> {
+        let sessions = self.world.snapshot.sessions.iter();
+        sessions.filter(|session| actions::is_live(session))
+    }
+
+    pub fn matches(&self, stopping: bool) -> Vec<(Section, Subject)> {
         let mut found: Vec<(u8, Section, Subject)> = self
-            .shelves()
+            .shelves(stopping)
             .into_iter()
             .filter_map(|(section, subject)| {
                 Some((rank(&self.row(&subject)?, &self.terms)?, section, subject))
@@ -136,14 +219,21 @@ impl Library<'_> {
         order.sort();
         order.dedup();
         let group = |section| found.iter().filter(move |(_, s, _)| *s == section);
+        let back =
+            (stopping && !found.is_empty()).then_some((Section::StopWhich, Subject::Everything));
         order
             .into_iter()
             .flat_map(|(_, section)| group(section))
             .map(|(_, section, subject)| (*section, subject.clone()))
+            .chain(back)
             .collect()
     }
 
-    fn shelves(&self) -> Vec<(Section, Subject)> {
+    fn shelves(&self, stopping: bool) -> Vec<(Section, Subject)> {
+        if stopping {
+            let live = self.live().map(|s| Subject::StopSession(s.agent));
+            return live.map(|subject| (Section::StopWhich, subject)).collect();
+        }
         let waiting: Vec<ProcKey> = self
             .world
             .snapshot
@@ -152,6 +242,14 @@ impl Library<'_> {
             .map(|s| s.agent)
             .collect();
         let screens = screens().map(|subject| (Section::Screens, subject));
+        let settings = SETTINGS.iter().filter(|_| !self.terms.is_empty());
+        let settings = settings.map(|setting| (Section::Settings, Subject::Setting(*setting)));
+        let actions = [
+            Subject::StopLeftovers,
+            Subject::PickOneToStop,
+            Subject::Quit,
+        ];
+        let actions = actions.map(|subject| (Section::Actions, subject));
         let others = self.world.snapshot.sessions.iter().map(|s| s.agent);
         let others = others.filter(|key| !waiting.contains(key));
         let headings = if self.terms.is_empty() {
@@ -164,13 +262,18 @@ impl Library<'_> {
         sessions
             .chain(others.map(named(headings.1)))
             .chain(screens)
+            .chain(settings)
+            .chain(actions)
             .collect()
     }
 
-    pub fn new_sessions(&self, seen: &[(Section, Subject)]) -> Vec<Subject> {
-        let sessions = self.shelves().into_iter().map(|(_, subject)| subject);
+    pub fn new_sessions(&self, seen: &[(Section, Subject)], stopping: bool) -> Vec<Subject> {
+        let sessions = self
+            .shelves(stopping)
+            .into_iter()
+            .map(|(_, subject)| subject);
         sessions
-            .filter(|subject| matches!(subject, Subject::Session(_)))
+            .filter(|s| matches!(s, Subject::Session(_) | Subject::StopSession(_)))
             .filter(|subject| !seen.iter().any(|(_, s)| s == subject))
             .filter(|subject| {
                 let row = self.row(subject);

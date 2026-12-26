@@ -6,7 +6,8 @@ use pitwall_core::snapshot::{Harness, ProcKey, ProcScope};
 use super::{Msg, State, draw, update};
 use crate::tui::actions::Action;
 use crate::tui::screens::testing::{sweep_dialog, with_world};
-use crate::tui::screens::{View, World};
+use crate::tui::screens::words::session_name;
+use crate::tui::screens::{Overlay, View, World};
 use crate::tui::ui::testing::Bench;
 use crate::tui::ui::{Size, TextEdit};
 
@@ -93,6 +94,13 @@ impl Desk {
             .unwrap()
             .agent
     }
+
+    fn rename(&mut self, from: &str, to: &str) {
+        let rows = self.snapshot.processes.rows.iter_mut();
+        rows.filter(|p| p.exe == from)
+            .for_each(|p| p.exe = to.into());
+        self.snapshot.seq += 1;
+    }
 }
 
 #[test]
@@ -140,10 +148,10 @@ fn a_match_at_the_start_of_a_word_comes_before_one_inside_a_word() {
         "words in any order"
     );
     let mut desk = Desk::open(|_| {});
-    let hidden = desk.typed("battery").enter();
+    let hidden = desk.typed("theme").enter();
     assert_eq!(
         hidden,
-        Some(Action::Go(View::Machine)),
+        Some(Action::Open(Overlay::Settings)),
         "another word for it"
     );
 }
@@ -164,6 +172,26 @@ fn a_click_does_what_the_row_says() {
     assert_eq!(desk.click("Go to it"), Some(Action::Jump(codex)));
     assert_eq!(desk.click("Details"), Some(Action::Session(codex)));
     assert_eq!(desk.click("Close"), Some(Action::Back));
+}
+
+#[test]
+fn stopping_only_ever_asks() {
+    let mut desk = Desk::open(|_| {});
+    desk.typed("stop");
+    let left = desk.snapshot.orphans()[0].key;
+    assert_eq!(
+        desk.click("Stop leftovers"),
+        Some(Action::AskStop(vec![left]))
+    );
+    assert_eq!(
+        desk.click("Stop a session"),
+        None,
+        "it asks which one first"
+    );
+    desk.typed("infra");
+    let infra = desk.snapshot.sessions[1].agent;
+    assert_eq!(desk.enter(), Some(Action::AskStop(vec![infra])));
+    assert_eq!(desk.click("Stop it…"), Some(Action::AskStop(vec![infra])));
 }
 
 #[test]
@@ -208,9 +236,41 @@ fn every_row_is_in_reach_of_the_keys_when_only_a_few_fit() {
 }
 
 #[test]
+fn picking_a_session_to_stop_counts_and_offers_only_sessions() {
+    let mut desk = Desk::open(|_| {});
+    desk.click("Stop a session");
+    desk.typed("infra").find("1 match");
+    let infra = desk.snapshot.sessions[1].agent;
+    assert_eq!(desk.enter(), Some(Action::AskStop(vec![infra])));
+    desk.typed("zz")
+        .find("No open session is called “infrazz”.");
+    desk.click("Search everything again");
+    desk.find("Screens");
+    desk.click("Stop a session");
+    desk.send(Msg::Query(TextEdit::Backspace));
+    desk.find("Screens");
+}
+
+#[test]
 fn a_name_matches_itself_in_other_alphabets() {
     for name in ["İstanbul", "ΟΔΟΣ", "日本語"] {
         let term = &super::find::terms(name)[0];
         assert!(super::find::place(name, term).is_some(), "{name}");
+    }
+}
+
+#[test]
+fn a_setting_is_found_by_what_people_call_it() {
+    for (typed, title) in [
+        ("dark", "Look"),
+        ("emails", "Account emails in exported data"),
+    ] {
+        let mut desk = Desk::open(|_| {});
+        desk.typed(typed).find(title);
+        assert_eq!(
+            desk.enter(),
+            Some(Action::Open(Overlay::Settings)),
+            "{typed}"
+        );
     }
 }
