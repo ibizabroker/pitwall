@@ -132,6 +132,7 @@ fn start(focused: Duration) -> (EngineHandle, Runs) {
         &DaemonSettings::default(),
         host(),
         vec![Box::new(collector)],
+        None,
     );
     (handle, runs)
 }
@@ -195,7 +196,7 @@ fn collectors_know_when_a_viewer_waits_for_the_first_snapshot() {
     let noted = Arc::default();
     let collector = NotesPriming(Arc::clone(&noted), false);
     let settings = DaemonSettings::default();
-    let engine = Engine::start_with(&settings, host(), vec![Box::new(collector)]);
+    let engine = Engine::start_with(&settings, host(), vec![Box::new(collector)], None);
     engine.set_demand(demand(Attention::Focused));
     wait_until(|| noted.lock().unwrap().last() == Some(&false));
     engine.shutdown();
@@ -232,6 +233,7 @@ fn the_first_publish_has_the_rate_of_a_collector_that_ran_after_a_slow_one() {
         &DaemonSettings::default(),
         host(),
         vec![Box::new(Slow), Box::new(rate)],
+        None,
     );
     engine.set_demand(demand(Attention::Focused));
 
@@ -251,6 +253,7 @@ fn an_unsupported_collector_runs_once_and_the_engine_still_publishes() {
         vec![Box::new(Missing {
             runs: Arc::clone(&runs),
         })],
+        None,
     );
     engine.set_demand(demand(Attention::Focused));
 
@@ -266,7 +269,7 @@ fn an_unsupported_collector_runs_once_and_the_engine_still_publishes() {
 
 #[test]
 fn the_snapshot_reports_what_pitwall_itself_costs() {
-    let engine = Engine::start_with(&DaemonSettings::default(), host(), Vec::new());
+    let engine = Engine::start_with(&DaemonSettings::default(), host(), Vec::new(), None);
     engine.set_clients(3);
     engine.set_demand(demand(Attention::Polled));
     let snapshot = engine
@@ -286,7 +289,7 @@ fn the_snapshot_reports_what_pitwall_itself_costs() {
 #[cfg(target_os = "macos")]
 #[test]
 fn pitwalls_own_memory_is_what_the_footprint_tool_says() {
-    let engine = Engine::start_with(&DaemonSettings::default(), host(), Vec::new());
+    let engine = Engine::start_with(&DaemonSettings::default(), host(), Vec::new(), None);
     engine.set_demand(demand(Attention::Polled));
     let daemon = engine
         .wait_newer(0, ProcScope::SessionsOnly, WAIT)

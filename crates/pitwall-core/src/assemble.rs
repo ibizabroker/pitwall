@@ -6,14 +6,14 @@ use crate::alerts;
 use crate::collector::{
     AccountInfo, Listener, Partial, ProcessSample, TranscriptClaim, TranscriptState,
 };
-use crate::history;
+use crate::history::{self, Past};
 use crate::join;
 use crate::limits::{self, ReadingHistory};
 use crate::prices::Prices;
 use crate::settings::DaemonSettings;
 use crate::snapshot::{
     Account, AccountId, Event, Harness, Host, LiveCheckState, ProcKey, ProcScope, ProcessTable,
-    SCHEMA, SelfCost, Session, Snapshot, System, Threshold,
+    SCHEMA, SelfCost, Session, Snapshot, System, Threshold, UsageWindow,
 };
 use crate::units::UnixMillis;
 
@@ -44,6 +44,7 @@ pub struct Assembler {
     events: Arc<Vec<Event>>,
     event_seq: u64,
     last: Option<Arc<Snapshot>>,
+    from_past: Vec<(AccountId, UsageWindow)>,
 }
 
 impl Assembler {
@@ -73,12 +74,28 @@ impl Assembler {
             events: Arc::default(),
             event_seq: 0,
             last: None,
+            from_past: Vec::new(),
         }
     }
 
     pub fn configure(&mut self, settings: &DaemonSettings) {
         self.thresholds.clone_from(&settings.thresholds);
         self.config_hash = settings.config_hash();
+    }
+
+    pub fn restore(&mut self, past: Past) {
+        self.event_seq = past.events.last().map_or(0, |event| event.seq);
+        self.events = Arc::new(past.events);
+        self.from_past = past.readings.as_last_read();
+        self.history = past.readings;
+    }
+
+    pub fn events(&self) -> &[Event] {
+        &self.events
+    }
+
+    pub fn readings(&self) -> &ReadingHistory {
+        &self.history
     }
 
     pub fn apply(&mut self, partial: Partial) {
@@ -163,15 +180,15 @@ impl Assembler {
         self.seq += 1;
         self.run_joins(wall);
         let mut next = self.snapshot(wall, cost);
-        if let Some(prev) = &self.last {
-            let kinds = alerts::detect(prev, &next, &self.thresholds);
+        if let Some(prev) = self.previous(&next) {
+            let kinds = alerts::detect(&prev, &next, &self.thresholds);
             if !kinds.is_empty() {
                 let events = Arc::make_mut(&mut self.events);
                 for kind in kinds {
                     self.event_seq = wall.0.max(self.event_seq + 1);
                     events.push(Event {
                         seq: self.event_seq,
-                        at: alerts::occurred_at(&kind, prev, &next, wall),
+                        at: alerts::occurred_at(&kind, &prev, &next, wall),
                         kind,
                     });
                 }
@@ -185,6 +202,41 @@ impl Assembler {
         let next = Arc::new(next);
         self.last = Some(Arc::clone(&next));
         self.published(next)
+    }
+
+    fn previous(&mut self, next: &Snapshot) -> Option<Arc<Snapshot>> {
+        let seen_now = |(id, past): &mut (AccountId, UsageWindow)| {
+            next.usage.iter().any(|account| {
+                account.id == *id
+                    && account
+                        .windows
+                        .iter()
+                        .any(|window| window.kind == past.kind)
+            })
+        };
+        let returned: Vec<(AccountId, UsageWindow)> =
+            self.from_past.extract_if(.., seen_now).collect();
+        if returned.is_empty() {
+            return self.last.clone();
+        }
+        let mut prev = match &self.last {
+            Some(last) => (**last).clone(),
+            None => Snapshot {
+                usage: Arc::default(),
+                ..next.clone()
+            },
+        };
+        let mut usage: Vec<Account> = next.usage.to_vec();
+        for account in &mut usage {
+            let before = prev.usage.iter().find(|before| before.id == account.id);
+            account.windows = before.map_or_else(Vec::new, |before| before.windows.clone());
+            let past = returned.iter().filter(|(id, _)| *id == account.id);
+            account
+                .windows
+                .extend(past.map(|(_, window)| window.clone()));
+        }
+        prev.usage = Arc::new(usage);
+        Some(Arc::new(prev))
     }
 
     pub fn unpublished(&self, wall: UnixMillis, cost: SelfCost) -> Published {
