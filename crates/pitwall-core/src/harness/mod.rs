@@ -1,10 +1,14 @@
 pub(crate) mod split;
 
 use std::fs::{self, File, Metadata, OpenOptions};
-use std::io::{self, Read};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::hash::{DefaultHasher, Hasher};
+use std::io::{self, Read, Seek, SeekFrom};
+use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::UNIX_EPOCH;
+
+use memchr::memchr;
 
 use crate::collector::AllowedEnv;
 use crate::snapshot::Harness;
@@ -196,4 +200,150 @@ fn too_large(cap: u64) -> io::Error {
         io::ErrorKind::FileTooLarge,
         format!("larger than {cap} bytes"),
     )
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Place {
+    offset: u64,
+    hash: u64,
+}
+
+impl Place {
+    const HASHED: u64 = 4 << 10;
+
+    fn at(file: &File, offset: u64) -> io::Result<Self> {
+        let start = offset.saturating_sub(Self::HASHED);
+        let mut bytes = vec![0; (offset - start) as usize];
+        file.read_exact_at(&mut bytes, start)?;
+        let mut hasher = DefaultHasher::new();
+        hasher.write(&bytes);
+        Ok(Self {
+            offset,
+            hash: hasher.finish(),
+        })
+    }
+
+    pub fn is_in(&self, path: &Path) -> bool {
+        open_regular(path)
+            .and_then(|(file, _)| Self::at(&file, self.offset))
+            .is_ok_and(|place| place == *self)
+    }
+}
+
+pub struct JsonlTail {
+    path: Arc<Path>,
+    offset: u64,
+    place: Option<Place>,
+    file: Option<(u64, u64)>,
+    len: u64,
+    skipping: bool,
+    capped: bool,
+}
+
+impl JsonlTail {
+    pub const MAX_READ: u64 = 16 << 20;
+    const CHUNK: u64 = 256 << 10;
+
+    pub fn new(path: impl Into<Arc<Path>>) -> Self {
+        Self {
+            path: path.into(),
+            offset: 0,
+            place: None,
+            file: None,
+            len: 0,
+            skipping: false,
+            capped: false,
+        }
+    }
+
+    pub fn offset(&self) -> u64 {
+        self.offset
+    }
+
+    pub fn still_fits(&self) -> bool {
+        self.place.is_none_or(|place| place.is_in(&self.path))
+    }
+
+    pub fn behind(&self) -> bool {
+        self.len > self.offset
+    }
+
+    pub fn capped(&self) -> bool {
+        self.capped
+    }
+
+    pub fn read_lines(
+        &mut self,
+        buf: &mut Vec<u8>,
+        mut on_line: impl FnMut(&str),
+    ) -> io::Result<usize> {
+        let (mut file, meta) = open_regular(&self.path)?;
+        let id = (meta.dev(), meta.ino());
+        if self.file.is_some_and(|known| known != id) || meta.len() < self.offset {
+            self.offset = 0;
+            self.place = None;
+            self.skipping = false;
+        }
+        self.file = Some(id);
+        self.len = meta.len();
+        self.capped = self.len - self.offset > Self::MAX_READ;
+
+        file.seek(SeekFrom::Start(self.offset))?;
+        let mut left = (self.len - self.offset).min(Self::MAX_READ);
+        let mut lines = 0;
+        let mut scanned = 0;
+        buf.clear();
+        while left > 0 {
+            let want = left.min(Self::CHUNK);
+            if buf.capacity() - buf.len() < want as usize {
+                let needed = if buf.is_empty() { want } else { Self::MAX_READ };
+                buf.reserve_exact(needed as usize - buf.len());
+            }
+            let got = (&mut file).take(want).read_to_end(buf)? as u64;
+            if got == 0 {
+                break;
+            }
+            left -= got;
+            let mut start = 0;
+            if self.skipping {
+                let Some(end) = memchr(b'\n', buf) else {
+                    self.offset += buf.len() as u64;
+                    buf.clear();
+                    continue;
+                };
+                start = end + 1;
+                scanned = start;
+                self.skipping = false;
+            }
+            while let Some(len) = memchr(b'\n', &buf[scanned..]) {
+                let end = scanned + len;
+                let line = &buf[start..end];
+                let line = line.strip_suffix(b"\r").unwrap_or(line);
+                if !line.is_empty() {
+                    match std::str::from_utf8(line) {
+                        Ok(line) => on_line(line),
+                        Err(_) => on_line(&String::from_utf8_lossy(line)),
+                    }
+                    lines += 1;
+                }
+                start = end + 1;
+                scanned = start;
+            }
+            self.offset += start as u64;
+            buf.drain(..start);
+            scanned = buf.len();
+        }
+        if buf.len() as u64 == Self::MAX_READ {
+            self.skipping = true;
+            self.offset += Self::MAX_READ;
+        }
+        buf.clear();
+        if !self.capped {
+            buf.shrink_to(Self::CHUNK as usize);
+        }
+        if self.place.is_none_or(|place| place.offset != self.offset) {
+            self.place = Some(Place::at(&file, self.offset)?);
+        }
+        Ok(lines)
+    }
 }
