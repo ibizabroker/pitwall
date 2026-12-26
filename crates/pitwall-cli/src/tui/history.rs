@@ -1,8 +1,10 @@
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 
 use pitwall_core::Snapshot;
-use pitwall_core::snapshot::Power;
+use pitwall_core::snapshot::{Power, ProcKey};
 use pitwall_core::units::{Percent, UnixMillis};
+
+use super::screens;
 
 const REACH_MS: u64 = 5 * 60_000;
 const GAP: u64 = 6;
@@ -83,6 +85,12 @@ impl Series {
     }
 }
 
+#[derive(Default)]
+pub struct SessionHistory {
+    pub cpu: Series,
+    pub memory: Series,
+}
+
 pub fn watts_drawn(power: &Power) -> Option<f32> {
     let parts = [power.cpu, power.gpu, power.ane, power.ram];
     let parts = parts.into_iter().flatten().map(|watts| watts.0);
@@ -97,6 +105,7 @@ pub struct History {
     pub heat: Series,
     pub memory: Series,
     pub graphics: Series,
+    pub sessions: BTreeMap<ProcKey, SessionHistory>,
 }
 
 impl History {
@@ -122,11 +131,28 @@ impl History {
         if let Some(gpu) = system.gpus.first() {
             self.graphics.push(gpu.at, gpu.usage.get());
         }
+        self.push_sessions(snapshot);
+    }
+
+    fn push_sessions(&mut self, snapshot: &Snapshot) {
+        self.sessions
+            .retain(|agent, _| snapshot.sessions.iter().any(|s| s.agent == *agent));
+        let Some(at) = snapshot.processes.at else {
+            return;
+        };
+        for session in snapshot.sessions.iter() {
+            let (cpu, memory) = screens::load(snapshot, session);
+            let past = self.sessions.entry(session.agent).or_default();
+            past.cpu.push(at, cpu.0);
+            past.memory.push(at, memory.0 as f32);
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use super::*;
     use crate::tui::screens::testing::fixture;
 
@@ -185,10 +211,17 @@ mod tests {
     }
 
     #[test]
-    fn a_snapshot_adds_its_heat_and_graphics() {
+    fn a_session_is_remembered_until_it_is_gone() {
+        let mut snapshot = fixture();
+        let agent = snapshot.sessions[0].agent;
         let mut history = History::default();
-        history.push(&fixture());
+        history.push(&snapshot);
+        let past = &history.sessions[&agent];
+        assert_eq!(values(&past.cpu), [0.875], "the agent and what it started");
         assert_eq!(values(&history.heat), [61.5]);
         assert_eq!(values(&history.graphics), [18.5]);
+        Arc::make_mut(&mut snapshot.sessions).remove(0);
+        history.push(&snapshot);
+        assert!(!history.sessions.contains_key(&agent));
     }
 }

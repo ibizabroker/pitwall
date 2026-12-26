@@ -3,7 +3,7 @@ use pitwall_core::snapshot::Session;
 use ratatui::layout::Rect;
 
 use super::started::Started;
-use super::{State, cost, kit, top, web};
+use super::{State, about, charts, cost, kit, top, web};
 use crate::tui::actions::{self, Action, StopPlan, Target};
 use crate::tui::screens::{World, words};
 use crate::tui::ui::{Fill, Kind, Surface, Tone, Ui, layout};
@@ -88,20 +88,37 @@ impl Page<'_, '_> {
         if done > 0 {
             draw_done(ui, take(&mut area, done), self.session, self.world);
         }
+        if pair {
+            self.draw_charts(ui, area);
+        }
     }
 
     fn draw_columns(&self, ui: &mut Ui, area: Rect) {
         let done = self.done_rows(area);
         let web = web::height(self.session);
-        let side = (area.width * 38 / 128).min(46);
+        let three = area.width >= 166;
+        let side = if three { 46 } else { area.width * 38 / 128 };
         let cost = cost::height(self.session, side);
         let left = self.started.height(14, 0, self.world) + 1 + done;
         let right = web.min(11) + 1 + cost;
         let area = ui.at_least(area, self.head_rows(area) + left.max(right));
         let area = self.draw_head(ui, area);
-        let room = area.height.saturating_sub(done + 1);
+
+        let charts = if ui.size.tall {
+            charts::MIN_ROWS + 1
+        } else {
+            0
+        };
+        let room = area.height.saturating_sub(done + 1 + charts);
         let (rest, mut right) = layout::right(area, side);
         let mut left = layout::right(rest, 2).0;
+        let mut third = None;
+        if three {
+            let (rest, column) = layout::right(left, side);
+            left = layout::right(rest, 2).0;
+            third = Some(right);
+            right = column;
+        }
         let list = self.started.height(room, left.width, self.world);
         self.started.draw(ui, take(&mut left, list), self.world);
         if done > 0 {
@@ -111,6 +128,30 @@ impl Page<'_, '_> {
         let web = take(&mut right, web);
         web::draw(ui, web, self.session, self.state, self.world);
         cost::draw(ui, take(&mut right, cost), self.session);
+        let column = third.as_mut().unwrap_or(&mut right);
+        self.draw_extras(ui, column);
+        let free = left.y.max(right.y).max(third.map_or(0, |column| column.y));
+        let (_, spare) = layout::top(area, free - area.y);
+        self.draw_charts(ui, spare);
+    }
+
+    fn draw_charts(&self, ui: &mut Ui, spare: Rect) {
+        if spare.height >= charts::MIN_ROWS {
+            let area = layout::top(spare, charts::MAX_ROWS).0;
+            charts::draw(ui, area, self.session, self.world);
+        }
+    }
+
+    fn draw_extras(&self, ui: &mut Ui, area: &mut Rect) {
+        let about = about::height(self.session, self.world);
+        if area.height < about {
+            return;
+        }
+        about::draw(ui, take(area, about), self.session, self.world);
+        let events = about::events_height(self.session, self.world);
+        if events > 0 && area.height >= events {
+            about::draw_events(ui, take(area, events), self.session, self.world);
+        }
     }
 }
 

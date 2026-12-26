@@ -1,6 +1,6 @@
 use pitwall_core::Snapshot;
 use pitwall_core::snapshot::{Cost, CostBasis, Os, Port, Process, Session, TokenTotals};
-use pitwall_core::units::{Bytes, Cores, Pid, Usd};
+use pitwall_core::units::{Bytes, Cores, Pid, UnixMillis, Usd};
 
 use super::*;
 use crate::tui::History;
@@ -385,6 +385,22 @@ fn a_cost_is_never_final_while_the_transcript_is_being_read() {
     rig.session().reading_transcript = false;
     let screen = rig.screen();
     assert!(screen.contains("Estimate $0.00"), "{screen}");
+}
+
+#[test]
+fn the_charts_say_the_most_it_used() {
+    let mut rig = Rig::open("shop");
+    let agent = rig.state.agent.unwrap();
+    let past = rig.history.sessions.entry(agent).or_default();
+    for (second, cores) in [(0, 0.7), (1, 2.8), (2, 1.4)] {
+        past.cpu.push(UnixMillis(second * 1000), cores);
+        past.memory.push(UnixMillis(second * 1000), 1e9);
+    }
+    let screen = rig.screen();
+    assert!(row(&screen, "2 seconds ago").contains("now"));
+    assert!(row(&screen, "1.0 GB ").contains("20%"), "{screen}");
+    let most = "The most was 20% in the last 2 seconds.";
+    assert!(screen.contains(most), "{screen}");
 }
 
 #[test]
