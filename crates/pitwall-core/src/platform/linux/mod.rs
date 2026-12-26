@@ -3,6 +3,7 @@ pub mod cpu;
 mod kept;
 pub mod memory;
 pub mod net;
+pub mod sensors;
 
 use crate::collector::Collector;
 use crate::settings::DaemonSettings;
@@ -13,5 +14,6 @@ pub fn collectors(settings: &DaemonSettings) -> Vec<Box<dyn Collector>> {
         Box::new(memory::MemoryCollector::new(settings)),
         Box::new(net::NetCollector::new(settings)),
         Box::new(battery::BatteryCollector::new(settings)),
+        Box::new(sensors::SensorsCollector::new(settings)),
     ]
 }

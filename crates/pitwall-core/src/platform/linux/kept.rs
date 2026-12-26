@@ -38,4 +38,8 @@ impl KeptFile {
         std::str::from_utf8(&self.buf[..filled])
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
     }
+
+    pub(super) fn read_number<T: std::str::FromStr>(&mut self) -> Option<T> {
+        self.read().ok()?.trim().parse().ok()
+    }
 }
