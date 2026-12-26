@@ -3,8 +3,8 @@ use std::path::PathBuf;
 use pitwall_core::collector::{AccountInfo, ReadingUpdate};
 use pitwall_core::limits::{ReadingHistory, build_accounts};
 use pitwall_core::snapshot::{
-    AccountId, ExtraUsage, Harness, LiveCheckState, Reading, ReadingSource, ResetTime, WindowKind,
-    WindowState,
+    AccountId, ExtraUsage, ForecastOutcome, Harness, LiveCheckState, Reading, ReadingSource,
+    ResetTime, WindowKind, WindowState,
 };
 use pitwall_core::units::{Percent, UnixMillis, Usd};
 
@@ -59,9 +59,17 @@ fn state(readings: &[Reading], wall: i64) -> Option<WindowState> {
     Some(window.state.clone())
 }
 
-fn known(state: Option<WindowState>) -> Reading {
+fn known(state: Option<WindowState>) -> (Reading, Option<f32>, Option<(f32, ForecastOutcome)>) {
     match state {
-        Some(WindowState::Known { reading, .. }) => reading,
+        Some(WindowState::Known {
+            reading,
+            pace,
+            forecast,
+        }) => (
+            reading,
+            pace.map(|pace| pace.elapsed.get()),
+            forecast.map(|forecast| (forecast.burn_per_hour, forecast.outcome)),
+        ),
         other => panic!("expected a known window, got {other:?}"),
     }
 }
@@ -107,7 +115,7 @@ fn a_passed_reset_renews_the_window_instead_of_showing_zero() {
             other => panic!("{name}: expected renewed, got {other:?}"),
         }
     }
-    let reading = known(state(&[cache(30.0, 0)], 299));
+    let (reading, _, _) = known(state(&[cache(30.0, 0)], 299));
     assert_eq!(reading.used.get(), 30.0);
 }
 
@@ -137,9 +145,29 @@ fn the_newest_reading_wins_and_a_live_check_wins_a_tie() {
         ),
     ];
     for (name, readings, used) in cases {
-        let reading = known(state(&readings, 10));
+        let (reading, _, _) = known(state(&readings, 10));
         assert_eq!(reading.used.get(), used, "{name}");
     }
+}
+
+#[test]
+fn pace_is_the_elapsed_share_of_the_window() {
+    let readings = [reading(
+        10.0,
+        -120,
+        reported(180),
+        ReadingSource::ClaudeConfigCache,
+    )];
+    for (wall, elapsed) in [(-120, 0.0), (0, 40.0), (30, 50.0), (179, 99.666_67)] {
+        let (_, pace, _) = known(state(&readings, wall));
+        let pace = pace.expect("a reset time and a length give a pace");
+        assert!(
+            (pace - elapsed).abs() < 0.01,
+            "at {wall}: {pace} != {elapsed}"
+        );
+    }
+    let (_, pace, _) = known(state(&[cache(10.0, 0)], 1));
+    assert_eq!(pace, None, "no reset time, no pace");
 }
 
 #[test]
@@ -178,8 +206,80 @@ fn a_reset_time_is_carried_or_inferred_when_the_newest_reading_lacks_one() {
         ),
     ];
     for (name, readings, reset) in cases {
-        let reading = known(state(&readings, 20));
+        let (reading, _, _) = known(state(&readings, 20));
         assert_eq!(reading.resets_at, reset, "{name}");
+    }
+}
+
+#[test]
+fn the_forecast_uses_the_burn_of_the_last_thirty_minutes() {
+    let runs_out = |minute| ForecastOutcome::RunsOutAt { at: at(minute) };
+    let lasts = ForecastOutcome::LastsUntilReset;
+    let with_reset = |used, minute, reset| {
+        reading(
+            used,
+            minute,
+            reported(reset),
+            ReadingSource::ClaudeConfigCache,
+        )
+    };
+    let cases = [
+        (
+            "runs out before the reset",
+            vec![with_reset(40.0, 0, 200), cache(50.0, 30)],
+            Some((20.0, runs_out(180))),
+        ),
+        (
+            "lasts until the reset",
+            vec![with_reset(40.0, 0, 170), cache(50.0, 30)],
+            Some((20.0, lasts.clone())),
+        ),
+        (
+            "no reset known",
+            vec![cache(40.0, 0), cache(50.0, 30)],
+            Some((20.0, runs_out(180))),
+        ),
+        (
+            "older readings are ignored",
+            vec![cache(0.0, -60), cache(40.0, 0), cache(50.0, 30)],
+            Some((20.0, runs_out(180))),
+        ),
+        (
+            "only readings after a renewal count",
+            vec![cache(90.0, 0), cache(0.0, 10), cache(10.0, 30)],
+            Some((30.0, runs_out(210))),
+        ),
+        (
+            "flat use lasts",
+            vec![cache(40.0, 0), cache(40.0, 30)],
+            Some((0.0, lasts.clone())),
+        ),
+        (
+            "a fall within rounding is no negative burn",
+            vec![cache(40.0, 0), cache(39.5, 30)],
+            Some((0.0, lasts)),
+        ),
+        (
+            "already at the limit",
+            vec![cache(90.0, 0), cache(100.0, 30)],
+            Some((20.0, runs_out(30))),
+        ),
+        (
+            "too short a span",
+            vec![cache(40.0, 27), cache(50.0, 30)],
+            None,
+        ),
+        ("a single reading", vec![cache(40.0, 30)], None),
+    ];
+    for (name, readings, expected) in cases {
+        let (_, _, forecast) = known(state(&readings, 30));
+        match (forecast, expected) {
+            (Some((burn, outcome)), Some((want_burn, want_outcome))) => {
+                assert!((burn - want_burn).abs() < 0.001, "{name}: burn {burn}");
+                assert_eq!(outcome, want_outcome, "{name}");
+            }
+            (forecast, expected) => assert_eq!(forecast, expected, "{name}"),
+        }
     }
 }
 
@@ -275,4 +375,97 @@ fn extra_usage_from_the_live_check_shows_until_it_stops_reporting_it() {
     });
     let accounts = build_accounts(&[], &history, &[], at(3));
     assert_eq!(accounts[0].extra, None);
+}
+
+fn points(readings: &[Reading], wall: i64) -> Vec<(UnixMillis, f32)> {
+    let accounts = build_accounts(&[], &history(readings), &[], at(wall));
+    let history = &accounts[0].windows[0].history;
+    history
+        .iter()
+        .map(|point| (point.at, point.used.get()))
+        .collect()
+}
+
+#[test]
+fn the_history_holds_the_readings_of_the_current_period_only() {
+    let at_reset = |used, minute, reset| {
+        let source = ReadingSource::ClaudeConfigCache;
+        reading(used, minute, reported(reset), source)
+    };
+    let before = [at_reset(20.0, 10, 200), at_reset(70.0, 100, 200)];
+    assert_eq!(points(&before, 150), [(at(10), 20.0), (at(100), 70.0)]);
+    assert_eq!(points(&before, 201), [], "the window has renewed");
+
+    let after = [&before[..], &[at_reset(5.0, 260, 500)]].concat();
+    assert_eq!(points(&after, 270), [(at(260), 5.0)]);
+
+    let no_reset = [cache(30.0, 0), cache(40.0, 301)];
+    assert_eq!(
+        points(&no_reset, 302),
+        [(at(301), 40.0)],
+        "older than one window"
+    );
+}
+
+#[test]
+fn the_history_is_thinned_without_moving_or_inventing_points() {
+    let minutes = |until: i64| -> Vec<Reading> {
+        (0..until)
+            .flat_map(|minute| {
+                let live = ReadingSource::ClaudeLiveCheck;
+                let used = minute as f32 / 4.0;
+                let mut second = reading(used, minute, reported(299), live);
+                second.observed_at.0 += 30_000;
+                [reading(used, minute, reported(299), live), second]
+            })
+            .collect()
+    };
+    let all = minutes(299);
+    let drawn = points(&all, 298);
+    assert!((150..=200).contains(&drawn.len()), "{}", drawn.len());
+    assert!(drawn.iter().all(|(at, used)| {
+        all.iter()
+            .any(|reading| reading.observed_at == *at && reading.used.get() == *used)
+    }));
+    assert_eq!(drawn.last().unwrap().0, UnixMillis(at(298).0));
+
+    let earlier = points(&minutes(100), 100);
+    let settled = earlier.len() - 1;
+    assert_eq!(earlier[..settled], drawn[..settled]);
+}
+
+#[test]
+fn a_busy_week_keeps_the_start_of_its_history() {
+    let codex = |minute: i64| {
+        let used = minute as f32 / 200.0;
+        reading(
+            used,
+            minute,
+            reported(7 * 1440),
+            ReadingSource::CodexSessionLog,
+        )
+    };
+    let mut history = ReadingHistory::default();
+    for minute in 0..7000 {
+        history.push(ReadingUpdate {
+            account: claude("/home/u/.codex"),
+            window: WindowKind::CodexSecondary,
+            length_s: Some(7 * 24 * 3600),
+            reading: codex(minute),
+            extra: None,
+        });
+    }
+    let accounts = build_accounts(&[], &history, &[], at(7000));
+    let points = &accounts[0].windows[0].history;
+    assert!(points[0].at <= at(60), "starts at {:?}", points[0].at);
+    assert!((130..=150).contains(&points.len()), "{}", points.len());
+}
+
+#[test]
+fn the_history_ends_with_the_reading_shown() {
+    let live = reading(42.6, 10, None, ReadingSource::ClaudeLiveCheck);
+    assert_eq!(points(&[live, cache(42.0, 10)], 11), [(at(10), 42.6)]);
+
+    let ahead = reading(1.0, 0, reported(301), ReadingSource::ClaudeLiveCheck);
+    assert_eq!(points(&[ahead], 1), [(at(0), 1.0)]);
 }

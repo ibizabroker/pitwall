@@ -2,14 +2,17 @@ use std::collections::{HashMap, HashSet};
 
 use crate::collector::{AccountInfo, ReadingUpdate};
 use crate::snapshot::{
-    Account, AccountId, ExtraUsage, LiveCheckState, Reading, ReadingSource, ResetTime, UsageWindow,
-    WindowKind, WindowState,
+    Account, AccountId, ExtraUsage, Forecast, ForecastOutcome, LiveCheckState, Pace, Reading,
+    ReadingSource, ResetTime, UsagePoint, UsageWindow, WindowKind, WindowState,
 };
-use crate::units::UnixMillis;
+use crate::units::{Percent, UnixMillis};
 
 const MINUTE_MS: u64 = 60_000;
 const HOUR_MS: u64 = 60 * MINUTE_MS;
+const BURN_SPAN_MS: u64 = 30 * MINUTE_MS;
+const MIN_BURN_SPAN_MS: u64 = 5 * MINUTE_MS;
 const RENEWAL_DROP: f32 = 1.0;
+const MAX_READINGS: usize = 2048;
 const DEFAULT_LENGTH_MS: u64 = 7 * 24 * HOUR_MS;
 const WINDOW_ORDER: [WindowKind; 6] = [
     WindowKind::ClaudeFiveHour,
@@ -89,6 +92,15 @@ impl ReadingHistory {
         window
             .readings
             .retain(|kept| kept.observed_at.0 + keep_ms >= newest);
+        if window.readings.len() > MAX_READINGS {
+            let recent = window
+                .readings
+                .partition_point(|kept| kept.observed_at.0 + BURN_SPAN_MS < newest);
+            let recent = window.readings.split_off(recent);
+            let len_ms = length_ms(window.length_s, kind);
+            window.readings = thinned(&window.readings, len_ms).cloned().collect();
+            window.readings.extend(recent);
+        }
     }
 }
 
@@ -214,6 +226,7 @@ fn window_state(kind: WindowKind, window: &WindowHistory, wall: UnixMillis) -> O
         reading.resets_at = carried_reset(period, reading.observed_at)
             .or_else(|| latest_possible_reset(readings, start, len_ms));
     }
+    let reset_at = reading.resets_at.as_ref().and_then(reset_ms);
     let lapsed_at = lapses_at(&reading, len_ms);
 
     let state = match lapsed_at {
@@ -222,22 +235,58 @@ fn window_state(kind: WindowKind, window: &WindowHistory, wall: UnixMillis) -> O
             last: reading,
         },
         _ => WindowState::Known {
-            pace: None,
-            forecast: None,
+            pace: pace(reset_at, len_ms, wall),
+            forecast: forecast(period, &reading, reset_at, wall),
             reading,
         },
+    };
+    let history = match &state {
+        WindowState::Known { reading, .. } => {
+            let begin = period_begin(reading, len_ms).min(reading.observed_at);
+            let from = period.partition_point(|reading| reading.observed_at < begin);
+            points(&period[from..], len_ms)
+        }
+        WindowState::Renewed { .. } | WindowState::Unknown => Vec::new(),
     };
     Some(UsageWindow {
         kind,
         length_s: len_ms.map(|len| (len / 1000) as u32),
         state,
-        history: Vec::new(),
+        history,
     })
 }
 
 fn lapses_at(reading: &Reading, len_ms: Option<u64>) -> Option<u64> {
     let reset = reading.resets_at.as_ref().and_then(reset_ms);
     reset.or_else(|| len_ms.map(|len| reading.observed_at.0 + len))
+}
+
+fn period_begin(reading: &Reading, len_ms: Option<u64>) -> UnixMillis {
+    let Some(len) = len_ms else {
+        return UnixMillis(0);
+    };
+    let end = reading.resets_at.as_ref().and_then(reset_ms);
+    UnixMillis(end.unwrap_or(reading.observed_at.0).saturating_sub(len))
+}
+
+fn points(period: &[Reading], len_ms: Option<u64>) -> Vec<UsagePoint> {
+    let mut points: Vec<UsagePoint> = thinned(period, len_ms)
+        .map(|reading| UsagePoint {
+            at: reading.observed_at,
+            used: reading.used,
+        })
+        .collect();
+    let excess = points.len().saturating_sub(UsageWindow::MAX_POINTS);
+    points.drain(..excess);
+    points
+}
+
+fn thinned(readings: &[Reading], len_ms: Option<u64>) -> impl Iterator<Item = &Reading> {
+    let span_ms = len_ms.unwrap_or(2 * DEFAULT_LENGTH_MS);
+    let slot_ms = span_ms / (UsageWindow::MAX_POINTS as u64 - 1) + 1;
+    readings
+        .chunk_by(move |a, b| a.observed_at.0 / slot_ms == b.observed_at.0 / slot_ms)
+        .filter_map(<[Reading]>::last)
 }
 
 fn period_start(readings: &[Reading]) -> usize {
@@ -274,5 +323,53 @@ fn latest_possible_reset(
     let first = readings.get(start)?;
     Some(ResetTime::Inferred {
         at: UnixMillis(first.observed_at.0 + len_ms?),
+    })
+}
+
+fn pace(reset_at: Option<u64>, len_ms: Option<u64>, wall: UnixMillis) -> Option<Pace> {
+    let len = len_ms.filter(|len| *len > 0)?;
+    let start = reset_at?.checked_sub(len)?;
+    Some(Pace {
+        elapsed: Percent::from_ratio(wall.0.saturating_sub(start).min(len), len),
+    })
+}
+
+fn forecast(
+    period: &[Reading],
+    latest: &Reading,
+    reset_at: Option<u64>,
+    wall: UnixMillis,
+) -> Option<Forecast> {
+    let since = wall.0.saturating_sub(BURN_SPAN_MS);
+    let base = period
+        .iter()
+        .find(|reading| reading.observed_at.0 >= since)?;
+    let span_ms = latest.observed_at.0.checked_sub(base.observed_at.0)?;
+    if span_ms < MIN_BURN_SPAN_MS {
+        return None;
+    }
+    let hours = span_ms as f32 / HOUR_MS as f32;
+    let burn_per_hour = ((latest.used.get() - base.used.get()) / hours).max(0.0);
+    let left = 100.0 - latest.used.get();
+
+    let outcome = if left <= 0.0 {
+        ForecastOutcome::RunsOutAt {
+            at: latest.observed_at,
+        }
+    } else if burn_per_hour <= 0.0 {
+        ForecastOutcome::LastsUntilReset
+    } else {
+        let runs_out = latest.observed_at.0 + (left / burn_per_hour * HOUR_MS as f32) as u64;
+        if reset_at.is_some_and(|reset| runs_out >= reset) {
+            ForecastOutcome::LastsUntilReset
+        } else {
+            ForecastOutcome::RunsOutAt {
+                at: UnixMillis(runs_out),
+            }
+        }
+    };
+    Some(Forecast {
+        burn_per_hour,
+        outcome,
     })
 }
