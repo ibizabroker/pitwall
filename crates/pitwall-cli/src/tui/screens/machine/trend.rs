@@ -1,5 +1,6 @@
 use ratatui::layout::Rect;
 
+use super::super::words;
 use crate::tui::history::Series;
 use crate::tui::ui::text::width;
 use crate::tui::ui::{Tone, Ui, layout};
@@ -65,5 +66,12 @@ impl Trend<'_> {
         let fits = width(&start) <= start_at.width;
         ui.text(start_at, &if fits { start } else { ago(span) }, Tone::Mute);
         ui.right(now_at, &now, Tone::Mute);
+    }
+}
+
+pub fn rate(bytes: u64) -> String {
+    match bytes / 1024 {
+        kb @ 0..1024 => format!("{kb} KB/s"),
+        _ => format!("{}/s", words::memory(pitwall_core::units::Bytes(bytes))),
     }
 }

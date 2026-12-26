@@ -1,6 +1,7 @@
 mod memory;
 mod panel;
 mod processor;
+mod rest;
 #[cfg(test)]
 mod tests;
 mod trend;
@@ -15,7 +16,7 @@ use ratatui::style::Color;
 
 use super::{Demand, World};
 use crate::tui::actions::Action;
-use crate::tui::ui::{Surface, Tone, Ui, layout, text};
+use crate::tui::ui::{Cols, Surface, Tone, Ui, layout, text};
 use panel::{Need, Panels};
 use verdict::{Subject, Verdict, verdict};
 
@@ -134,15 +135,37 @@ pub fn draw(ui: &mut Ui, area: Rect, state: &State, world: &World) {
         subjects.insert(0, trouble);
     }
     let shown: Vec<Panel> = subjects.iter().filter_map(|s| s.panel(system)).collect();
-    let need = |(index, panel): (usize, &Panel)| match panel {
-        Panel::Memory(memory) => panels.memory_need(memory, body.width, index == 0),
-        Panel::Processor(cpu) => panels.processor_need(cpu, body.width, index == 0),
+    let subjects: Vec<Subject> = shown.iter().map(Panel::subject).collect();
+
+    let wide = ui.size.cols >= Cols::Wide && !subjects.is_empty();
+    let side = match ui.size.cols {
+        _ if !wide => 0,
+        Cols::Large => (body.width / 3).min(66),
+        _ => 38,
     };
-    let needs: Vec<Need> = shown.iter().enumerate().map(need).collect();
+    let main = body.width - side - if wide { 2 } else { 0 };
+    let need = |(index, panel): (usize, &Panel)| match panel {
+        Panel::Memory(memory) => panels.memory_need(memory, main, index == 0),
+        Panel::Processor(cpu) => panels.processor_need(cpu, main, index == 0),
+    };
+    let mut needs: Vec<Need> = shown.iter().enumerate().map(need).collect();
+    let rest = rest::need(
+        world,
+        &subjects,
+        if wide { side } else { body.width },
+        !wide,
+    );
+    if !wide && rest.least > 0 {
+        needs.push(Need {
+            most: rest.least,
+            ..rest
+        });
+    }
     let gaps = u16::try_from(needs.len()).unwrap_or(1).saturating_sub(1);
     let least = needs.iter().map(|need| need.least).sum::<u16>() + gaps;
-    let body = ui.at_least(body, least);
-    let placed = stack(body, &needs);
+    let body = ui.at_least(body, least.max(if wide { rest.least } else { 0 }));
+    let (column, side_at) = layout::left(body, main);
+    let placed = stack(column, &needs);
     for (panel, at) in shown.iter().zip(&placed) {
         let surface = match trouble == Some(panel.subject()) {
             true if tone == Tone::Red => Surface::Alarm,
@@ -154,6 +177,22 @@ pub fn draw(ui: &mut Ui, area: Rect, state: &State, world: &World) {
             Panel::Processor(cpu) => panels.processor(ui, *at, cpu, surface),
         }
     }
+    if rest.least == 0 {
+        return;
+    }
+    let used = placed
+        .get(subjects.len().saturating_sub(1))
+        .map_or(0, |last| last.bottom() - body.y);
+    let at = if wide {
+        layout::top(
+            layout::left(side_at, 2).1,
+            used.clamp(rest.least, rest.most.max(rest.least)),
+        )
+        .0
+    } else {
+        placed.last().copied().unwrap_or(body)
+    };
+    rest::draw(ui, at, world, &subjects, !wide);
 }
 
 pub fn update(_state: &mut State, msg: Msg, _world: &World) -> Option<Action> {

@@ -265,4 +265,15 @@ impl Ui<'_> {
         }
         rest
     }
+
+    pub fn key_values(&mut self, area: Rect, lines: &[(&str, &str)]) -> u16 {
+        let mut rows = 0;
+        for (key, value) in lines.iter().take(usize::from(area.height)) {
+            let line = layout::row(area, rows);
+            let used = self.text(line, key, Tone::Mute);
+            self.right(layout::left(line, used + 2).1, value, Tone::Ink.bold());
+            rows += 1;
+        }
+        rows
+    }
 }

@@ -87,6 +87,7 @@ pub struct History {
     pub cpu: Series,
     pub heat: Series,
     pub memory: Series,
+    pub graphics: Series,
 }
 
 impl History {
@@ -103,6 +104,9 @@ impl History {
             && let Some(heat) = thermal.cpu.or(thermal.gpu)
         {
             self.heat.push(thermal.at, heat.0);
+        }
+        if let Some(gpu) = system.gpus.first() {
+            self.graphics.push(gpu.at, gpu.usage.get());
         }
     }
 }
@@ -167,9 +171,10 @@ mod tests {
     }
 
     #[test]
-    fn a_snapshot_adds_its_heat() {
+    fn a_snapshot_adds_its_heat_and_graphics() {
         let mut history = History::default();
         history.push(&fixture());
         assert_eq!(values(&history.heat), [61.5]);
+        assert_eq!(values(&history.graphics), [18.5]);
     }
 }
