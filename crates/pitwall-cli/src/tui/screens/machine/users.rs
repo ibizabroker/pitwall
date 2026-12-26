@@ -3,7 +3,7 @@ use std::hash::{BuildHasher, RandomState};
 
 use pitwall_core::names::{self, ProcessKind};
 use pitwall_core::snapshot::{Os, ProcKey, Process, Session, SessionState, Snapshot};
-use pitwall_core::units::Bytes;
+use pitwall_core::units::{Bytes, Cores};
 
 use super::super::{View, World, words};
 use crate::tui::actions::Action;
@@ -11,12 +11,14 @@ use crate::tui::actions::Action;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Resource {
     Memory,
+    Processor,
 }
 
 pub struct User {
     pub name: String,
     pub kind: String,
     pub open: Action,
+    cpu: Cores,
     memory: Bytes,
 }
 
@@ -24,16 +26,19 @@ impl User {
     pub fn amount(&self, of: Resource) -> f64 {
         match of {
             Resource::Memory => self.memory.0 as f64,
+            Resource::Processor => f64::from(self.cpu.0),
         }
     }
 
-    pub fn text(&self, of: Resource) -> String {
+    pub fn text(&self, of: Resource, world: &World) -> String {
         match of {
             Resource::Memory => words::memory(self.memory),
+            Resource::Processor => world.processor(self.cpu),
         }
     }
 
     fn add(&mut self, process: &Process) {
+        self.cpu.0 += process.cpu.0;
         self.memory.0 += process.mem.0;
     }
 }
@@ -116,6 +121,7 @@ pub fn users(world: &World, names: &mut Names) -> Vec<User> {
             name,
             kind: kind.to_string(),
             open,
+            cpu: Cores(0.0),
             memory: Bytes(0),
         };
         let session = owner.get(&process.key);
@@ -165,6 +171,7 @@ fn kind(kind: ProcessKind, os: Os) -> &'static str {
 pub fn most(users: &[User], of: Resource) -> Vec<&User> {
     let floor = match of {
         Resource::Memory => 1.0,
+        Resource::Processor => 0.005,
     };
     let mut most: Vec<&User> = users.iter().filter(|u| u.amount(of) >= floor).collect();
     most.sort_by(|a, b| {

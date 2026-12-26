@@ -214,19 +214,19 @@ fn legend(ui: &mut Ui, area: Rect, parts: &[Part], total: Bytes) {
 }
 
 impl Panels<'_> {
-    pub fn memory_need(&self, memory: &Memory, width: u16) -> Need {
+    pub fn memory_need(&self, memory: &Memory, width: u16, lead: bool) -> Need {
         let inner = width.saturating_sub(4);
         let short = 2 + 2 + legend_rows(inner, parts(memory).len());
         let users = list_rows(most(self.users, Resource::Memory).len());
         let full = short.max(2 + 1 + 1 + 2 + 3) + 1 + users;
-        let least = if inner >= SIDE_MIN {
-            18
-        } else {
-            short + 1 + users.min(8)
+        let least = match (lead, inner >= SIDE_MIN) {
+            (true, true) => 18,
+            (true, false) => short + 1 + users.min(8),
+            (false, _) => short,
         };
         Need {
             least,
-            most: full.max(least).max(38),
+            most: full.max(least).max(if lead { 38 } else { 0 }),
         }
     }
 

@@ -63,7 +63,7 @@ pub fn list(ui: &mut Ui, area: Rect, panels: &Panels, of: Resource, title: &str)
     let pitch = if fit >= most.len() * 2 { 2 } else { 1 };
     let shown = &most[..most.len().min(fit)];
     let widest = |of: &dyn Fn(&User) -> u16| shown.iter().map(|user| of(user)).max().unwrap_or(0);
-    let value_width = widest(&|user| width(&user.text(of))).max(7);
+    let value_width = widest(&|user| width(&user.text(of, world))).max(7);
     let (names, kinds) = (widest(&|u| width(&u.name)), widest(&|u| width(&u.kind)));
     let room = rows.width.saturating_sub(value_width + 2);
     let kind_width = if room >= 38 { kinds.min(24) + 1 } else { 0 };
@@ -93,7 +93,7 @@ pub fn list(ui: &mut Ui, area: Rect, panels: &Panels, of: Resource, title: &str)
         let name = layout::right(name, u16::from(kind_width > 0)).0;
         ui.text(name, &user.name, Tone::Ink.bold());
         ui.text(kind, &user.kind, Tone::Mute);
-        ui.right(value, &user.text(of), Tone::Ink);
+        ui.right(value, &user.text(of, world), Tone::Ink);
     }
 }
 
