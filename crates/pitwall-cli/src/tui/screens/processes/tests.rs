@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use pitwall_core::Snapshot;
 use pitwall_core::snapshot::{ProcKey, ProcScope, Process};
-use pitwall_core::units::{Bytes, Cores, Pid, UnixMillis};
+use pitwall_core::units::{Bytes, Cores, Pid, UnixMillis, Watts};
 
 use super::{Msg, State, draw, update};
 use crate::config::Config;
@@ -123,6 +123,17 @@ impl Rig {
         names.filter(|name| !name.is_empty()).collect()
     }
 
+    fn heading(&mut self) -> String {
+        let lines = self.lines();
+        let heading = lines.iter().find(|line| line.contains("Belongs to"));
+        heading.expect("the headings").clone()
+    }
+
+    fn power(&mut self, watts: Option<Watts>) {
+        let rows = &mut self.snapshot.processes.rows;
+        rows.iter_mut().for_each(|row| row.power = watts);
+    }
+
     fn row(&mut self, pid: u32) -> &mut Process {
         let rows = &mut self.snapshot.processes.rows;
         rows.iter_mut().find(|row| row.key.pid == Pid(pid)).unwrap()
@@ -172,6 +183,42 @@ fn a_desktop_app_named_like_an_agent_does_not_swallow_it() {
     let names = rig.names();
     assert!(names.contains(&"Claude 2 processes".into()), "{names:?}");
     assert_eq!(names.iter().filter(|name| *name == "Claude").count(), 2);
+}
+
+#[test]
+fn a_heading_sorts_and_a_second_click_reverses_it() {
+    let mut rig = Rig::new(128, 35);
+    assert!(rig.text().contains("Processor ▼"));
+    rig.click("Memory");
+    assert_eq!(rig.names()[0], "Blender");
+    rig.click("Memory ▼");
+    assert!(rig.text().contains("Memory ▲"));
+    assert_eq!(rig.names()[0], "pitwall");
+    rig.click("Port");
+    let names = rig.names();
+    assert!(names[0].starts_with("Dev server"), "{names:?}");
+    rig.click("Port ▲");
+    let names = rig.names();
+    assert!(
+        names[0].starts_with("Agent tool server"),
+        ":8811, {names:?}"
+    );
+}
+
+#[test]
+fn a_sort_by_power_falls_back_to_the_processor_while_no_process_has_a_value() {
+    let mut rig = Rig::new(204, 67);
+    rig.power(None);
+    rig.row(7100).power = Some(Watts(1.5));
+    rig.click("Power");
+    assert!(rig.names()[0].starts_with("Window drawing"));
+    rig.power(None);
+    assert!(!rig.heading().contains("Power"), "{}", rig.heading());
+    assert!(rig.heading().contains("Processor ▼"), "{}", rig.heading());
+    assert_eq!(rig.names()[0], "Blender");
+    rig.click("Processor ▼");
+    assert!(rig.heading().contains("Processor ▲"), "{}", rig.heading());
+    assert_ne!(rig.names()[0], "Blender");
 }
 
 #[test]
