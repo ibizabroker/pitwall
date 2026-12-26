@@ -279,3 +279,26 @@ fn the_tail_is_as_old_as_the_record_that_decides_it() {
     let parsed = parse(&[PROMPT, end, command, ledger]);
     assert_eq!(parsed.tail_at(), Some(UnixMillis(5_000)));
 }
+
+#[test]
+fn a_line_longer_than_one_read_does_not_stop_the_transcript_early() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("s.jsonl");
+    let call = assistant("a", r#""tool_use""#, &tool_use("t1", "Bash"));
+    let huge = tool_result("t1").replace("\"ok\"", &format!("\"{}\"", "x".repeat(17 << 20)));
+    let answer = assistant("b", r#""end_turn""#, TEXT);
+    let marker = r#"{"type":"system","subtype":"turn_duration"}"#;
+    std::fs::write(
+        &path,
+        format!("{PROMPT}\n{call}\n{huge}\n{answer}\n{marker}\n"),
+    )
+    .unwrap();
+
+    let mut followed = Followed::from_top(path.as_path());
+    for _ in 0..3 {
+        followed.refresh(&path, &mut Vec::new()).unwrap();
+    }
+
+    assert!(followed.caught_up);
+    assert_eq!(followed.parse.tail(), Tail::TurnEnded);
+}

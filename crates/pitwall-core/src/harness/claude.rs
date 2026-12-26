@@ -1,25 +1,33 @@
 use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::sync::Arc;
+use std::time::{Duration, UNIX_EPOCH};
 
 use serde::Deserialize;
 
 use crate::collector::{
     AccountInfo, CollectError, Collector, Ctx, Demand, Partial, ReadingUpdate, Tail,
+    TranscriptState,
 };
-use crate::harness::{self, FileStamp, Homes, parse_timestamp};
+use crate::harness::{self, FileStamp, Homes, JsonlTail, parse_timestamp};
 use crate::settings::DaemonSettings;
 use crate::snapshot::{
     AccountId, ExtraUsage, Harness, Reading, ReadingSource, ResetTime, TokenTotals, WindowKind,
 };
 use crate::units::{Percent, UnixMillis, Usd};
 
+const TRANSCRIPT_HORIZON: Duration = Duration::from_secs(24 * 60 * 60);
+const FULL_SCAN: Duration = Duration::from_secs(60);
+const FILE_TIME_STEP: Duration = Duration::from_secs(2);
 const CONFIG_CAP: u64 = 32 * 1024 * 1024;
 
 pub struct ClaudeReader {
     interval: Duration,
     homes: Homes,
     accounts: HashMap<PathBuf, AccountState>,
+    buf: Vec<u8>,
 }
 
 struct AccountState {
@@ -27,6 +35,23 @@ struct AccountState {
     config: Option<FileStamp>,
     info: AccountInfo,
     last_fetch: Option<UnixMillis>,
+    projects: HashMap<PathBuf, Option<UnixMillis>>,
+    full_scan_at: Option<UnixMillis>,
+    sessions: HashMap<PathBuf, SessionFiles>,
+}
+
+struct SessionFiles {
+    session_id: String,
+    main: Followed,
+    subagent_scan: Option<Option<UnixMillis>>,
+    subagents: HashMap<Arc<Path>, Box<Followed>>,
+}
+
+struct Followed {
+    stamp: Option<FileStamp>,
+    caught_up: bool,
+    tail: JsonlTail,
+    parse: TranscriptParse,
 }
 
 impl ClaudeReader {
@@ -35,7 +60,27 @@ impl ClaudeReader {
             interval: settings.interval,
             homes,
             accounts: HashMap::new(),
+            buf: Vec::new(),
         }
+    }
+
+    fn read_transcripts(&mut self, cutoff: UnixMillis) -> bool {
+        let mut changed = false;
+        for account in self.accounts.values_mut() {
+            account.sessions.retain(|path, session| {
+                let keep = match session.refresh(path, &mut self.buf) {
+                    Ok(fresh) => {
+                        changed |= fresh;
+                        let last_write = session.main.last_write();
+                        last_write.is_some_and(|at| at >= cutoff)
+                    }
+                    Err(_) => false,
+                };
+                changed |= !keep;
+                keep
+            });
+        }
+        changed
     }
 }
 
@@ -58,18 +103,25 @@ impl Collector for ClaudeReader {
         self.accounts
             .retain(|dir, _| ids.iter().any(|id| &id.dir == dir));
         let mut accounts_changed = before != self.accounts.len();
+        let horizon = TRANSCRIPT_HORIZON.as_millis() as u64;
+        let cutoff = UnixMillis(ctx.wall.0.saturating_sub(horizon));
+        let mut transcripts_changed = accounts_changed;
         let mut readings = Vec::new();
 
         for id in ids {
             let state = self.accounts.entry(id.dir.clone()).or_insert_with(|| {
                 accounts_changed = true;
+                transcripts_changed = true;
                 AccountState::new(id)
             });
             if let Some(new) = state.refresh_config() {
                 accounts_changed = true;
                 readings.extend(new);
             }
+            state.find_transcripts(ctx.wall, cutoff);
         }
+        transcripts_changed |= self.read_transcripts(cutoff);
+        self.buf = Vec::new();
 
         if accounts_changed {
             let rows = self.accounts.values().map(|s| s.info.clone()).collect();
@@ -80,6 +132,17 @@ impl Collector for ClaudeReader {
         }
         if !readings.is_empty() {
             out.push(Partial::Readings(readings));
+        }
+        if transcripts_changed {
+            let rows = self
+                .accounts
+                .values()
+                .flat_map(AccountState::rows)
+                .collect();
+            out.push(Partial::Transcripts {
+                harness: Harness::ClaudeCode,
+                rows,
+            });
         }
         Ok(())
     }
@@ -92,6 +155,9 @@ impl AccountState {
             id,
             config: None,
             last_fetch: None,
+            projects: HashMap::new(),
+            full_scan_at: None,
+            sessions: HashMap::new(),
         }
     }
 
@@ -120,6 +186,60 @@ impl AccountState {
         self.last_fetch = facts.fetched_at;
         Some(facts.readings)
     }
+
+    fn find_transcripts(&mut self, wall: UnixMillis, cutoff: UnixMillis) {
+        let full_scan = self
+            .full_scan_at
+            .is_none_or(|at| wall.0.saturating_sub(at.0) >= FULL_SCAN.as_millis() as u64);
+        if full_scan {
+            self.full_scan_at = Some(wall);
+            self.projects.clear();
+        }
+        for project in subdirs(&self.id.dir.join("projects")) {
+            let mtime = dir_mtime(&project);
+            if self.projects.get(&project) == Some(&mtime) {
+                continue;
+            }
+            if is_settled(mtime) {
+                self.projects.insert(project.clone(), mtime);
+            }
+            let mut found = jsonl_files(&project, cutoff);
+            found.retain(|path| !self.sessions.contains_key(path));
+            for path in found {
+                if let Some(session) = SessionFiles::new(&path) {
+                    self.sessions.insert(path, session);
+                }
+            }
+        }
+    }
+
+    fn rows(&self) -> impl Iterator<Item = TranscriptState> + '_ {
+        self.sessions.iter().filter_map(move |(path, session)| {
+            let main = &session.main.parse;
+            let subagents = session.subagents.values().map(|f| &f.parse);
+            Some(TranscriptState {
+                account: self.id.clone(),
+                session_id: session.session_id.clone(),
+                path: path.clone(),
+                cwd: main.cwd().map(Path::to_path_buf),
+                first_record_at: main.first_record_at(),
+                last_write: session.main.last_write()?,
+                tail: if session.main.caught_up {
+                    main.tail()
+                } else {
+                    Tail::Unknown
+                },
+                tail_at: main.tail_at(),
+                tokens: session_tokens(main, subagents),
+                tokens_by_model: Vec::new(),
+                model: main.model().map(str::to_owned),
+                reported_cost: None,
+                own_cost: None,
+                reading: !session.ready(),
+                today: None,
+            })
+        })
+    }
 }
 
 fn bare_info(id: &AccountId) -> AccountInfo {
@@ -129,6 +249,120 @@ fn bare_info(id: &AccountId) -> AccountInfo {
         plan: None,
         extra: None,
     }
+}
+
+impl SessionFiles {
+    fn new(path: &Path) -> Option<Self> {
+        let session_id = path.file_stem()?.to_str()?.to_owned();
+        Some(Self {
+            session_id,
+            main: Followed::from_top(path),
+            subagent_scan: None,
+            subagents: HashMap::new(),
+        })
+    }
+
+    fn ready(&self) -> bool {
+        self.main.caught_up && self.subagents.values().all(|f| f.caught_up)
+    }
+
+    fn refresh(&mut self, path: &Path, buf: &mut Vec<u8>) -> io::Result<bool> {
+        let mut changed = self.main.refresh(path, buf)?;
+        let dir = path.with_extension("").join("subagents");
+        let mtime = dir_mtime(&dir);
+        if self.subagent_scan != Some(mtime) {
+            self.subagent_scan = is_settled(mtime).then_some(mtime);
+            for file in jsonl_files(&dir, UnixMillis(0)) {
+                if !self.subagents.contains_key(file.as_path()) {
+                    let file = Arc::from(file);
+                    let followed = Box::new(Followed::from_top(Arc::clone(&file)));
+                    self.subagents.insert(file, followed);
+                }
+            }
+        }
+        self.subagents
+            .retain(|file, followed| match followed.refresh(file, buf) {
+                Ok(fresh) => {
+                    changed |= fresh;
+                    true
+                }
+                Err(_) => {
+                    changed = true;
+                    false
+                }
+            });
+        Ok(changed)
+    }
+}
+
+impl Followed {
+    fn from_top(path: impl Into<Arc<Path>>) -> Self {
+        Self {
+            stamp: None,
+            caught_up: false,
+            tail: JsonlTail::new(path),
+            parse: TranscriptParse::default(),
+        }
+    }
+
+    fn last_write(&self) -> Option<UnixMillis> {
+        self.stamp.map(|stamp| stamp.mtime)
+    }
+
+    fn refresh(&mut self, path: &Path, buf: &mut Vec<u8>) -> io::Result<bool> {
+        let stamp = harness::stamp(path)?;
+        if self.caught_up && Some(stamp) == self.stamp {
+            return Ok(false);
+        }
+        let only_appended = |old: FileStamp| {
+            (old.dev, old.inode) == (stamp.dev, stamp.inode)
+                && old.len <= stamp.len
+                && (old == stamp || self.tail.still_fits())
+        };
+        if !self.stamp.is_none_or(only_appended) {
+            *self = Self::from_top(path);
+        }
+        self.stamp = Some(stamp);
+        let parse = &mut self.parse;
+        self.tail.read_lines(buf, |line| parse.feed(line))?;
+        self.caught_up = !self.tail.capped();
+        Ok(true)
+    }
+}
+
+fn dir_mtime(dir: &Path) -> Option<UnixMillis> {
+    let modified = fs::symlink_metadata(dir).ok()?.modified().ok()?;
+    let since = modified.duration_since(UNIX_EPOCH).ok()?;
+    Some(UnixMillis(since.as_millis() as u64))
+}
+
+fn is_settled(mtime: Option<UnixMillis>) -> bool {
+    let step = FILE_TIME_STEP.as_millis() as u64;
+    mtime.is_none_or(|at| UnixMillis::now().0.saturating_sub(at.0) > step)
+}
+
+fn subdirs(dir: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+        .map(|entry| entry.path())
+        .collect()
+}
+
+fn jsonl_files(dir: &Path, cutoff: UnixMillis) -> Vec<PathBuf> {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_file()))
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "jsonl"))
+        .filter(|path| harness::stamp(path).is_ok_and(|stamp| stamp.mtime >= cutoff))
+        .collect()
 }
 
 pub fn config_file(dir: &Path) -> PathBuf {
@@ -650,6 +884,17 @@ impl TranscriptParse {
             Last::Assistant { .. } => Tail::InProgress,
         }
     }
+}
+
+pub fn session_tokens<'a>(
+    main: &TranscriptParse,
+    subagents: impl IntoIterator<Item = &'a TranscriptParse>,
+) -> TokenTotals {
+    subagents
+        .into_iter()
+        .fold(main.tokens(), |total, subagent| {
+            total.saturating_add(subagent.tokens())
+        })
 }
 
 #[cfg(test)]
