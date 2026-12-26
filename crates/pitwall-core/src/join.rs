@@ -1,10 +1,21 @@
 use std::collections::{HashMap, HashSet};
+use std::fs::{self, OpenOptions};
+use std::io::Read;
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::Path;
 
-use crate::collector::{AgentProc, ProcessSample};
-use crate::snapshot::{AccountId, Activity, Harness, ProcKey, Process, Session, SessionState};
+use crate::collector::{AgentProc, Listener, ProcessSample};
+use crate::snapshot::{
+    AccountId, Activity, Harness, Port, ProcKey, Process, Repo, Session, SessionState,
+};
 use crate::units::{Pid, UnixMillis};
 
-pub fn build_sessions(procs: &ProcessSample, prev: &[Session], wall: UnixMillis) -> Vec<Session> {
+pub fn build_sessions(
+    procs: &ProcessSample,
+    listeners: &[Listener],
+    prev: &[Session],
+    wall: UnixMillis,
+) -> Vec<Session> {
     if procs.rows.is_empty() {
         return prev.to_vec();
     }
@@ -32,7 +43,8 @@ pub fn build_sessions(procs: &ProcessSample, prev: &[Session], wall: UnixMillis)
 
     let mut sessions = Vec::new();
     for (agent, mut descendants) in agents.iter().zip(walks) {
-        if let Some(before) = prev_by_agent.get(&agent.key) {
+        let before = prev_by_agent.get(&agent.key);
+        if let Some(before) = before {
             descendants.extend(tree.claim_survivors(
                 &before.descendants,
                 &agent_keys,
@@ -47,6 +59,9 @@ pub fn build_sessions(procs: &ProcessSample, prev: &[Session], wall: UnixMillis)
             continue;
         }
         sessions.push(ended_session(before, orphans, wall));
+    }
+    for session in &mut sessions {
+        session.ports = ports_of(session, listeners);
     }
     sessions.sort_by_key(|session| session.agent);
     sessions
@@ -63,7 +78,7 @@ fn live_session(agent: &AgentProc, mut descendants: Vec<ProcKey>) -> Session {
         harness: agent.harness,
         account,
         cwd: agent.cwd.clone(),
-        repo: None,
+        repo: find_repo(&agent.cwd),
         transcript: None,
         reading_transcript: false,
         state: SessionState::Live {
@@ -86,6 +101,60 @@ fn ended_session(before: &Session, mut orphans: Vec<ProcKey>, wall: UnixMillis) 
         descendants: orphans,
         ..before.clone()
     }
+}
+
+fn ports_of(session: &Session, listeners: &[Listener]) -> Vec<Port> {
+    let owners: HashSet<ProcKey> = session
+        .descendants
+        .iter()
+        .copied()
+        .chain([session.agent])
+        .collect();
+    let mut ports: Vec<Port> = listeners
+        .iter()
+        .filter(|listener| owners.contains(&listener.owner))
+        .map(|listener| Port::new(listener.port, listener.addr, listener.owner))
+        .collect();
+    ports.sort_by_key(|port| (port.port, port.addr, port.owner));
+    ports.dedup();
+    ports
+}
+
+fn find_repo(cwd: &Path) -> Option<Repo> {
+    if !cwd.is_absolute() {
+        return None;
+    }
+    let root = cwd.ancestors().find(|dir| {
+        fs::metadata(dir.join(".git")).is_ok_and(|meta| meta.is_dir() || meta.is_file())
+    })?;
+    let dot_git = root.join(".git");
+    let git_dir = if dot_git.is_dir() {
+        Some(dot_git)
+    } else {
+        read_small(&dot_git)
+            .and_then(|text| Some(root.join(text.trim().strip_prefix("gitdir:")?.trim())))
+    };
+    let branch = git_dir
+        .and_then(|dir| read_small(&dir.join("HEAD")))
+        .and_then(|head| Some(head.trim().strip_prefix("ref: refs/heads/")?.to_owned()));
+    Some(Repo {
+        root: root.to_path_buf(),
+        branch,
+    })
+}
+
+fn read_small(path: &Path) -> Option<String> {
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)
+        .ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut text = String::new();
+    file.take(4096).read_to_string(&mut text).ok()?;
+    Some(text)
 }
 
 struct Tree<'a> {
