@@ -4,13 +4,18 @@ use std::io::Read;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
-use crate::collector::{AgentProc, Listener, ProcessSample, TranscriptClaim, TranscriptState};
+use crate::collector::{
+    AgentProc, Listener, ProcessSample, Tail, TranscriptClaim, TranscriptState,
+};
 use crate::snapshot::{
     AccountId, Activity, Harness, Port, ProcKey, Process, Repo, Session, SessionState, Transcript,
+    WaitReason,
 };
 use crate::units::{Pid, UnixMillis};
 
 const START_SLACK_MS: u64 = 2_000;
+const IDLE_CORES: f32 = 0.2;
+const PERMISSION_GRACE_MS: u64 = 3_000;
 
 pub fn build_sessions(
     procs: &ProcessSample,
@@ -57,7 +62,14 @@ pub fn build_sessions(
                 &mut claimed,
             ));
         }
-        sessions.push(live_session(agent, descendants, matched));
+        let was = before.and_then(|before| match &before.state {
+            SessionState::Live { activity } => Some(activity),
+            _ => None,
+        });
+        let idle = tree.cpu(&descendants) + tree.cpu(&[agent.key]) < IDLE_CORES;
+        let tail = matched.map(|state| current_tail(state, earliest(&tree, agent)));
+        let activity = guess_activity(tail, idle, was, wall);
+        sessions.push(live_session(agent, descendants, matched, activity));
     }
     for before in prev.iter().filter(|before| !tree.contains(before.agent)) {
         let orphans = tree.claim_survivors(&before.descendants, &agent_keys, &mut claimed);
@@ -86,6 +98,7 @@ fn live_session(
     agent: &AgentProc,
     mut descendants: Vec<ProcKey>,
     matched: Option<&TranscriptState>,
+    activity: Activity,
 ) -> Session {
     descendants.sort();
     let account = match &agent.config_dir {
@@ -103,9 +116,7 @@ fn live_session(
         repo: find_repo(&agent.cwd),
         transcript: matched.map(transcript),
         reading_transcript: matched.is_some_and(|state| state.reading),
-        state: SessionState::Live {
-            activity: Activity::Unknown,
-        },
+        state: SessionState::Live { activity },
         descendants,
         ports: Vec::new(),
         terminal: agent.terminal.clone(),
@@ -127,6 +138,45 @@ fn ended_session(before: &Session, mut orphans: Vec<ProcKey>, wall: UnixMillis) 
 
 fn earliest(tree: &Tree, agent: &AgentProc) -> u64 {
     tree.started_at(agent.key).saturating_sub(START_SLACK_MS)
+}
+
+fn current_tail(state: &TranscriptState, earliest: u64) -> (Tail, UnixMillis) {
+    let at = state.tail_at.unwrap_or(state.last_write);
+    let tail = match state.tail {
+        Tail::InProgress | Tail::ToolCallPending if at.0 < earliest => Tail::TurnEnded,
+        tail => tail,
+    };
+    (tail, at)
+}
+
+fn guess_activity(
+    tail: Option<(Tail, UnixMillis)>,
+    idle: bool,
+    before: Option<&Activity>,
+    wall: UnixMillis,
+) -> Activity {
+    let waiting = match tail {
+        None | Some((Tail::Unknown, _)) => return Activity::Unknown,
+        Some((Tail::TurnEnded, at)) if idle => Some((WaitReason::TurnDone, at)),
+        Some((Tail::ToolCallPending, at)) if idle && wall.0 >= at.0 + PERMISSION_GRACE_MS => {
+            Some((WaitReason::Permission, at))
+        }
+        Some(_) => None,
+    };
+    match (waiting, before) {
+        (Some((reason, _)), Some(Activity::Waiting { since, reason: was })) if *was == reason => {
+            Activity::Waiting {
+                since: *since,
+                reason,
+            }
+        }
+        (Some((reason, at)), _) => Activity::Waiting {
+            since: at.min(wall),
+            reason,
+        },
+        (None, Some(Activity::Working { since })) => Activity::Working { since: *since },
+        (None, _) => Activity::Working { since: wall },
+    }
 }
 
 fn match_transcripts<'t>(
@@ -333,6 +383,13 @@ impl<'a> Tree<'a> {
 
     fn contains(&self, key: ProcKey) -> bool {
         self.rows.contains_key(&key)
+    }
+
+    fn cpu(&self, keys: &[ProcKey]) -> f32 {
+        keys.iter()
+            .filter_map(|key| self.rows.get(key))
+            .map(|row| row.cpu.0)
+            .sum()
     }
 
     fn started_at(&self, key: ProcKey) -> u64 {

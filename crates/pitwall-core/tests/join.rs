@@ -7,7 +7,8 @@ use pitwall_core::collector::{
 };
 use pitwall_core::join::build_sessions;
 use pitwall_core::snapshot::{
-    AccountId, BindScope, Harness, ProcKey, Process, Repo, Session, SessionState, TokenTotals,
+    AccountId, Activity, BindScope, Harness, ProcKey, Process, Repo, Session, SessionState,
+    TokenTotals, WaitReason,
 };
 use pitwall_core::units::{Bytes, Cores, Pid, UnixMillis};
 
@@ -677,6 +678,103 @@ fn an_ended_session_keeps_its_transcript_and_sees_new_totals() {
     assert_eq!(sessions[0].transcript.as_ref().unwrap().tokens.output, 42);
 }
 
+fn activity_with(
+    tail: Tail,
+    last_write: u64,
+    cpu: f32,
+    prev: &[Session],
+    wall: u64,
+) -> Vec<Session> {
+    let mut tool = row(110, 100);
+    tool.cpu = Cores(cpu);
+    let procs = sample(
+        vec![row(1, 0), row(100, 1), tool],
+        vec![agent(100, Harness::ClaudeCode, "/work/a")],
+    );
+    let mut state = transcript("mine", "/work/a", None, last_write);
+    state.tail = tail;
+    Join {
+        transcripts: &[state],
+        prev,
+        wall,
+        ..Join::default()
+    }
+    .run(&procs)
+}
+
+fn activity(sessions: &[Session]) -> Activity {
+    match &sessions[0].state {
+        SessionState::Live { activity } => activity.clone(),
+        other => panic!("expected a live Session, got {other:?}"),
+    }
+}
+
+#[test]
+fn a_busy_descendant_means_working_even_after_the_turn_ended() {
+    let sessions = activity_with(Tail::TurnEnded, NOW - 4_000, 0.9, &[], NOW);
+
+    assert_eq!(
+        activity(&sessions),
+        Activity::Working {
+            since: UnixMillis(NOW)
+        }
+    );
+}
+
+#[test]
+fn a_pending_tool_call_waits_for_permission_only_after_a_grace_period() {
+    let fresh = activity_with(Tail::ToolCallPending, NOW - 1_000, 0.0, &[], NOW);
+    assert_eq!(
+        activity(&fresh),
+        Activity::Working {
+            since: UnixMillis(NOW)
+        }
+    );
+
+    let stuck = activity_with(Tail::ToolCallPending, NOW - 1_000, 0.0, &fresh, NOW + 5_000);
+    assert_eq!(
+        activity(&stuck),
+        Activity::Waiting {
+            since: UnixMillis(NOW - 1_000),
+            reason: WaitReason::Permission
+        }
+    );
+}
+
+#[test]
+fn since_carries_over_while_the_guess_holds() {
+    let first = activity_with(Tail::InProgress, NOW - 500, 0.5, &[], NOW);
+    let second = activity_with(Tail::InProgress, NOW + 1_500, 0.5, &first, NOW + 2_000);
+    assert_eq!(
+        activity(&second),
+        Activity::Working {
+            since: UnixMillis(NOW)
+        }
+    );
+
+    let waiting = activity_with(Tail::TurnEnded, NOW + 3_000, 0.0, &second, NOW + 4_000);
+    let still = activity_with(Tail::TurnEnded, NOW + 3_000, 0.0, &waiting, NOW + 9_000);
+    assert_eq!(
+        activity(&still),
+        Activity::Waiting {
+            since: UnixMillis(NOW + 3_000),
+            reason: WaitReason::TurnDone
+        }
+    );
+}
+
+#[test]
+fn without_a_transcript_signal_the_activity_is_unknown() {
+    let procs = sample(
+        vec![row(1, 0), row(100, 1)],
+        vec![agent(100, Harness::OpenCode, "/work/a")],
+    );
+    assert_eq!(activity(&join(&procs)), Activity::Unknown);
+
+    let sessions = activity_with(Tail::Unknown, NOW - 4_000, 0.0, &[], NOW);
+    assert_eq!(activity(&sessions), Activity::Unknown);
+}
+
 fn claim(pid: u32, id: &str) -> TranscriptClaim {
     TranscriptClaim {
         account: AccountId {
@@ -757,4 +855,46 @@ fn a_session_whose_claimed_transcript_is_missing_gets_no_other() {
     .run(&procs);
 
     assert_eq!(session_ids(&sessions), [(100, None)]);
+}
+
+#[test]
+fn a_turn_cut_off_before_its_session_was_resumed_is_not_still_running() {
+    let procs = sample(
+        vec![row(1, 0), row(100, 1)],
+        vec![agent(100, Harness::ClaudeCode, "/work/a")],
+    );
+    let activity = |tail, tail_at| {
+        let mut state = transcript("mine", "/work/a", Some(1_000), NOW - 1_000);
+        state.tail = tail;
+        state.tail_at = Some(UnixMillis(tail_at));
+        let sessions = Join {
+            transcripts: &[state],
+            claims: &[claim(100, "mine")],
+            ..Join::default()
+        }
+        .run(&procs);
+        sessions[0].state.clone()
+    };
+    let before = started(100) - 60_000;
+    let after = started(100) + 60_000;
+    let live = |reason, since| SessionState::Live {
+        activity: Activity::Waiting {
+            since: UnixMillis(since),
+            reason,
+        },
+    };
+
+    for tail in [Tail::InProgress, Tail::ToolCallPending, Tail::TurnEnded] {
+        assert_eq!(activity(tail, before), live(WaitReason::TurnDone, before));
+    }
+    assert_eq!(
+        activity(Tail::ToolCallPending, after),
+        live(WaitReason::Permission, after)
+    );
+    assert!(matches!(
+        activity(Tail::InProgress, after),
+        SessionState::Live {
+            activity: Activity::Working { .. }
+        }
+    ));
 }
