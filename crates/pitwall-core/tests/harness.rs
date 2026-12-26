@@ -1,5 +1,56 @@
-use pitwall_core::harness::identify;
+use std::fs;
+use std::io::ErrorKind;
+use std::os::unix::fs::symlink;
+use std::process::Command;
+
+use pitwall_core::harness::{identify, read_capped, read_changed, stamp};
 use pitwall_core::snapshot::Harness;
+
+#[test]
+fn read_capped_returns_the_bytes_under_the_cap() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.json");
+    fs::write(&path, "{\"a\":1}").unwrap();
+    assert_eq!(read_capped(&path, 7).unwrap(), b"{\"a\":1}");
+    assert_eq!(
+        read_capped(&path, 6).unwrap_err().kind(),
+        ErrorKind::FileTooLarge
+    );
+}
+
+#[test]
+fn symlinks_and_non_files_are_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join("target.json");
+    fs::write(&target, "{}").unwrap();
+    let link = dir.path().join("link.json");
+    symlink(&target, &link).unwrap();
+    assert!(read_capped(&link, 1024).is_err());
+    assert!(stamp(&link).is_err());
+    assert!(read_capped(dir.path(), 1024).is_err());
+
+    let fifo = dir.path().join("fifo.json");
+    let made = Command::new("mkfifo").arg(&fifo).status().unwrap();
+    assert!(made.success());
+    let refused = read_capped(&fifo, 1024).unwrap_err();
+    assert_eq!(refused.kind(), ErrorKind::InvalidInput, "and did not block");
+}
+
+#[test]
+fn read_changed_skips_a_file_with_the_same_stamp() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("state.json");
+    fs::write(&path, "one").unwrap();
+    let (first, bytes) = read_changed(&path, 1024, None).unwrap().unwrap();
+    assert_eq!(bytes, b"one");
+    assert_eq!(first, stamp(&path).unwrap());
+    assert!(read_changed(&path, 1024, Some(first)).unwrap().is_none());
+
+    fs::write(&path, "three").unwrap();
+    let (second, bytes) = read_changed(&path, 1024, Some(first)).unwrap().unwrap();
+    assert_eq!(bytes, b"three");
+    assert_ne!(second, first);
+}
 
 fn id(name: &str, argv: &[&str]) -> Option<Harness> {
     let argv: Vec<String> = argv.iter().map(|arg| arg.to_string()).collect();
