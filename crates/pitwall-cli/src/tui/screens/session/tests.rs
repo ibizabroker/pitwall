@@ -1,6 +1,6 @@
 use pitwall_core::Snapshot;
-use pitwall_core::snapshot::{Os, Port, Process, Session};
-use pitwall_core::units::{Bytes, Cores, Pid};
+use pitwall_core::snapshot::{Cost, CostBasis, Os, Port, Process, Session, TokenTotals};
+use pitwall_core::units::{Bytes, Cores, Pid, Usd};
 
 use super::*;
 use crate::tui::History;
@@ -301,6 +301,90 @@ fn a_browser_is_used_only_where_the_user_would_see_it() {
     };
     let found = Some(dir.path().join("xdg-open"));
     assert_eq!(web::browser(Os::Linux, desktop), found);
+}
+
+#[test]
+fn the_cost_is_split_only_when_the_parts_add_up_to_it() {
+    let mut rig = Rig::open("shop");
+    let screen = rig.screen();
+    assert!(screen.contains("Estimate $3.41"));
+    let written = row(&screen, "Written");
+    assert!(
+        written.contains("9,120") && !written.contains('$'),
+        "{written}"
+    );
+    let cost = Cost {
+        usd: Usd(228_000 + 725_000 + 600_000 + 91_250),
+        basis: CostBasis::PriceTable,
+    };
+    rig.session().transcript.as_mut().unwrap().cost = Some(cost);
+    let screen = rig.screen();
+    assert!(screen.contains("Estimate $1.64"));
+    assert!(row(&screen, "Written").contains("$0.23"));
+    assert!(row(&screen, "Read again, cheaper").contains("$0.73"));
+    assert!(row(&screen, "Stored to read again").contains("$0.60"));
+
+    for columns in [116, 121, 125, 128, 76, 96] {
+        rig.bench = Bench::new(columns, 64);
+        let screen = rig.screen();
+        for (name, full, short) in [
+            ("Written by Claude", "9,120", "9K"),
+            ("Stored to read again", "96,000", "96K"),
+        ] {
+            let line = row(&screen, name);
+            assert!(line.contains(full) || line.contains(short), "{line}");
+        }
+    }
+}
+
+#[test]
+fn a_cost_that_is_not_known_says_why() {
+    let mut rig = Rig::open("pitwall");
+    let screen = rig.screen();
+    assert!(screen.contains("Not known"));
+    let transcript = rig.session().transcript.as_mut().unwrap();
+    transcript.unpriced = vec!["new-model".into()];
+    assert!(rig.screen().contains("No price for new-model."));
+    rig.session().transcript = None;
+    let screen = rig.screen();
+    assert!(screen.contains("pitwall can't see how much Codex has used"));
+    assert!(!screen.contains('$'));
+}
+
+#[test]
+fn a_cost_without_a_price_for_every_model_says_at_least() {
+    let mut rig = Rig::open("shop");
+    let transcript = rig.session().transcript.as_mut().unwrap();
+    transcript.unpriced = vec!["new-model".into()];
+    transcript.today.as_mut().unwrap().unpriced = vec!["new-model".into()];
+    let screen = rig.screen();
+    assert!(screen.contains("at least $1.48"), "{screen}");
+    assert!(screen.contains("At least $3.41"), "{screen}");
+    assert!(screen.contains("No price for new-model"), "{screen}");
+}
+
+#[test]
+fn a_cost_is_never_final_while_the_transcript_is_being_read() {
+    let mut rig = Rig::open("shop");
+    assert!(rig.screen().contains("Cost today"));
+    rig.session().reading_transcript = true;
+    let screen = rig.screen();
+    assert!(screen.contains("at least $1.48"), "{screen}");
+    assert!(screen.contains("At least $3.41"), "{screen}");
+    assert!(screen.contains("still reading"), "{screen}");
+
+    let transcript = rig.session().transcript.as_mut().unwrap();
+    transcript.tokens = TokenTotals::default();
+    let today = transcript.today.as_mut().unwrap();
+    for cost in [&mut transcript.cost, &mut today.cost] {
+        cost.as_mut().unwrap().usd = Usd(0);
+    }
+    let screen = rig.screen();
+    assert!(screen.contains("Still adding up"), "{screen}");
+    assert!(!screen.contains('$'), "{screen}");
+    rig.session().reading_transcript = false;
+    let screen = rig.screen();
+    assert!(screen.contains("Estimate $0.00"), "{screen}");
 }
 
 #[test]

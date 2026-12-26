@@ -3,7 +3,7 @@ use pitwall_core::snapshot::Session;
 use ratatui::layout::Rect;
 
 use super::started::Started;
-use super::{State, kit, top, web};
+use super::{State, cost, kit, top, web};
 use crate::tui::actions::{self, Action, StopPlan, Target};
 use crate::tui::screens::{World, words};
 use crate::tui::ui::{Fill, Kind, Surface, Tone, Ui, layout};
@@ -68,14 +68,23 @@ impl Page<'_, '_> {
         let done = self.done_rows(area);
         let pair = area.width >= 76;
         let web = web::height(self.session).min(if pair { 12 } else { 8 });
-        let others = self.head_rows(area) + web + 1 + done + 1;
+        let half = if pair { area.width / 2 - 1 } else { area.width };
+        let cost = cost::height(self.session, half);
+        let side = if pair { web.max(cost) } else { web + 1 + cost };
+        let others = self.head_rows(area) + side + 1 + done + 1;
         let room = PAGE_ROWS.max(area.height).saturating_sub(others);
         let list = self.started.height(room, area.width, self.world);
         let area = ui.at_least(area, others + list);
         let mut area = self.draw_head(ui, area);
         self.started.draw(ui, take(&mut area, list), self.world);
-        let web = take(&mut area, web);
+        let (web, cost) = if pair {
+            let both = layout::columns(take(&mut area, side), 2, 2);
+            (both[0], both[1])
+        } else {
+            (take(&mut area, web), take(&mut area, cost))
+        };
         web::draw(ui, web, self.session, self.state, self.world);
+        cost::draw(ui, cost, self.session);
         if done > 0 {
             draw_done(ui, take(&mut area, done), self.session, self.world);
         }
@@ -85,8 +94,9 @@ impl Page<'_, '_> {
         let done = self.done_rows(area);
         let web = web::height(self.session);
         let side = (area.width * 38 / 128).min(46);
+        let cost = cost::height(self.session, side);
         let left = self.started.height(14, 0, self.world) + 1 + done;
-        let right = web.min(11);
+        let right = web.min(11) + 1 + cost;
         let area = ui.at_least(area, self.head_rows(area) + left.max(right));
         let area = self.draw_head(ui, area);
         let room = area.height.saturating_sub(done + 1);
@@ -97,8 +107,10 @@ impl Page<'_, '_> {
         if done > 0 {
             draw_done(ui, take(&mut left, done), self.session, self.world);
         }
+        let web = web.min(right.height.saturating_sub(cost + 1));
         let web = take(&mut right, web);
         web::draw(ui, web, self.session, self.state, self.world);
+        cost::draw(ui, take(&mut right, cost), self.session);
     }
 }
 
