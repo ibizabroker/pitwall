@@ -12,6 +12,7 @@ pub mod names;
 pub mod platform;
 pub mod prices;
 pub mod protocol;
+pub mod scheduler;
 pub mod settings;
 pub mod snapshot;
 pub mod terminal;

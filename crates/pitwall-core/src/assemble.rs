@@ -76,6 +76,11 @@ impl Assembler {
         }
     }
 
+    pub fn configure(&mut self, settings: &DaemonSettings) {
+        self.thresholds.clone_from(&settings.thresholds);
+        self.config_hash = settings.config_hash();
+    }
+
     pub fn apply(&mut self, partial: Partial) {
         let system = &mut self.system;
         match partial {
