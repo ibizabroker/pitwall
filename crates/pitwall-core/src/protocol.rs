@@ -1,4 +1,6 @@
+use std::fs::Metadata;
 use std::io::{self, BufRead, Write};
+use std::os::unix::fs::MetadataExt;
 use std::path::PathBuf;
 
 use serde::de::value::MapAccessDeserializer;
@@ -182,10 +184,7 @@ fn is_writable(dir: &std::path::Path) -> bool {
         .is_ok_and(|dir| unsafe { libc::access(dir.as_ptr(), libc::W_OK) == 0 })
 }
 
-#[cfg(any(not(target_os = "macos"), test))]
-fn is_private_dir(meta: &std::fs::Metadata, uid: u32) -> bool {
-    use std::os::unix::fs::MetadataExt;
-
+pub(crate) fn is_private_dir(meta: &Metadata, uid: u32) -> bool {
     meta.is_dir() && meta.uid() == uid && meta.mode() & 0o077 == 0
 }
 

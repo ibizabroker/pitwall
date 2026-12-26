@@ -102,6 +102,42 @@ impl ReadingHistory {
             window.readings.extend(recent);
         }
     }
+
+    pub(crate) fn forget_after(&mut self, account: &AccountId, kind: WindowKind, at: UnixMillis) {
+        if let Some(window) = self.windows.get_mut(&(account.clone(), kind)) {
+            window.readings.retain(|kept| kept.observed_at <= at);
+        }
+    }
+
+    pub(crate) fn expire(&mut self, now: UnixMillis, newest_ms: u64) {
+        self.windows.retain(|(_, kind), window| {
+            let keep_ms = keep_ms(window.length_s, *kind);
+            let age = |reading: &Reading| now.0.saturating_sub(reading.observed_at.0);
+            let carried = window.readings.last().and_then(|newest| {
+                let period = &window.readings[period_start(&window.readings)..];
+                carried_reset(period, newest.observed_at)
+            });
+            let mut newest = window.readings.pop();
+            if let Some(newest) = &mut newest
+                && newest.resets_at.is_none()
+            {
+                newest.resets_at = carried;
+            }
+            window.readings.retain(|kept| age(kept) <= keep_ms);
+            let newest = newest.filter(|newest| age(newest) <= keep_ms.max(newest_ms));
+            window.readings.extend(newest);
+            !window.readings.is_empty()
+        });
+    }
+
+    pub(crate) fn thinned(
+        &self,
+    ) -> impl Iterator<Item = (&AccountId, WindowKind, Option<u32>, &Reading)> {
+        self.windows.iter().flat_map(|((account, kind), window)| {
+            thinned(&window.readings, length_ms(window.length_s, *kind))
+                .map(move |reading| (account, *kind, window.length_s, reading))
+        })
+    }
 }
 
 fn keep_ms(length_s: Option<u32>, kind: WindowKind) -> u64 {
