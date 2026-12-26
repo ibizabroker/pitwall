@@ -3,6 +3,7 @@
 pub mod collector;
 pub mod harness;
 pub mod join;
+pub mod limits;
 pub mod names;
 pub mod platform;
 pub mod prices;
