@@ -88,9 +88,13 @@ impl Fixture {
 }
 
 fn sample(reader: &mut OpenCodeReader) -> Result<Vec<Partial>, CollectError> {
+    sample_at(reader, UnixMillis(0))
+}
+
+fn sample_at(reader: &mut OpenCodeReader, wall: UnixMillis) -> Result<Vec<Partial>, CollectError> {
     let ctx = Ctx {
         now: Instant::now(),
-        wall: UnixMillis(0),
+        wall,
         dt: None,
         agent_dirs: &[],
     };
@@ -183,9 +187,72 @@ fn reports_top_level_sessions_with_sub_agent_tokens_and_cost_added() {
             reported_cost: Some(Usd(1_750_001)),
             own_cost: None,
             reading: false,
-            today: None,
+            today: Some(DayUsage {
+                since: local_midnight(UnixMillis(0)),
+                tokens: TokenTotals {
+                    input: 111,
+                    output: 56,
+                    cache_read: 550,
+                    cache_write: 66,
+                    ..TokenTotals::default()
+                },
+                tokens_by_model: Vec::new(),
+                reported_cost: Some(Usd(1_750_001)),
+            }),
         }]
     );
+}
+
+#[test]
+fn an_older_session_counts_today_only_from_a_total_seen_before_today() {
+    const DAY: u64 = 24 * 3_600_000;
+    let now = UnixMillis(1_797_880_000_000);
+    let midnight = local_midnight(now);
+    let yesterday = midnight.0 as i64 - 5_000;
+    let fx = Fixture::new(SCHEMA);
+    for (id, parent) in [("root", None), ("child", Some("root"))] {
+        let tokens = [100, 0, 0, 0, 0];
+        fx.session(Row {
+            id,
+            parent,
+            cost: 1.0,
+            tokens,
+            created: yesterday,
+            updated: yesterday + 1,
+            ..Row::default()
+        });
+    }
+    let mut reader = fx.reader();
+    let today = |reader: &mut OpenCodeReader, now| {
+        let rows = transcripts(&sample_at(reader, now).unwrap());
+        let day = rows[0].today.clone()?;
+        assert_eq!(day.since, local_midnight(now));
+        Some((day.tokens.input, day.reported_cost.unwrap()))
+    };
+    let spend = |id: &str, at: u64| {
+        let sql = "UPDATE session_v2 SET cost = cost + 0.5,
+                       tokens_input = tokens_input + 10, time_updated = ?2 WHERE id = ?1";
+        fx.writer
+            .execute(sql, rusqlite::params![id, at as i64])
+            .unwrap();
+    };
+    assert_eq!(today(&mut reader, now), Some((0, Usd(0))));
+
+    spend("child", yesterday as u64 + 1);
+    assert_eq!(today(&mut reader, now), Some((10, Usd(500_000))));
+
+    spend("child", now.0);
+    assert_eq!(today(&mut reader, now), Some((20, Usd(1_000_000))));
+    assert_eq!(
+        today(&mut fx.reader(), now),
+        None,
+        "a reader that came late"
+    );
+
+    let tomorrow = UnixMillis(now.0 + DAY);
+    assert_eq!(today(&mut reader, tomorrow), Some((0, Usd(0))));
+    spend("root", tomorrow.0);
+    assert_eq!(today(&mut reader, tomorrow), Some((10, Usd(500_000))));
 }
 
 #[test]

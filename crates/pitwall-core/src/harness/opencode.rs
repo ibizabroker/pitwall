@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::ffi::OsString;
 use std::io;
 use std::os::unix::fs::MetadataExt;
@@ -7,8 +8,9 @@ use std::time::Duration;
 use rusqlite::{Connection, OpenFlags, Row};
 
 use crate::collector::{
-    AccountInfo, CollectError, Collector, Ctx, Demand, Partial, Tail, TranscriptState,
+    AccountInfo, CollectError, Collector, Ctx, DayUsage, Demand, Partial, Tail, TranscriptState,
 };
+use crate::harness::day::local_midnight;
 use crate::settings::DaemonSettings;
 use crate::snapshot::{AccountId, Harness, TokenTotals};
 use crate::units::{UnixMillis, Usd};
@@ -53,10 +55,10 @@ SELECT r.id, r.directory,
        END,
        r.time_created, r.time_updated,
        r.time_busy > coalesce(r.time_idle, -1), r.time_idle IS NOT NULL,
-       s.cost, s.tokens_input, s.tokens_output + s.tokens_reasoning,
-       s.tokens_cache_read, s.tokens_cache_write
+       s.id, s.time_created, s.time_updated, s.cost, s.tokens_input,
+       s.tokens_output + s.tokens_reasoning, s.tokens_cache_read, s.tokens_cache_write
 FROM roots r JOIN tree t ON t.root = r.id JOIN session_v2 s ON s.id = t.id
-ORDER BY r.time_updated DESC, r.id
+ORDER BY r.time_updated DESC, r.id, s.id
 ";
 
 pub struct OpenCodeReader {
@@ -64,6 +66,7 @@ pub struct OpenCodeReader {
     db: Option<PathBuf>,
     open: Option<Db>,
     seen: Option<Stamp>,
+    day: DayStart,
 }
 
 impl OpenCodeReader {
@@ -77,6 +80,7 @@ impl OpenCodeReader {
             db,
             open: None,
             seen: None,
+            day: DayStart::default(),
         }
     }
 }
@@ -95,7 +99,7 @@ impl Collector for OpenCodeReader {
         self.interval = interval;
     }
 
-    fn sample(&mut self, _ctx: &Ctx, out: &mut Vec<Partial>) -> Result<(), CollectError> {
+    fn sample(&mut self, ctx: &Ctx, out: &mut Vec<Partial>) -> Result<(), CollectError> {
         let Some(path) = self.db.as_deref() else {
             return Err(CollectError::Unsupported);
         };
@@ -108,7 +112,8 @@ impl Collector for OpenCodeReader {
             }
             Err(e) => return Err(CollectError::Transient(format!("opencode: {e}"))),
         };
-        if self.seen == Some(stamp) {
+        let midnight = local_midnight(ctx.wall);
+        if self.seen == Some(stamp) && self.day.midnight == midnight {
             return Ok(());
         }
         if !stamp.regular {
@@ -123,6 +128,7 @@ impl Collector for OpenCodeReader {
         })?;
         self.open = Some(db);
         self.seen = Some(stamp);
+        self.day.begin(midnight);
 
         let account = account_id(path);
         out.push(Partial::Accounts {
@@ -136,7 +142,10 @@ impl Collector for OpenCodeReader {
         });
         out.push(Partial::Transcripts {
             harness: Harness::OpenCode,
-            rows: rows.into_iter().map(|row| row.state(&account)).collect(),
+            rows: rows
+                .into_iter()
+                .map(|row| row.state(&account, &mut self.day))
+                .collect(),
         });
         Ok(())
     }
@@ -230,10 +239,10 @@ impl Db {
         let mut sessions: Vec<SessionRow> = Vec::new();
         while let Some(row) = rows.next()? {
             let id: String = row.get(0)?;
-            let spent = Spent::read(row)?;
+            let member = Member::read(row)?;
             match sessions.last_mut() {
-                Some(last) if last.id == id => last.spent = last.spent.plus(spent),
-                _ => sessions.push(SessionRow::read(row, path, spent)?),
+                Some(last) if last.id == id => last.members.push(member),
+                _ => sessions.push(SessionRow::read(row, path, member)?),
             }
         }
         Ok(sessions)
@@ -253,29 +262,23 @@ struct SessionRow {
     created: UnixMillis,
     updated: UnixMillis,
     tail: Tail,
+    members: Vec<Member>,
+}
+
+struct Member {
+    id: String,
+    created: UnixMillis,
+    updated: UnixMillis,
     spent: Spent,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 struct Spent {
     dollars: f64,
     tokens: TokenTotals,
 }
 
 impl Spent {
-    fn read(row: &Row) -> rusqlite::Result<Self> {
-        Ok(Self {
-            dollars: row.get::<_, Option<f64>>(7)?.unwrap_or(0.0),
-            tokens: TokenTotals {
-                input: count(row.get(8)?),
-                output: count(row.get(9)?),
-                cache_read: count(row.get(10)?),
-                cache_write: count(row.get(11)?),
-                ..TokenTotals::default()
-            },
-        })
-    }
-
     fn plus(self, other: Self) -> Self {
         Self {
             dollars: self.dollars + other.dollars,
@@ -284,8 +287,56 @@ impl Spent {
     }
 }
 
+impl Member {
+    fn read(row: &Row) -> rusqlite::Result<Self> {
+        Ok(Self {
+            id: row.get(7)?,
+            created: millis(row.get(8)?),
+            updated: millis(row.get(9)?),
+            spent: Spent {
+                dollars: row.get::<_, Option<f64>>(10)?.unwrap_or(0.0),
+                tokens: TokenTotals {
+                    input: count(row.get(11)?),
+                    output: count(row.get(12)?),
+                    cache_read: count(row.get(13)?),
+                    cache_write: count(row.get(14)?),
+                    ..TokenTotals::default()
+                },
+            },
+        })
+    }
+}
+
+#[derive(Default)]
+struct DayStart {
+    midnight: UnixMillis,
+    spent: HashMap<String, (UnixMillis, Spent)>,
+}
+
+impl DayStart {
+    fn begin(&mut self, midnight: UnixMillis) {
+        if self.midnight != midnight {
+            self.midnight = midnight;
+            self.spent.clear();
+        }
+    }
+
+    fn spent_before(&mut self, member: &Member) -> Option<Spent> {
+        if member.created >= self.midnight {
+            return Some(Spent::default());
+        }
+        let known = self.spent.get(&member.id);
+        let seen = known.is_some_and(|(updated, _)| *updated == member.updated);
+        if member.updated < self.midnight && !seen {
+            let start = (member.updated, member.spent);
+            self.spent.insert(member.id.clone(), start);
+        }
+        self.spent.get(&member.id).map(|(_, spent)| *spent)
+    }
+}
+
 impl SessionRow {
-    fn read(row: &Row, path: &Path, spent: Spent) -> rusqlite::Result<Self> {
+    fn read(row: &Row, path: &Path, member: Member) -> rusqlite::Result<Self> {
         let busy: Option<bool> = row.get(5)?;
         let idled: bool = row.get(6)?;
         let tail = match (busy, idled) {
@@ -301,11 +352,19 @@ impl SessionRow {
             created: millis(row.get(3)?),
             updated: millis(row.get(4)?),
             tail,
-            spent,
+            members: vec![member],
         })
     }
 
-    fn state(self, account: &AccountId) -> TranscriptState {
+    fn state(self, account: &AccountId, day: &mut DayStart) -> TranscriptState {
+        let mut total = Spent::default();
+        let mut before = Some(Spent::default());
+        for member in &self.members {
+            total = total.plus(member.spent);
+            let known = day.spent_before(member);
+            before = before.zip(known).map(|(sum, spent)| sum.plus(spent));
+        }
+        let cost = usd(total.dollars);
         TranscriptState {
             account: account.clone(),
             session_id: self.id,
@@ -315,13 +374,18 @@ impl SessionRow {
             last_write: self.updated,
             tail: self.tail,
             tail_at: None,
-            tokens: self.spent.tokens,
+            tokens: total.tokens,
             tokens_by_model: Vec::new(),
             model: self.model,
-            reported_cost: Some(usd(self.spent.dollars)),
+            reported_cost: Some(cost),
             own_cost: None,
             reading: false,
-            today: None,
+            today: before.map(|before| DayUsage {
+                since: day.midnight,
+                tokens: total.tokens.saturating_sub(before.tokens),
+                tokens_by_model: Vec::new(),
+                reported_cost: Some(Usd(cost.0.saturating_sub(usd(before.dollars).0))),
+            }),
         }
     }
 }
