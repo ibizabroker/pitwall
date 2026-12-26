@@ -1,15 +1,24 @@
 use std::collections::HashMap;
-use std::ffi::{c_int, c_void};
-use std::io;
+use std::ffi::{CStr, OsStr, c_char, c_int, c_void};
 use std::mem::{MaybeUninit, size_of};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{FileTypeExt, MetadataExt};
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
+use std::{fs, io};
 
-use crate::collector::{CollectError, Collector, Ctx, Demand, Partial, ProcessSample};
+use crate::collector::{
+    AgentProc, AllowedEnv, CollectError, Collector, Ctx, Demand, Partial, ProcessSample,
+};
+use crate::harness;
 use crate::platform::invocation::{Comm, Invocation, invocation};
 use crate::settings::DaemonSettings;
 use crate::snapshot::process::join_args;
-use crate::snapshot::{ProcKey, Process};
+use crate::snapshot::{Harness, ProcKey, Process};
+use crate::terminal;
 use crate::units::{Bytes, BytesPerSec, Cores, Pid, UnixMillis, Watts};
+
+const MAX_ANCESTORS: usize = 64;
 
 pub struct ProcsCollector {
     focused: Duration,
@@ -17,6 +26,8 @@ pub struct ProcsCollector {
     timebase: Timebase,
     pids: Vec<c_int>,
     procargs: Vec<u8>,
+    names: HashMap<c_int, (c_int, KernelName)>,
+    ttys: Ttys,
     last: Option<Instant>,
     seen: HashMap<ProcKey, Seen>,
 }
@@ -32,6 +43,7 @@ struct Image {
     argc: u16,
     args: Option<String>,
     args_end: Option<u16>,
+    agent: Option<Box<(Harness, AllowedEnv)>>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -54,6 +66,8 @@ impl ProcsCollector {
             timebase,
             pids: Vec::new(),
             procargs: vec![0; arg_max()],
+            names: HashMap::new(),
+            ttys: Ttys::default(),
             last: None,
             seen: HashMap::new(),
         }
@@ -88,10 +102,14 @@ impl Collector for ProcsCollector {
 
         let mut seen = HashMap::with_capacity(self.pids.len());
         let mut rows = Vec::with_capacity(self.pids.len());
+        let mut agents = Vec::new();
+        self.names.clear();
 
-        for &pid in &self.pids {
+        let pids = std::mem::take(&mut self.pids);
+        for &pid in &pids {
             let Some(bsd) = bsd_info(pid) else { continue };
             let name = kernel_name(&bsd);
+            self.names.insert(pid, (bsd.pbi_ppid as c_int, name));
             let Some(usage) = rusage(pid) else { continue };
             let key = proc_key(&bsd);
 
@@ -129,16 +147,44 @@ impl Collector for ProcsCollector {
                     disk_read: Some(rates.read),
                     disk_write: Some(rates.write),
                 });
+                if let Some((harness, env)) = image.agent.as_deref() {
+                    agents.push((key, *harness, env.clone(), bsd.e_tdev));
+                }
             }
             seen.insert(key, Seen { counters, image });
         }
+        self.pids = pids;
         self.seen = seen;
 
         if dt.is_none() {
             return Ok(());
         }
+        let agents = agents
+            .into_iter()
+            .filter_map(|(key, harness, env, tdev)| {
+                let cwd = cwd(key.pid.0 as c_int)?;
+                let tty = self.ttys.path(tdev);
+                let ancestors = ancestors(key.pid.0 as c_int, |pid| {
+                    self.names
+                        .get(&pid)
+                        .map(|(ppid, name)| (*ppid, name_string(name)))
+                        .or_else(|| short_info(pid))
+                });
+                Some(AgentProc {
+                    key,
+                    harness,
+                    cwd,
+                    config_dir: harness::config_dir(harness, &env),
+                    terminal: terminal::detect(&env, tty.as_deref(), &ancestors),
+                })
+            })
+            .collect();
         rows.sort_by_key(|row| row.key);
-        out.push(Partial::Processes(ProcessSample { at: ctx.wall, rows }));
+        out.push(Partial::Processes(ProcessSample {
+            at: ctx.wall,
+            rows,
+            agents,
+        }));
         Ok(())
     }
 }
@@ -172,6 +218,7 @@ fn read_image(pid: c_int, name: KernelName, buf: &mut [u8]) -> Image {
             argc: 0,
             args: None,
             args_end: None,
+            agent: None,
         };
     };
     let argv: Vec<String> = args
@@ -185,6 +232,8 @@ fn read_image(pid: c_int, name: KernelName, buf: &mut [u8]) -> Image {
         is_cut: false,
     };
     let Invocation { exe, argv } = invocation(&path, comm, argv);
+    let agent =
+        harness::identify(&exe, &argv).map(|harness| Box::new((harness, args.allowed_env())));
     let (args, args_end) = join_args(argv.get(1..).unwrap_or_default());
     Image {
         name,
@@ -192,6 +241,7 @@ fn read_image(pid: c_int, name: KernelName, buf: &mut [u8]) -> Image {
         argc: u16::try_from(argv.len().saturating_sub(1)).unwrap_or(u16::MAX),
         args,
         args_end,
+        agent,
     }
 }
 
@@ -201,6 +251,7 @@ const PATH_ALIGN: usize = 8;
 struct ProcArgs<'a> {
     path: &'a [u8],
     argv: Vec<&'a [u8]>,
+    env: Vec<&'a [u8]>,
 }
 
 impl<'a> ProcArgs<'a> {
@@ -211,13 +262,46 @@ impl<'a> ProcArgs<'a> {
         let path = &rest[..path_end];
         let start = (path_end + 1).next_multiple_of(PATH_ALIGN);
         if rest.get(path_end..start)?.iter().any(|&b| b != 0) {
-            let argv = Vec::new();
-            return Some(Self { path, argv });
+            let (argv, env) = (Vec::new(), Vec::new());
+            return Some(Self { path, argv, env });
         }
-        let strings = rest[start..].split(|&b| b == 0);
-        let argv: Vec<&[u8]> = strings.take(argc).collect();
-        (argv.len() == argc).then_some(Self { path, argv })
+        let mut strings = rest[start..].split(|&b| b == 0);
+        let argv: Vec<&[u8]> = strings.by_ref().take(argc).collect();
+        if argv.len() != argc {
+            return None;
+        }
+        let env = strings.take_while(|s| !s.is_empty()).collect();
+        Some(Self { path, argv, env })
     }
+
+    fn allowed_env(&self) -> AllowedEnv {
+        AllowedEnv::from_vars(self.env.iter().filter_map(|entry| {
+            let entry = std::str::from_utf8(entry).ok()?;
+            entry.split_once('=')
+        }))
+    }
+}
+
+fn ancestors(pid: c_int, parent: impl Fn(c_int) -> Option<(c_int, String)>) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut current = parent(pid).map(|(ppid, _)| ppid);
+    while let Some(pid) = current.filter(|&p| p > 0) {
+        let Some((ppid, name)) = parent(pid) else {
+            break;
+        };
+        out.push(name);
+        if out.len() == MAX_ANCESTORS {
+            break;
+        }
+        current = Some(ppid);
+    }
+    out
+}
+
+fn short_info(pid: c_int) -> Option<(c_int, String)> {
+    let info: libc::proc_bsdshortinfo = unsafe { pid_info(pid, libc::PROC_PIDT_SHORTBSDINFO) }?;
+    let comm = info.pbsi_comm.map(|c| c as u8);
+    Some((info.pbsi_ppid as c_int, name_string(&comm)))
 }
 
 fn name_string(name: &[u8]) -> String {
@@ -341,6 +425,20 @@ fn procargs(pid: c_int, buf: &mut [u8]) -> Option<&[u8]> {
     (rc == 0 && len < buf.len()).then(|| &buf[..len])
 }
 
+pub fn environment(pid: u32) -> Option<AllowedEnv> {
+    let mut buf = vec![0; arg_max()];
+    let args = procargs(pid as c_int, &mut buf).and_then(ProcArgs::parse)?;
+    Some(args.allowed_env())
+}
+
+fn cwd(pid: c_int) -> Option<PathBuf> {
+    let info: libc::proc_vnodepathinfo = unsafe { pid_info(pid, libc::PROC_PIDVNODEPATHINFO) }?;
+    let raw = &info.pvi_cdir.vip_path;
+    let bytes = unsafe { std::slice::from_raw_parts(raw.as_ptr().cast::<u8>(), size_of_val(raw)) };
+    let path = CStr::from_bytes_until_nul(bytes).ok()?.to_bytes();
+    (!path.is_empty()).then(|| PathBuf::from(OsStr::from_bytes(path)))
+}
+
 const PROC_ALL_PIDS: u32 = 1;
 
 #[repr(C)]
@@ -351,20 +449,86 @@ struct Timebase {
 
 unsafe extern "C" {
     fn mach_timebase_info(info: *mut Timebase) -> c_int;
+    fn devname_r(dev: libc::dev_t, kind: libc::mode_t, buf: *mut c_char, len: c_int)
+    -> *mut c_char;
+}
+
+#[derive(Default)]
+struct Ttys(HashMap<u32, String>);
+
+impl Ttys {
+    fn path(&mut self, tdev: u32) -> Option<String> {
+        if let Some(path) = self.0.get(&tdev)
+            && is_device(path, tdev)
+        {
+            return Some(path.clone());
+        }
+        let path = tty_path(tdev);
+        match &path {
+            Some(path) => self.0.insert(tdev, path.clone()),
+            None => self.0.remove(&tdev),
+        };
+        path
+    }
+}
+
+fn is_device(path: &str, dev: u32) -> bool {
+    fs::symlink_metadata(path)
+        .is_ok_and(|meta| meta.file_type().is_char_device() && meta.rdev() as u32 == dev)
+}
+
+fn tty_path(tdev: u32) -> Option<String> {
+    if tdev == u32::MAX {
+        return None;
+    }
+    let mut buf = [0 as c_char; 64];
+    let name = unsafe {
+        devname_r(
+            tdev as libc::dev_t,
+            libc::S_IFCHR,
+            buf.as_mut_ptr(),
+            buf.len() as c_int,
+        )
+    };
+    if name.is_null() {
+        return None;
+    }
+    let name = unsafe { CStr::from_ptr(name) }.to_str().ok()?;
+    (!name.is_empty() && !name.starts_with('#')).then(|| format!("/dev/{name}"))
 }
 
 #[cfg(test)]
 mod tests {
-    use std::ffi::c_char;
-
     use super::*;
 
     const PROCARGS: &[u8] = include_bytes!("../../../tests/fixtures/mac-procs/procargs2.bin");
 
     #[test]
-    fn procargs_gives_the_path_and_the_arguments() {
+    fn a_remembered_terminal_is_dropped_when_its_file_is_another_device() {
+        let null = fs::symlink_metadata("/dev/null").unwrap().rdev() as u32;
+        let mut ttys = Ttys::default();
+        assert_eq!(ttys.path(null).as_deref(), Some("/dev/null"));
+        assert_eq!(ttys.0[&null], "/dev/null");
+
+        for wrong in ["/dev/zero", "/dev/no-such-terminal", "/etc/hosts"] {
+            ttys.0.insert(null, wrong.to_owned());
+            assert_eq!(ttys.path(null).as_deref(), Some("/dev/null"));
+        }
+        assert_eq!(ttys.path(u32::MAX), None);
+    }
+
+    #[test]
+    fn procargs_gives_the_arguments_and_only_allowlisted_variables() {
         let parsed = ProcArgs::parse(PROCARGS).unwrap();
         assert_eq!(parsed.argv, [&b"claude"[..], b"--resume", b"two words"]);
+
+        let expected = AllowedEnv {
+            term_program: Some("ghostty".into()),
+            tmux_pane: Some("%3".into()),
+            claude_config_dir: Some("/Users/u/.claude-work".into()),
+            ..AllowedEnv::default()
+        };
+        assert_eq!(parsed.allowed_env(), expected);
     }
 
     #[test]
@@ -391,6 +555,7 @@ mod tests {
             let parsed = ProcArgs::parse(&buf).unwrap();
             assert_eq!(parsed.path, path.as_bytes());
             assert_eq!(parsed.argv, [&b""[..], b"hunter2"], "{path}");
+            assert_eq!(parsed.env, [b"KEY=hunter3"], "{path}");
         }
         let buf = laid_out("/x/a", 3, &["", "", "k", "KEY=hunter3"]);
         assert_eq!(ProcArgs::parse(&buf).unwrap().argv, [&b""[..], b"", b"k"]);
@@ -404,7 +569,7 @@ mod tests {
         buf[4 + "/x/a".len() + 1] = b'h';
         let parsed = ProcArgs::parse(&buf).unwrap();
         assert_eq!(parsed.path, b"/x/a");
-        assert!(parsed.argv.is_empty());
+        assert!(parsed.argv.is_empty() && parsed.env.is_empty());
     }
 
     #[test]
@@ -442,6 +607,28 @@ mod tests {
             Duration::from_secs(2),
         );
         assert_eq!(rates.power, Some(Watts(1.0)));
+    }
+
+    #[test]
+    fn ancestors_walk_up_nearest_first_and_stop_at_launchd() {
+        let parents = HashMap::from([
+            (1, (0, "launchd")),
+            (10, (1, "Terminal")),
+            (20, (10, "login")),
+            (30, (20, "zsh")),
+            (40, (30, "claude")),
+        ]);
+        let parent = |pid| {
+            parents
+                .get(&pid)
+                .map(|&(ppid, name)| (ppid, name.to_owned()))
+        };
+
+        assert_eq!(
+            ancestors(40, parent),
+            ["zsh", "login", "Terminal", "launchd"]
+        );
+        assert!(ancestors(99, parent).is_empty());
     }
 
     fn ctx(now: Instant) -> Ctx<'static> {

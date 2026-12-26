@@ -3,8 +3,8 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use crate::snapshot::{
-    Battery, Cpu, Fans, Gpu, GpuVendor, Harness, Memory, Network, Power, ProcScope, Process,
-    Thermal,
+    Battery, Cpu, Fans, Gpu, GpuVendor, Harness, Memory, Network, Power, ProcKey, ProcScope,
+    Process, TerminalRef, Thermal,
 };
 use crate::units::UnixMillis;
 
@@ -87,6 +87,16 @@ pub enum Partial {
 pub struct ProcessSample {
     pub at: UnixMillis,
     pub rows: Vec<Process>,
+    pub agents: Vec<AgentProc>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct AgentProc {
+    pub key: ProcKey,
+    pub harness: Harness,
+    pub cwd: PathBuf,
+    pub config_dir: Option<PathBuf>,
+    pub terminal: Option<TerminalRef>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]

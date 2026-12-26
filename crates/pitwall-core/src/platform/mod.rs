@@ -9,11 +9,15 @@ use linux as os;
 #[cfg(target_os = "macos")]
 use macos as os;
 
-use crate::collector::Collector;
+use crate::collector::{AllowedEnv, Collector};
 use crate::settings::DaemonSettings;
 
 pub fn collectors(settings: &DaemonSettings) -> Vec<Box<dyn Collector>> {
     os::collectors(settings)
+}
+
+pub fn process_env(pid: u32) -> Option<AllowedEnv> {
+    os::procs::environment(pid)
 }
 
 #[cfg(test)]
@@ -22,6 +26,16 @@ mod tests {
 
     use super::*;
     use crate::collector::{Attention, Demand};
+
+    #[test]
+    fn the_environment_of_a_running_process_is_read_from_the_system() {
+        let own = std::env::vars_os().filter_map(|(name, value)| {
+            Some((name.into_string().ok()?, value.into_string().ok()?))
+        });
+        let own = AllowedEnv::from_vars(own);
+        assert_eq!(process_env(std::process::id()), Some(own));
+        assert_eq!(process_env(u32::MAX), None);
+    }
 
     #[test]
     fn a_changed_interval_gives_every_source_the_cadence_it_would_start_with() {
