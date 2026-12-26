@@ -4,15 +4,19 @@ use std::io::Read;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
-use crate::collector::{AgentProc, Listener, ProcessSample};
+use crate::collector::{AgentProc, Listener, ProcessSample, TranscriptClaim, TranscriptState};
 use crate::snapshot::{
-    AccountId, Activity, Harness, Port, ProcKey, Process, Repo, Session, SessionState,
+    AccountId, Activity, Harness, Port, ProcKey, Process, Repo, Session, SessionState, Transcript,
 };
 use crate::units::{Pid, UnixMillis};
+
+const START_SLACK_MS: u64 = 2_000;
 
 pub fn build_sessions(
     procs: &ProcessSample,
     listeners: &[Listener],
+    transcripts: &[TranscriptState],
+    claims: &[TranscriptClaim],
     prev: &[Session],
     wall: UnixMillis,
 ) -> Vec<Session> {
@@ -41,8 +45,10 @@ pub fn build_sessions(
         .collect();
     let mut claimed: HashSet<ProcKey> = walks.iter().flatten().copied().collect();
 
+    let matches = match_transcripts(&agents, &tree, transcripts, claims);
+
     let mut sessions = Vec::new();
-    for (agent, mut descendants) in agents.iter().zip(walks) {
+    for ((agent, mut descendants), matched) in agents.iter().zip(walks).zip(matches) {
         let before = prev_by_agent.get(&agent.key);
         if let Some(before) = before {
             descendants.extend(tree.claim_survivors(
@@ -51,14 +57,23 @@ pub fn build_sessions(
                 &mut claimed,
             ));
         }
-        sessions.push(live_session(agent, descendants));
+        sessions.push(live_session(agent, descendants, matched));
     }
     for before in prev.iter().filter(|before| !tree.contains(before.agent)) {
         let orphans = tree.claim_survivors(&before.descendants, &agent_keys, &mut claimed);
         if orphans.is_empty() {
             continue;
         }
-        sessions.push(ended_session(before, orphans, wall));
+        let mut session = ended_session(before, orphans, wall);
+        let latest = session
+            .transcript
+            .as_ref()
+            .and_then(|known| transcripts.iter().find(|state| state.path == known.path));
+        if let Some(state) = latest {
+            session.transcript = Some(transcript(state));
+            session.reading_transcript = state.reading;
+        }
+        sessions.push(session);
     }
     for session in &mut sessions {
         session.ports = ports_of(session, listeners);
@@ -67,20 +82,27 @@ pub fn build_sessions(
     sessions
 }
 
-fn live_session(agent: &AgentProc, mut descendants: Vec<ProcKey>) -> Session {
+fn live_session(
+    agent: &AgentProc,
+    mut descendants: Vec<ProcKey>,
+    matched: Option<&TranscriptState>,
+) -> Session {
     descendants.sort();
-    let account = agent.config_dir.as_ref().map(|dir| AccountId {
-        harness: agent.harness,
-        dir: dir.clone(),
-    });
+    let account = match &agent.config_dir {
+        Some(dir) => Some(AccountId {
+            harness: agent.harness,
+            dir: dir.clone(),
+        }),
+        None => matched.map(|state| state.account.clone()),
+    };
     Session {
         agent: agent.key,
         harness: agent.harness,
         account,
         cwd: agent.cwd.clone(),
         repo: find_repo(&agent.cwd),
-        transcript: None,
-        reading_transcript: false,
+        transcript: matched.map(transcript),
+        reading_transcript: matched.is_some_and(|state| state.reading),
         state: SessionState::Live {
             activity: Activity::Unknown,
         },
@@ -100,6 +122,141 @@ fn ended_session(before: &Session, mut orphans: Vec<ProcKey>, wall: UnixMillis) 
         state: SessionState::Ended { ended_at },
         descendants: orphans,
         ..before.clone()
+    }
+}
+
+fn earliest(tree: &Tree, agent: &AgentProc) -> u64 {
+    tree.started_at(agent.key).saturating_sub(START_SLACK_MS)
+}
+
+fn match_transcripts<'t>(
+    agents: &[&AgentProc],
+    tree: &Tree,
+    transcripts: &'t [TranscriptState],
+    claims: &[TranscriptClaim],
+) -> Vec<Option<&'t TranscriptState>> {
+    let earliest = |agent: &AgentProc| earliest(tree, agent);
+    let claimed: Vec<Option<&TranscriptClaim>> = agents
+        .iter()
+        .map(|agent| claim_of(agent, earliest(agent), claims))
+        .collect();
+    let is_claimed = |state: &TranscriptState| claimed.iter().flatten().any(|c| names(c, state));
+    let matches: Vec<Option<&TranscriptState>> = agents
+        .iter()
+        .zip(&claimed)
+        .map(|(agent, claim)| {
+            if let Some(claim) = claim {
+                return transcripts
+                    .iter()
+                    .filter(|state| names(claim, state))
+                    .max_by_key(|state| state.last_write);
+            }
+            let rivals: Vec<(ProcKey, u64)> = agents
+                .iter()
+                .filter(|other| same_slot(agent, other))
+                .map(|other| (other.key, earliest(other)))
+                .collect();
+            let mine: Vec<&TranscriptState> = transcripts
+                .iter()
+                .filter(|state| {
+                    !is_claimed(state)
+                        && could_belong(state, agent, earliest(agent))
+                        && (rivals.len() == 1
+                            || first_record_owner(state, &rivals) == Some(agent.key))
+                })
+                .collect();
+            match mine.as_slice() {
+                [only] => Some(*only),
+                [_, _, ..] if rivals.len() == 1 => newest(&mine),
+                _ => None,
+            }
+        })
+        .collect();
+    matches
+        .iter()
+        .map(|matched| {
+            matched.filter(|state| {
+                let same = |other: &&&TranscriptState| {
+                    other.path == state.path && other.session_id == state.session_id
+                };
+                matches.iter().flatten().filter(same).count() == 1
+            })
+        })
+        .collect()
+}
+
+fn claim_of<'c>(
+    agent: &AgentProc,
+    earliest: u64,
+    claims: &'c [TranscriptClaim],
+) -> Option<&'c TranscriptClaim> {
+    claims
+        .iter()
+        .filter(|claim| {
+            claim.pid == agent.key.pid
+                && claim.account.harness == agent.harness
+                && agent
+                    .config_dir
+                    .as_ref()
+                    .is_none_or(|dir| claim.account.dir == *dir)
+                && claim.written_at.0 >= earliest
+        })
+        .max_by_key(|claim| claim.written_at)
+}
+
+fn names(claim: &TranscriptClaim, state: &TranscriptState) -> bool {
+    claim.session_id == state.session_id && claim.account == state.account
+}
+
+fn same_slot(agent: &AgentProc, other: &AgentProc) -> bool {
+    other.harness == agent.harness && other.cwd == agent.cwd && other.config_dir == agent.config_dir
+}
+
+fn could_belong(state: &TranscriptState, agent: &AgentProc, earliest: u64) -> bool {
+    state.account.harness == agent.harness
+        && state.cwd.as_deref() == Some(agent.cwd.as_path())
+        && agent
+            .config_dir
+            .as_ref()
+            .is_none_or(|dir| state.account.dir == *dir)
+        && state.last_write.0 >= earliest
+}
+
+fn first_record_owner(state: &TranscriptState, rivals: &[(ProcKey, u64)]) -> Option<ProcKey> {
+    let first = state.first_record_at?.0;
+    let mut eligible: Vec<(ProcKey, u64)> = rivals
+        .iter()
+        .copied()
+        .filter(|(_, earliest)| *earliest <= first)
+        .collect();
+    eligible.sort_by_key(|(_, earliest)| *earliest);
+    match eligible.as_slice() {
+        [.., (_, before), (_, last)] if before == last => None,
+        [.., (key, _)] => Some(*key),
+        [] => None,
+    }
+}
+
+fn newest<'t>(states: &[&'t TranscriptState]) -> Option<&'t TranscriptState> {
+    let mut sorted = states.to_vec();
+    sorted.sort_by_key(|state| std::cmp::Reverse(state.last_write));
+    match sorted.as_slice() {
+        [first, second, ..] if first.last_write == second.last_write => None,
+        [first, ..] => Some(*first),
+        [] => None,
+    }
+}
+
+fn transcript(state: &TranscriptState) -> Transcript {
+    Transcript {
+        session_id: state.session_id.clone(),
+        path: state.path.clone(),
+        last_write: state.last_write,
+        tokens: state.tokens,
+        model: state.model.clone(),
+        cost: None,
+        unpriced: Vec::new(),
+        today: None,
     }
 }
 
@@ -176,6 +333,10 @@ impl<'a> Tree<'a> {
 
     fn contains(&self, key: ProcKey) -> bool {
         self.rows.contains_key(&key)
+    }
+
+    fn started_at(&self, key: ProcKey) -> u64 {
+        self.rows.get(&key).map_or(0, |row| row.started_at.0)
     }
 
     fn walk(&self, roots: &[ProcKey], agent_keys: &HashSet<ProcKey>) -> Vec<ProcKey> {

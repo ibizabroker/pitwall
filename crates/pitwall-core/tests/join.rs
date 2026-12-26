@@ -2,9 +2,13 @@ use std::fs;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 
-use pitwall_core::collector::{AgentProc, Listener, ProcessSample};
+use pitwall_core::collector::{
+    AgentProc, Listener, ProcessSample, Tail, TranscriptClaim, TranscriptState,
+};
 use pitwall_core::join::build_sessions;
-use pitwall_core::snapshot::{BindScope, Harness, ProcKey, Process, Repo, Session, SessionState};
+use pitwall_core::snapshot::{
+    AccountId, BindScope, Harness, ProcKey, Process, Repo, Session, SessionState, TokenTotals,
+};
 use pitwall_core::units::{Bytes, Cores, Pid, UnixMillis};
 
 const NOW: u64 = 1_800_000_000_000;
@@ -61,6 +65,8 @@ fn sample(rows: Vec<Process>, agents: Vec<AgentProc>) -> ProcessSample {
 
 struct Join<'a> {
     listeners: &'a [Listener],
+    transcripts: &'a [TranscriptState],
+    claims: &'a [TranscriptClaim],
     prev: &'a [Session],
     wall: u64,
 }
@@ -69,6 +75,8 @@ impl Default for Join<'_> {
     fn default() -> Self {
         Self {
             listeners: &[],
+            transcripts: &[],
+            claims: &[],
             prev: &[],
             wall: NOW,
         }
@@ -77,7 +85,14 @@ impl Default for Join<'_> {
 
 impl Join<'_> {
     fn run(&self, procs: &ProcessSample) -> Vec<Session> {
-        build_sessions(procs, self.listeners, self.prev, UnixMillis(self.wall))
+        build_sessions(
+            procs,
+            self.listeners,
+            self.transcripts,
+            self.claims,
+            self.prev,
+            UnixMillis(self.wall),
+        )
     }
 }
 
@@ -479,4 +494,267 @@ fn a_fifo_planted_as_git_is_no_repo_and_does_not_block() {
         .expect("no open blocked");
     assert_eq!(plain, None);
     assert_eq!(linked_repo.unwrap().branch, None);
+}
+
+fn started(pid: u32) -> u64 {
+    NOW - 600_000 + u64::from(pid) * 1_000
+}
+
+fn transcript(id: &str, cwd: &str, first: Option<u64>, last: u64) -> TranscriptState {
+    TranscriptState {
+        account: AccountId {
+            harness: Harness::ClaudeCode,
+            dir: PathBuf::from("/home/u/.claude"),
+        },
+        session_id: id.into(),
+        path: PathBuf::from(format!("/home/u/.claude/projects/x/{id}.jsonl")),
+        cwd: Some(PathBuf::from(cwd)),
+        first_record_at: first.map(UnixMillis),
+        last_write: UnixMillis(last),
+        tail: Tail::InProgress,
+        tail_at: None,
+        tokens: TokenTotals::default(),
+        tokens_by_model: Vec::new(),
+        model: None,
+        reported_cost: None,
+        own_cost: None,
+        reading: false,
+        today: None,
+    }
+}
+
+fn session_ids(sessions: &[Session]) -> Vec<(u32, Option<String>)> {
+    sessions
+        .iter()
+        .map(|session| {
+            let id = session.transcript.as_ref().map(|t| t.session_id.clone());
+            (session.agent.pid.0, id)
+        })
+        .collect()
+}
+
+fn two_agents_in(cwd: &str) -> ProcessSample {
+    sample(
+        vec![row(1, 0), row(100, 1), row(200, 1)],
+        vec![
+            agent(100, Harness::ClaudeCode, cwd),
+            agent(200, Harness::ClaudeCode, cwd),
+        ],
+    )
+}
+
+#[test]
+fn a_session_gets_the_transcript_of_its_harness_and_cwd_written_since_it_started() {
+    let procs = sample(
+        vec![row(1, 0), row(100, 1)],
+        vec![agent(100, Harness::ClaudeCode, "/work/a")],
+    );
+    let mut codex = transcript("codex", "/work/a", None, NOW);
+    codex.account.harness = Harness::Codex;
+    let mut mine = transcript("mine", "/work/a", Some(started(100) + 5_000), NOW - 1_000);
+    mine.model = Some("model-x".into());
+    mine.reading = true;
+    let transcripts = [
+        transcript("elsewhere", "/work/b", None, NOW),
+        transcript("stale", "/work/a", None, started(100) - 60_000),
+        codex,
+        mine,
+    ];
+    let sessions = Join {
+        transcripts: &transcripts,
+        ..Join::default()
+    }
+    .run(&procs);
+
+    let found = sessions[0].transcript.as_ref().unwrap();
+    assert_eq!(found.session_id, "mine");
+    assert_eq!(found.model.as_deref(), Some("model-x"));
+    assert!(sessions[0].reading_transcript, "its totals are not final");
+    assert_eq!(sessions[0].account, Some(transcripts[0].account.clone()));
+}
+
+#[test]
+fn a_session_alone_in_its_cwd_follows_its_newest_transcript() {
+    let procs = sample(
+        vec![row(1, 0), row(100, 1)],
+        vec![agent(100, Harness::ClaudeCode, "/work/a")],
+    );
+    let transcripts = [
+        transcript("before-clear", "/work/a", Some(started(100)), NOW - 9_000),
+        transcript("after-clear", "/work/a", Some(NOW - 8_000), NOW - 1_000),
+    ];
+    let sessions = Join {
+        transcripts: &transcripts,
+        ..Join::default()
+    }
+    .run(&procs);
+
+    assert_eq!(session_ids(&sessions), [(100, Some("after-clear".into()))]);
+}
+
+#[test]
+fn two_sessions_in_one_cwd_split_transcripts_by_first_record() {
+    let transcripts = [
+        transcript("second", "/work/a", Some(started(200) + 3_000), NOW - 2_000),
+        transcript("first", "/work/a", Some(started(100) + 3_000), NOW - 1_000),
+    ];
+    let sessions = Join {
+        transcripts: &transcripts,
+        ..Join::default()
+    }
+    .run(&two_agents_in("/work/a"));
+
+    assert_eq!(
+        session_ids(&sessions),
+        [(100, Some("first".into())), (200, Some("second".into()))]
+    );
+}
+
+#[test]
+fn an_ambiguous_match_leaves_the_transcript_empty() {
+    let transcripts = [
+        transcript("no-first-record", "/work/a", None, NOW - 2_000),
+        transcript("second", "/work/a", Some(started(200) + 3_000), NOW - 1_000),
+        transcript(
+            "second-again",
+            "/work/a",
+            Some(started(200) + 9_000),
+            NOW - 500,
+        ),
+    ];
+    let sessions = Join {
+        transcripts: &transcripts,
+        ..Join::default()
+    }
+    .run(&two_agents_in("/work/a"));
+
+    assert_eq!(session_ids(&sessions), [(100, None), (200, None)]);
+}
+
+#[test]
+fn a_config_dir_from_the_environment_picks_the_account() {
+    let mut work = agent(100, Harness::ClaudeCode, "/work/a");
+    work.config_dir = Some(PathBuf::from("/home/u/.claude-work"));
+    let procs = sample(vec![row(1, 0), row(100, 1)], vec![work]);
+    let mut other = transcript("work", "/work/a", None, NOW - 3_000);
+    other.account.dir = PathBuf::from("/home/u/.claude-work");
+    let transcripts = [transcript("personal", "/work/a", None, NOW - 1_000), other];
+    let sessions = Join {
+        transcripts: &transcripts,
+        ..Join::default()
+    }
+    .run(&procs);
+
+    assert_eq!(session_ids(&sessions), [(100, Some("work".into()))]);
+    assert_eq!(
+        sessions[0].account.as_ref().unwrap().dir,
+        PathBuf::from("/home/u/.claude-work")
+    );
+}
+
+#[test]
+fn an_ended_session_keeps_its_transcript_and_sees_new_totals() {
+    let procs = sample(
+        vec![row(1, 0), row(100, 1), row(110, 100)],
+        vec![agent(100, Harness::ClaudeCode, "/work/a")],
+    );
+    let mut state = transcript("mine", "/work/a", None, NOW - 1_000);
+    let prev = Join {
+        transcripts: &[state.clone()],
+        ..Join::default()
+    }
+    .run(&procs);
+
+    state.tokens.output = 42;
+    let orphaned = sample(vec![row(1, 0), row(110, 1)], vec![]);
+    let sessions = Join {
+        transcripts: &[state],
+        prev: &prev,
+        ..Join::default()
+    }
+    .run(&orphaned);
+
+    assert_eq!(sessions[0].transcript.as_ref().unwrap().tokens.output, 42);
+}
+
+fn claim(pid: u32, id: &str) -> TranscriptClaim {
+    TranscriptClaim {
+        account: AccountId {
+            harness: Harness::ClaudeCode,
+            dir: PathBuf::from("/home/u/.claude"),
+        },
+        pid: Pid(pid),
+        session_id: id.into(),
+        written_at: UnixMillis(NOW - 1_000),
+    }
+}
+
+fn claimed_ids(claims: &[TranscriptClaim]) -> Vec<(u32, Option<String>)> {
+    let transcripts = [
+        transcript("resumed", "/work/first", Some(1_000), NOW - 5_000),
+        transcript("new", "/work/a", Some(started(200) + 5_000), NOW - 1_000),
+    ];
+    let sessions = Join {
+        transcripts: &transcripts,
+        claims,
+        ..Join::default()
+    }
+    .run(&two_agents_in("/work/a"));
+    session_ids(&sessions)
+}
+
+#[test]
+fn a_transcript_goes_to_the_one_process_that_claims_it() {
+    let mut reused_pid = claim(100, "resumed");
+    reused_pid.written_at = UnixMillis(started(100) - 60_000);
+    let mut other_harness = claim(100, "resumed");
+    other_harness.account.harness = Harness::Codex;
+    let cases = [
+        (
+            "each claims its own",
+            vec![claim(100, "new"), claim(200, "resumed")],
+            Some("new"),
+            Some("resumed"),
+        ),
+        (
+            "a claimed one is not guessed for the other",
+            vec![claim(100, "new")],
+            Some("new"),
+            None,
+        ),
+        (
+            "both claim one",
+            vec![claim(100, "new"), claim(200, "new")],
+            None,
+            None,
+        ),
+        (
+            "an old claim and one of another harness do not count",
+            vec![reused_pid, other_harness],
+            None,
+            Some("new"),
+        ),
+    ];
+    for (name, claims, first, second) in cases {
+        let expected = [(100, first.map(Into::into)), (200, second.map(Into::into))];
+        assert_eq!(claimed_ids(&claims), expected, "{name}");
+    }
+}
+
+#[test]
+fn a_session_whose_claimed_transcript_is_missing_gets_no_other() {
+    let transcripts = [transcript("ended", "/work/a", None, NOW - 1_000)];
+    let procs = sample(
+        vec![row(1, 0), row(100, 1)],
+        vec![agent(100, Harness::ClaudeCode, "/work/a")],
+    );
+    let claims = [claim(100, "not-written-yet")];
+    let sessions = Join {
+        transcripts: &transcripts,
+        claims: &claims,
+        ..Join::default()
+    }
+    .run(&procs);
+
+    assert_eq!(session_ids(&sessions), [(100, None)]);
 }
