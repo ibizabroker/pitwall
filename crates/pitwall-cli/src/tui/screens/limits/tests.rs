@@ -1,8 +1,10 @@
+use std::sync::Arc;
+
 use pitwall_core::snapshot::{
-    Forecast, ForecastOutcome, LiveCheckError, LiveCheckState, Pace, Reading, ReadingSource,
-    ResetTime, UsagePoint, UsageWindow, WindowKind, WindowState,
+    Cost, Forecast, ForecastOutcome, LiveCheckError, LiveCheckState, Pace, Reading, ReadingSource,
+    ResetTime, Session, UsagePoint, UsageWindow, WindowKind, WindowState,
 };
-use pitwall_core::units::{Percent, UnixMillis};
+use pitwall_core::units::{Percent, Pid, UnixMillis, Usd};
 use pitwall_core::{DaemonConfig, DaemonSettings, Snapshot};
 
 use super::*;
@@ -533,4 +535,148 @@ fn an_image_stays_the_same_while_only_the_clock_moves() {
     assert_eq!(seen.len(), 60);
     seen.dedup();
     assert!(seen.len() <= 6, "{} images in a minute", seen.len());
+}
+
+fn spending(costs: &[(&str, &str, u64)]) -> Snapshot {
+    let mut snapshot = with(vec![week()]);
+    let sample = snapshot.sessions[0].clone();
+    let harness = sample.harness;
+    let mut usage = snapshot.usage.to_vec();
+    usage.retain(|a| a.id.harness != harness || Some(&a.id) == sample.account.as_ref());
+    snapshot.usage = usage.into();
+    let session = |(pid, (name, branch, cents)): (u32, &(&str, &str, u64))| {
+        let mut session = sample.clone();
+        session.agent.pid = Pid(pid);
+        let repo = session.repo.as_mut().unwrap();
+        repo.root = format!("/work/{name}").into();
+        repo.branch = Some((*branch).into());
+        let transcript = session.transcript.as_mut().unwrap();
+        let day = transcript.today.as_mut().unwrap();
+        day.cost.as_mut().unwrap().usd = Usd(cents * 10_000);
+        transcript.cost.as_mut().unwrap().usd = Usd(cents * 20_000);
+        session
+    };
+    snapshot.sessions = Arc::new((9000..).zip(costs).map(session).collect());
+    snapshot
+}
+
+fn open(snapshot: &mut Snapshot) -> &mut Vec<Session> {
+    Arc::make_mut(&mut snapshot.sessions)
+}
+
+const COSTS: [(&str, &str, u64); 3] = [
+    ("docs-site", "redesign", 144),
+    ("ml-pipeline", "eval-v2", 607),
+    ("storefront", "checkout-fix", 318),
+];
+
+fn wide(snapshot: &Snapshot) -> String {
+    words_of(&screen(snapshot, &state(), 128))
+}
+
+#[test]
+fn the_cost_card_ranks_the_sessions_and_a_click_opens_one() {
+    let snapshot = spending(&COSTS);
+    let bench = screen(&snapshot, &state(), 128);
+    let text = words_of(&bench);
+    let head = "Where Claude went today ml-pipeline is over half of it. $10.69, an estimate";
+    assert_says(&text, &[head, "Only agents that are open now are counted."]);
+    let at = |name: &str| text.find(name).unwrap();
+    assert!(at("ml-pipeline eval-v2") < at("storefront checkout-fix"));
+    assert!(at("storefront checkout-fix") < at("docs-site redesign"));
+    assert!(
+        bench
+            .hits
+            .shown(&Action::Session(snapshot.sessions[1].agent))
+    );
+}
+
+#[test]
+fn a_cost_that_is_not_complete_says_so_in_its_row_and_in_the_sum() {
+    let mut snapshot = spending(&COSTS);
+    let day = |snapshot: &mut Snapshot, i: usize, usd: Option<u64>| {
+        let transcript = open(snapshot)[i].transcript.as_mut().unwrap();
+        let day = transcript.today.as_mut().unwrap();
+        let cost = day.cost.take();
+        day.cost = usd.and_then(|usd| {
+            cost.map(|cost| Cost {
+                usd: Usd(usd),
+                ..cost
+            })
+        });
+        if usd.is_none() {
+            (transcript.cost, transcript.unpriced) = (None, vec!["new-model".into()]);
+        }
+    };
+    day(&mut snapshot, 0, None);
+    assert_says(
+        &wide(&snapshot),
+        &["at least $9.25, an estimate", "No price"],
+    );
+
+    open(&mut snapshot)[2].reading_transcript = true;
+    day(&mut snapshot, 2, Some(0));
+    let text = wide(&snapshot);
+    let sum = "Where Claude went today at least $6.07, still adding up";
+    assert_says(&text, &[sum, "checkout-fix Still adding up"]);
+    assert!(!text.contains("over half"), "the sum still grows: {text}");
+}
+
+#[test]
+fn the_cost_card_is_left_out_only_when_every_cost_is_known_to_be_nothing() {
+    let mut snapshot = spending(&COSTS.map(|(name, branch, _)| (name, branch, 0)));
+    assert!(!wide(&snapshot).contains("Where Claude"));
+
+    open(&mut snapshot)[2].reading_transcript = true;
+    let mix = "Where Claude went today Still adding up";
+    assert_says(
+        &wide(&snapshot),
+        &[mix, "$0.00", "checkout-fix Still adding up"],
+    );
+}
+
+#[test]
+fn costs_are_all_whole_when_one_has_no_day_of_its_own() {
+    let mut snapshot = spending(&COSTS);
+    open(&mut snapshot)[0].transcript.as_mut().unwrap().today = None;
+    let sum = "Where Claude went so far ml-pipeline is over half of it. $21.38, an estimate";
+    assert_says(&wide(&snapshot), &[sum, "$12.14", "$6.36", "$2.88"]);
+}
+
+#[test]
+fn only_sessions_of_the_big_limits_account_are_in_the_cost_card() {
+    let mut snapshot = spending(&COSTS);
+    open(&mut snapshot)[0].account = None;
+    assert_says(&wide(&snapshot), &["$10.69, an estimate", "docs-site"]);
+
+    let usage = with(vec![week()]).usage;
+    let (label, other) = (usage[0].label.clone(), usage[1].id.clone());
+    snapshot.usage = usage;
+    open(&mut snapshot)[1].account = Some(other);
+    let text = wide(&snapshot);
+    let sum = format!("Where Claude ({label}) went today at least $3.18, an estimate");
+    assert_says(&text, &[&sum]);
+    assert!(!text.contains("ml-pipeline"), "{text}");
+    assert!(!text.contains("docs-site"), "{text}");
+
+    open(&mut snapshot).clear();
+    assert!(!wide(&snapshot).contains("Where Claude"));
+}
+
+#[test]
+fn many_sessions_fit_every_size_and_the_list_scrolls_to_the_last() {
+    let names: Vec<String> = (0..25)
+        .map(|i| format!("{}-{i}", "long-name".repeat(1 + i % 9)))
+        .collect();
+    let costs = (100..)
+        .zip(&names)
+        .map(|(cents, name)| (name.as_str(), "main", cents));
+    let many = spending(&costs.collect::<Vec<_>>());
+    sweep(|ui, area, world| {
+        let snapshot = &many;
+        draw(ui, area, &State::default(), &World { snapshot, ..*world });
+    });
+    let text = wide(&many);
+    assert_says(&text, &["$1.24", "$1.20", "Only agents that are open"]);
+    assert!(!text.contains("$1.00"), "the card is too tall: {text}");
 }
