@@ -6,6 +6,7 @@ pub mod graphics;
 pub mod history;
 pub mod link;
 pub mod pace;
+pub mod saving;
 pub mod screens;
 pub mod shell;
 pub mod stopping;
