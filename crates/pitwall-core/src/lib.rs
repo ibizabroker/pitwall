@@ -1,7 +1,9 @@
 #![warn(clippy::print_stdout)]
 
 pub mod collector;
+pub mod daemon;
 pub mod harness;
+pub mod history;
 pub mod join;
 pub mod limits;
 pub mod names;
