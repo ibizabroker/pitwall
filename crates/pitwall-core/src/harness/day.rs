@@ -1,7 +1,8 @@
 use std::mem::MaybeUninit;
 use std::sync::Arc;
 
-use crate::harness::split::{Prompt, Split};
+use crate::harness::split::Split;
+use crate::prices::Prompt;
 use crate::snapshot::TokenTotals;
 use crate::units::UnixMillis;
 

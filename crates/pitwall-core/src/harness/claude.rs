@@ -18,8 +18,9 @@ use crate::collector::{
 };
 use crate::harness::day::{RecentUsage, local_midnight};
 use crate::harness::own_total::{CostState, OwnTotal, Subagent};
-use crate::harness::split::{Prompt, Split};
+use crate::harness::split::Split;
 use crate::harness::{self, FileStamp, Homes, JsonlTail, parse_timestamp};
+use crate::prices::Prompt;
 use crate::settings::DaemonSettings;
 use crate::snapshot::{
     AccountId, ExtraUsage, Harness, Reading, ReadingSource, ResetTime, TokenTotals, WindowKind,
