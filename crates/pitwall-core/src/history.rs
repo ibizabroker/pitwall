@@ -281,6 +281,10 @@ impl Past {
     }
 }
 
+pub(crate) fn has_expired(events: &[Event], now: UnixMillis) -> bool {
+    events.len() > MAX_EVENTS || !events.iter().all(|event| is_recent(event, now))
+}
+
 fn is_recent(event: &Event, now: UnixMillis) -> bool {
     event.at.0.saturating_add(EVENT_DAYS * DAY_MS) >= now.0
 }

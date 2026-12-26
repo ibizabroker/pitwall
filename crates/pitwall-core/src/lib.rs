@@ -1,6 +1,7 @@
 #![warn(clippy::print_stdout)]
 
 pub mod alerts;
+pub mod assemble;
 pub mod collector;
 pub mod daemon;
 pub mod harness;
