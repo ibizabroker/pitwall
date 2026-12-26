@@ -23,6 +23,7 @@ pub(super) type Row = (
 
 const TABLES: [&[Row]; 4] = [tools::ROWS, apps::ROWS, macos::ROWS, linux::ROWS];
 const TOOLS: Range<usize> = 0..tools::ROWS.len();
+const APPS: Range<usize> = TOOLS.end..TOOLS.end + apps::ROWS.len();
 const PROGRAMS: Range<usize> = TOOLS.end..usize::MAX;
 
 struct Index {
@@ -40,6 +41,10 @@ static INDEX: LazyLock<Index> = LazyLock::new(|| {
 });
 
 const VERB_SPAN: usize = 8;
+
+pub(super) fn app(name: Own<'_>) -> Option<Label<'_>> {
+    find(&APPS, name, &[]).filter(|label| matches!(label.kind, App | Browser | Editor))
+}
 
 pub(super) fn any<'n>(name: Own<'n>, rest: &[&str]) -> Option<Label<'n>> {
     find(&TOOLS, name, rest).or_else(|| find(&PROGRAMS, name, rest))

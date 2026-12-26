@@ -1,5 +1,5 @@
-use pitwall_core::names::ProcessKind::{App, Build, DevServer, Other, System};
-use pitwall_core::names::{ProcessKind, describe, program};
+use pitwall_core::names::ProcessKind::{App, Browser, Build, DevServer, Editor, Other, System};
+use pitwall_core::names::{ProcessKind, app_name, describe, program};
 use pitwall_core::snapshot::{ProcKey, Process};
 use pitwall_core::units::{Bytes, Cores, Pid, UnixMillis};
 
@@ -86,6 +86,7 @@ fn hostile_names_and_cut_paths_are_cleaned_and_bounded() {
             !title.chars().any(|c| c.is_control() || c == '\u{202e}'),
             "{exe:?}"
         );
+        app_name(&process(exe, ""));
     }
     for args in [
         "/x/node_modules/@scope",
@@ -164,4 +165,54 @@ fn linux_services_are_in_plain_words() {
         ("Xwayland", ":0", System, "Window drawing", "Xwayland"),
         ("(sd-pam)", "", System, "Sign-in", "(sd-pam)"),
     ]);
+}
+
+#[test]
+fn browsers_editors_and_terminals_are_named() {
+    check(&[
+        ("Google Chrome", "", Browser, "Chrome", ""),
+        (
+            "Google Chrome Helper (Renderer)",
+            "",
+            Browser,
+            "Chrome",
+            "web page",
+        ),
+        (
+            "chrome",
+            "--type=gpu-process",
+            Browser,
+            "Chrome",
+            "graphics",
+        ),
+        ("firefox", "", Browser, "Firefox", ""),
+        ("Code Helper (Plugin)", "", Editor, "VS Code", "extensions"),
+        ("nvim", "notes.txt", Editor, "Vim", "nvim"),
+        ("Code - Insiders", "", Editor, "VS Code", ""),
+        ("goland", "", Editor, "goland", "code editor"),
+        ("spotify", "", App, "Spotify", ""),
+        ("foot", "", App, "foot", "terminal"),
+        ("Ghostty", "", App, "Ghostty", "terminal"),
+        ("Acme Sync Helper", "", App, "Acme Sync", "helper"),
+        ("frobnicator-linux-x64", "--serve", Other, "frobnicator", ""),
+    ]);
+}
+
+#[test]
+fn helpers_are_grouped_under_their_app() {
+    let cases = [
+        ("Google Chrome", Some("Chrome")),
+        ("Google Chrome Helper (Renderer)", Some("Chrome")),
+        ("Google Chrome Canary", Some("Chrome")),
+        ("Code Helper (Plugin)", Some("VS Code")),
+        ("idea", Some("idea")),
+        ("nano", Some("nano")),
+        ("Acme Sync Helper (GPU)", Some("Acme Sync")),
+        ("Acme Sync", None),
+        ("cargo", None),
+        ("WindowServer", None),
+    ];
+    for (exe, expected) in cases {
+        assert_eq!(app_name(&process(exe, "")).as_deref(), expected, "{exe}");
+    }
 }
