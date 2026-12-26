@@ -3,6 +3,7 @@ pub(crate) mod split;
 use std::path::PathBuf;
 
 use crate::collector::AllowedEnv;
+
 use crate::snapshot::Harness;
 
 pub fn identify(name: &str, argv: &[String]) -> Option<Harness> {

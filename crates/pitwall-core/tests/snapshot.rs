@@ -1,4 +1,5 @@
 use pitwall_core::ViewSettings;
+
 use pitwall_core::snapshot::{
     Harness, MemoryPressure, PressureLevel, SCHEMA, Snapshot, TerminalApp, Threshold, WindowKind,
 };
