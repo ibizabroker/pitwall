@@ -1,5 +1,5 @@
 use pitwall_core::ViewSettings;
-
+use pitwall_core::protocol::{Reply, Response};
 use pitwall_core::snapshot::{
     Harness, MemoryPressure, PressureLevel, SCHEMA, Snapshot, TerminalApp, Threshold, WindowKind,
 };
@@ -123,4 +123,21 @@ fn redact_drops_arguments_and_emails_unless_the_view_asks_for_them() {
         line_format: None,
     });
     assert_eq!(shown, fixture());
+}
+
+#[test]
+fn a_snapshot_reply_carries_version_and_schema_beside_the_payload() {
+    let reply = Reply {
+        daemon_version: "0.0.0".into(),
+        schema: SCHEMA,
+        body: Response::Snapshot {
+            snapshot: Box::new(fixture()),
+        },
+    };
+
+    let line = serde_json::to_string(&reply).unwrap();
+
+    assert!(line.starts_with(r#"{"daemon_version":"0.0.0","schema":1,"body":{"type":"snapshot","#));
+    assert!(!line.contains('\n'));
+    assert_eq!(serde_json::from_str::<Reply>(&line).unwrap(), reply);
 }
