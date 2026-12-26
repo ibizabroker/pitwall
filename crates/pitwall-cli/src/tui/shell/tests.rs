@@ -3,6 +3,7 @@ use pitwall_core::snapshot::{EventKind, ProcKey, ProcScope};
 use pitwall_core::units::{Bytes, Cores};
 
 use super::*;
+use crate::tui::actions::StopPlan;
 use crate::tui::screens::testing::with_world;
 use crate::tui::ui::theme::{Depth, Look};
 
@@ -66,6 +67,12 @@ impl Rig {
         self.mouse(MouseEventKind::Up(MouseButton::Left), at, world);
     }
 
+    fn footer(&mut self, world: &World) -> String {
+        let lines = self.draw(world);
+        let own_row = is_narrow(self.buf.area) && is_roomy(self.buf.area);
+        lines[lines.len() - 1 - usize::from(own_row)..].join("\n")
+    }
+
     fn key(&mut self, code: KeyCode, world: &World) -> Flow {
         let event = Event::Key(KeyEvent::new(code, KeyModifiers::NONE));
         let (flow, _) = self.shell.on_event(event, Some(world));
@@ -126,7 +133,7 @@ fn it_opens_on_machine_and_keys_1_to_5_switch_tabs_and_what_the_daemon_collects(
         assert!(rig.draw(world)[4].contains("Memory is getting tight"));
         assert_eq!(rig.shell.demand().processes, ProcScope::All);
         rig.keys("3", world);
-        assert_eq!(rig.shell.top(), Screen::Tab(View::Processes));
+        assert_eq!(rig.shell.page(), Screen::Tab(View::Processes));
         rig.keys("2", world);
         let demand = rig.shell.demand();
         assert_eq!(
@@ -134,7 +141,7 @@ fn it_opens_on_machine_and_keys_1_to_5_switch_tabs_and_what_the_daemon_collects(
             (ProcScope::SessionsOnly, false)
         );
         rig.keys("5", world);
-        assert_eq!(rig.shell.top(), Screen::Tab(View::Activity));
+        assert_eq!(rig.shell.page(), Screen::Tab(View::Activity));
     });
 }
 
@@ -156,14 +163,18 @@ fn a_click_is_a_press_and_a_release_on_the_same_target() {
         rig.mouse(MouseEventKind::Down(MouseButton::Left), limits, world);
         rig.mouse(MouseEventKind::Up(MouseButton::Left), activity, world);
         assert_eq!(
-            rig.shell.top(),
+            rig.shell.page(),
             Screen::Tab(View::Machine),
             "released elsewhere"
         );
         rig.mouse(MouseEventKind::Up(MouseButton::Left), limits, world);
-        assert_eq!(rig.shell.top(), Screen::Tab(View::Machine), "never pressed");
+        assert_eq!(
+            rig.shell.page(),
+            Screen::Tab(View::Machine),
+            "never pressed"
+        );
         rig.click("Limits", world);
-        assert_eq!(rig.shell.top(), Screen::Tab(View::Limits));
+        assert_eq!(rig.shell.page(), Screen::Tab(View::Limits));
     });
 }
 
@@ -190,19 +201,164 @@ fn tab_and_arrows_move_the_focus_and_enter_presses_it() {
         rig.keys("j", world);
         rig.key(KeyCode::Up, world);
         rig.key(KeyCode::Enter, world);
-        assert_eq!(rig.shell.top(), Screen::Tab(View::Agents));
+        assert_eq!(rig.shell.page(), Screen::Tab(View::Agents));
         for _ in 0..7 {
             rig.key(KeyCode::Tab, world);
         }
         rig.key(KeyCode::BackTab, world);
         rig.key(KeyCode::Enter, world);
         assert_eq!(
-            rig.shell.top(),
+            rig.shell.page(),
             Screen::Settings,
             "Settings follows the tabs"
         );
         rig.key(KeyCode::Esc, world);
-        assert_eq!(rig.shell.top(), Screen::Tab(View::Agents));
+        assert_eq!(rig.shell.page(), Screen::Tab(View::Agents));
+    });
+}
+
+fn open_stop_for_a_live_session(rig: &mut Rig, world: &World) {
+    let agent = world.snapshot.sessions[0].agent;
+    rig.shell.apply(Action::Go(View::Agents), world);
+    rig.shell.apply(Action::AskStop(vec![agent]), world);
+    assert_eq!(rig.shell.top(), Screen::Stop);
+}
+
+fn open_stop_for_a_helper(rig: &mut Rig, world: &World) -> (u16, u16) {
+    let session = &world.snapshot.sessions[0];
+    rig.shell.apply(Action::Go(View::Agents), world);
+    let helper = Action::AskStop(vec![session.descendants[0]]);
+    rig.shell.apply(helper, world);
+    assert_eq!(rig.shell.top(), Screen::Stop);
+    rig.draw(world);
+    let confirm = Action::StopDialog(crate::tui::screens::stop::Msg::Confirm);
+    let button = rig
+        .shell
+        .hits
+        .find(&confirm)
+        .expect("an enabled red button")
+        .rect;
+    (button.x + 1, button.y)
+}
+
+fn click_at(rig: &mut Rig, at: (u16, u16), world: &World) -> Flow {
+    rig.mouse(MouseEventKind::Down(MouseButton::Left), at, world);
+    rig.mouse(MouseEventKind::Up(MouseButton::Left), at, world)
+        .0
+}
+
+#[test]
+fn the_red_button_ignores_a_click_that_comes_right_after_the_dialog_opens() {
+    with_world(|world| {
+        let mut rig = Rig::new(80, 24);
+        let before = Instant::now();
+        let stop = open_stop_for_a_helper(&mut rig, world);
+        assert!(rig.shell.armed_at >= before + ARMING);
+        rig.shell.armed_at = Instant::now() + Duration::from_secs(3600);
+        assert_eq!(click_at(&mut rig, stop, world), Flow::Continue, "too soon");
+        rig.shell.armed_at = Instant::now();
+        let plan = rig.shell.screens.stop.plan.clone().unwrap();
+        assert_eq!(click_at(&mut rig, stop, world), Flow::Stop(plan));
+        assert_eq!(click_at(&mut rig, stop, world), Flow::Continue, "once");
+    });
+}
+
+fn confirm_stop(rig: &mut Rig, world: &World) -> StopPlan {
+    let stop = open_stop_for_a_helper(rig, world);
+    rig.shell.armed_at = Instant::now();
+    match click_at(rig, stop, world) {
+        Flow::Stop(plan) => plan,
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn the_dialog_says_that_it_is_stopping_and_then_what_came_of_it() {
+    with_world(|world| {
+        let mut rig = Rig::new(56, 24);
+        let plan = confirm_stop(&mut rig, world);
+        let busy = rig.draw(world).join("\n");
+        assert!(busy.contains("Stopping "), "{busy}");
+        assert_eq!(rig.key(KeyCode::Tab, world), Flow::Continue);
+        let said = "pitwall's background helper did not answer.".to_string();
+        let stage = Stage::Failed;
+        rig.shell.stopped(Stopped { plan, stage, said });
+        let over = rig.draw(world).join("\n");
+        assert!(over.contains("did not answer"), "{over}");
+        assert!(!over.contains("Stopping "), "{over}");
+        rig.key(KeyCode::Enter, world);
+        assert_eq!(
+            rig.shell.top(),
+            Screen::Tab(View::Agents),
+            "Enter closes it"
+        );
+    });
+}
+
+#[test]
+fn ticks_that_come_to_match_a_stop_do_not_turn_the_dialog_into_it() {
+    with_world(|world| {
+        let mut rig = Rig::new(132, 40);
+        open_stop_for_a_live_session(&mut rig, world);
+        let whole = rig.shell.screens.stop.plan.clone().unwrap();
+        let agent = whole.keys()[0];
+        let plan = whole.without(&[agent].into()).unwrap();
+        rig.shell.screens.stop.busy = Some(plan.clone());
+        let toggle = crate::tui::screens::stop::Msg::Toggle(agent);
+        rig.shell.apply(Action::StopDialog(toggle), world);
+        let other = rig.draw(world).join("\n");
+        assert!(other.contains("Still stopping"), "{other}");
+        let (stage, said) = (Stage::Done, "Stopped 2 processes.".to_string());
+        rig.shell.stopped(Stopped { plan, stage, said });
+        assert_eq!(rig.shell.top(), Screen::Stop, "the user is still choosing");
+        assert!(Instant::now() < rig.shell.armed_at);
+    });
+}
+
+#[test]
+fn a_stop_goes_on_without_its_dialog_and_no_second_one_is_sent() {
+    with_world(|world| {
+        let mut rig = Rig::new(132, 40);
+        let plan = confirm_stop(&mut rig, world);
+        rig.key(KeyCode::Esc, world);
+        assert!(rig.footer(world).contains("Stopping "));
+        let helper = world.snapshot.sessions[0].descendants[0];
+        rig.shell.apply(Action::AskStop(vec![helper]), world);
+        let same = rig.draw(world).join("\n");
+        assert!(same.contains("You can close this"), "the same stop: {same}");
+        let again = Action::Stop(plan.clone());
+        rig.shell.armed_at = Instant::now();
+        assert_eq!(rig.shell.apply(again, world), Flow::Continue);
+        rig.key(KeyCode::Esc, world);
+
+        open_stop_for_a_live_session(&mut rig, world);
+        rig.click("Yes, stop this agent", world);
+        let other = rig.draw(world).join("\n");
+        assert!(other.contains("Still stopping"), "{other}");
+        let said = "Stopped node.".to_string();
+        let stage = Stage::Done;
+        rig.shell.stopped(Stopped { plan, stage, said });
+        let other = rig.draw(world).join("\n");
+        assert!(!other.contains("Still stopping"), "{other}");
+    });
+}
+
+#[test]
+fn a_click_where_the_red_button_was_does_nothing_once_the_dialog_is_gone() {
+    with_world(|world| {
+        let esc = Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        let mut rig = Rig::new(132, 40);
+        let stop = open_stop_for_a_helper(&mut rig, world);
+        rig.shell.armed_at = Instant::now();
+        rig.shell.on_event(esc, Some(world));
+        let sent = click_at(&mut rig, stop, world);
+        assert_eq!(sent, Flow::Continue, "closed with Esc, no frame in between");
+
+        let stop = open_stop_for_a_helper(&mut rig, world);
+        rig.shell.armed_at = Instant::now();
+        rig.shell.on_event(Event::Resize(80, 24), Some(world));
+        let sent = click_at(&mut rig, stop, world);
+        assert_eq!(sent, Flow::Continue, "resized, no frame in between");
     });
 }
 
@@ -232,6 +388,75 @@ fn an_absurdly_wide_terminal_does_not_panic() {
 }
 
 #[test]
+fn the_stop_dialog_opens_at_its_top_after_an_earlier_one_was_scrolled() {
+    with_world(|world| {
+        let mut snapshot = world.snapshot.clone();
+        let first = snapshot.orphans()[0].clone();
+        let mut rows = snapshot.processes.rows.to_vec();
+        let mut keys = Vec::new();
+        for n in 0..30 {
+            let mut row = first.clone();
+            row.key.pid.0 = 60_000 + n;
+            (row.exe, row.args) = (format!("tool-{n:02}"), None);
+            keys.push(row.key);
+            rows.push(row);
+        }
+        rows.sort_by_key(|row| row.key);
+        snapshot.processes.rows = rows;
+        let snapshot = &snapshot;
+        let world = &World { snapshot, ..*world };
+        let mut rig = Rig::new(80, 24);
+        rig.shell.apply(Action::AskStop(keys.clone()), world);
+        let top = rig.draw(world);
+        assert!(top.join("\n").contains("tool-00"), "{top:#?}");
+        rig.key(KeyCode::End, world);
+        let end = rig.draw(world);
+        assert!(end.join("\n").contains("tool-29") && end != top, "{end:#?}");
+        rig.key(KeyCode::Esc, world);
+        rig.shell.apply(Action::AskStop(keys), world);
+        assert_eq!(rig.draw(world), top);
+    });
+}
+
+#[test]
+fn a_stop_plan_does_not_change_while_its_dialog_is_open() {
+    with_world(|world| {
+        let mut rig = Rig::new(132, 40);
+        open_stop_for_a_live_session(&mut rig, world);
+        let plan = rig.shell.screens.stop.plan.clone();
+        let mut later = world.snapshot.clone();
+        later.processes.rows.reverse();
+        later.processes.rows.truncate(2);
+        let world = World {
+            snapshot: &later,
+            ..*world
+        };
+        rig.draw(&world);
+        assert_eq!(rig.shell.screens.stop.plan, plan);
+    });
+}
+
+#[test]
+fn a_resize_keeps_the_view_and_the_ticks() {
+    with_world(|world| {
+        let mut rig = Rig::new(132, 40);
+        open_stop_for_a_live_session(&mut rig, world);
+        rig.click("Yes, stop this agent", world);
+        let small = rig.resize(60, 20, world).join("\n");
+        assert_eq!(rig.shell.top(), Screen::Stop);
+        let confirm = Action::StopDialog(crate::tui::screens::stop::Msg::Confirm);
+        assert!(
+            rig.shell.hits.find(&confirm).is_some(),
+            "the tick survives:\n{small}"
+        );
+        rig.key(KeyCode::Esc, world);
+        rig.keys("3", world);
+        rig.resize(208, 72, world);
+        assert_eq!(rig.shell.page(), Screen::Tab(View::Processes));
+    });
+}
+
+#[test]
 fn a_terminal_that_is_too_small_says_so_and_recovers() {
     with_world(|world| {
         let mut rig = Rig::new(132, 40);
@@ -240,7 +465,7 @@ fn a_terminal_that_is_too_small_says_so_and_recovers() {
         assert!(lines[0].starts_with("pitwall needs more room"));
         assert!(rig.shell.hits.order().is_empty());
         rig.resize(40, 12, world);
-        assert_eq!(rig.shell.top(), Screen::Tab(View::Limits));
+        assert_eq!(rig.shell.page(), Screen::Tab(View::Limits));
         assert!(!rig.shell.hits.order().is_empty());
     });
 }
@@ -344,7 +569,7 @@ fn a_lost_daemon_shows_a_quiet_line_and_keeps_the_last_snapshot_on_screen() {
             let says = down.iter().filter(|line| line.contains(RECONNECTING));
             assert_eq!(says.count(), 1, "{width}x{height}");
             rig.click("Limits", world);
-            assert_eq!(rig.shell.top(), Screen::Tab(View::Limits));
+            assert_eq!(rig.shell.page(), Screen::Tab(View::Limits));
             rig.click("Machine", world);
             assert_eq!(down[4], before[4], "the headline is still there");
             rig.shell.online = true;

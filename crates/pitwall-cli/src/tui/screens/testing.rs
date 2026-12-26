@@ -36,3 +36,7 @@ pub fn with_world(test: impl FnOnce(&World)) {
 pub fn sweep(draw: impl Fn(&mut Ui, Rect, &World)) {
     with_world(|world| testing::sweep(testing::Kind::Page, |ui, area| draw(ui, area, world)));
 }
+
+pub fn sweep_dialog(draw: impl Fn(&mut Ui, Rect, &World)) {
+    with_world(|world| testing::sweep(testing::Kind::Dialog, |ui, area| draw(ui, area, world)));
+}

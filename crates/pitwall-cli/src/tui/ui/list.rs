@@ -79,3 +79,84 @@ impl Ui<'_> {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use pitwall_core::snapshot::ProcKey;
+    use pitwall_core::units::Pid;
+
+    use super::*;
+    use crate::tui::ui::Size;
+    use crate::tui::ui::testing::Bench;
+
+    fn row(pid: u32) -> Action {
+        let pid = Pid(pid);
+        Action::AskStop(vec![ProcKey { pid, start: 1 }])
+    }
+
+    fn draw(bench: &mut Bench, count: u32) -> Vec<usize> {
+        let mut shown = Vec::new();
+        bench.draw(Size::of(20, 4), |ui| {
+            let rows = (0..count).map(row).collect();
+            let list = List {
+                id: "rows",
+                row_height: 1,
+                rows,
+                selected: None,
+            };
+            for (index, area) in ui.list(Rect::new(0, 0, 20, 4), list) {
+                ui.text(area, &format!("row {index}"), Tone::Ink);
+                shown.push(index);
+            }
+        });
+        shown
+    }
+
+    #[test]
+    fn a_whole_row_is_one_target_and_hidden_rows_stay_reachable_by_key() {
+        let mut bench = Bench::new(20, 4);
+        assert_eq!(draw(&mut bench, 10), [0, 1, 2, 3]);
+        assert_eq!(bench.lines()[1], " row 1             │");
+        assert_eq!(bench.hits.at(0, 2).map(|t| &t.action), Some(&row(2)));
+        assert_eq!(bench.hits.at(18, 2).map(|t| &t.action), Some(&row(2)));
+        assert_eq!(bench.hits.order().len(), 10);
+        assert_eq!(bench.hits.wheel_at(5, 3), Some("rows"));
+    }
+
+    #[test]
+    fn the_wheel_scrolls_and_stops_at_the_last_row() {
+        let mut bench = Bench::new(20, 4);
+        bench.memory.wheel("rows", 3);
+        assert_eq!(draw(&mut bench, 10), [3, 4, 5, 6]);
+        bench.memory.wheel("rows", 300);
+        assert_eq!(draw(&mut bench, 10), [6, 7, 8, 9]);
+        bench.memory.wheel("rows", -300);
+        assert_eq!(draw(&mut bench, 10), [0, 1, 2, 3]);
+    }
+
+    #[test]
+    fn a_row_focused_by_key_scrolls_into_view_and_follows_its_process() {
+        let mut bench = Bench::new(20, 4);
+        bench.pointer.focus = Some(row(7));
+        bench.memory.reveal = true;
+        assert_eq!(draw(&mut bench, 10), [4, 5, 6, 7]);
+        assert_eq!(bench.buf[(0, 3)].symbol(), "▌", "the focus mark");
+        bench.memory.reveal = false;
+        bench.memory.wheel("rows", -4);
+        assert_eq!(
+            draw(&mut bench, 10),
+            [0, 1, 2, 3],
+            "the wheel may leave the focus behind"
+        );
+    }
+
+    #[test]
+    fn a_list_that_fits_has_no_scrollbar_and_a_shrunk_one_clamps_its_scroll() {
+        let mut bench = Bench::new(20, 4);
+        bench.memory.wheel("rows", 6);
+        assert_eq!(draw(&mut bench, 3), [0, 1, 2]);
+        assert_eq!(bench.lines()[0], " row 0");
+        let wheel = bench.hits.wheel_at(5, 1);
+        assert_eq!(wheel, None, "the page scrolls instead");
+    }
+}

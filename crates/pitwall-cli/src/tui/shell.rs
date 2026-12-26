@@ -1,13 +1,17 @@
+use std::time::{Duration, Instant};
+
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
 use pitwall_core::protocol::ViewDemand;
+use pitwall_core::snapshot::ProcKey;
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 
 use super::Flow;
-use super::actions::Action;
+use super::actions::{self, Action};
 use super::cost::OwnCost;
 use super::screens::{Overlay, Screen, Screens, View, World, words};
+use super::stopping::{Stage, Stopped};
 use super::ui::hit::{HitMap, Memory, Pointer};
 use super::ui::{
     Cols, Fill, Size, Tab, Theme, Tier, Tone, Ui, Underlay, layout, page_rows, tabs_width,
@@ -15,6 +19,7 @@ use super::ui::{
 
 const PAGE: &str = "page";
 pub const WAITING: &str = "Waiting for the first reading…";
+const ARMING: Duration = Duration::from_millis(600);
 pub const RECONNECTING: &str = "Reconnecting…";
 const TOO_SMALL: &str = "pitwall needs more room: at least 40 columns and 12 rows.";
 
@@ -32,9 +37,13 @@ pub struct Shell {
     pub cost: Option<OwnCost>,
     pub theme: Theme,
     pub tier: Tier,
+    notice: Option<String>,
     pub under: Vec<Underlay>,
     screen: Rect,
     layout: Layout,
+    resume: Option<Action>,
+    ended: Vec<Ended>,
+    armed_at: Instant,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -80,6 +89,11 @@ impl Chrome {
     }
 }
 
+struct Ended {
+    keys: Vec<ProcKey>,
+    said: String,
+}
+
 impl Shell {
     pub fn new(theme: Theme, tier: Tier) -> Self {
         Self {
@@ -96,9 +110,13 @@ impl Shell {
             cost: None,
             theme,
             tier,
+            notice: None,
             under: Vec::new(),
             screen: Rect::default(),
             layout: Layout::Stale,
+            resume: None,
+            armed_at: Instant::now(),
+            ended: Vec::new(),
         }
     }
 
@@ -106,12 +124,18 @@ impl Shell {
         self.layers.last().copied().unwrap_or(Screen::Tab(self.tab))
     }
 
+    fn page(&self) -> Screen {
+        let pages = self.layers.iter().rev().find(|layer| !layer.is_dialog());
+        pages.copied().unwrap_or(Screen::Tab(self.tab))
+    }
+
     pub fn demand(&self) -> ViewDemand {
-        let demand = self.screens.demand(self.top());
+        let page = self.screens.demand(self.page());
+        let open = self.screens.demand(self.top());
         ViewDemand {
             focused: self.focused,
-            processes: demand.processes,
-            usage_visible: demand.usage,
+            processes: page.processes.max(open.processes),
+            usage_visible: page.usage || open.usage,
         }
     }
 
@@ -197,7 +221,10 @@ impl Shell {
                 let before = self.memory.scroll(id);
                 self.memory.wheel(id, isize::from(rows));
                 self.layout = Layout::Stale;
-                if self.usable(Some(world)).is_some() && self.memory.scroll(id) == before {
+                if !self.top().is_dialog()
+                    && self.usable(Some(world)).is_some()
+                    && self.memory.scroll(id) == before
+                {
                     self.scroll_page(rows);
                 }
             }
@@ -215,7 +242,12 @@ impl Shell {
         if let Some((_, id)) = self.hits.list(PAGE) {
             self.memory.set_scroll(id, if end { usize::MAX } else { 0 });
         }
-        self.scroll_page(if end { i16::MAX } else { i16::MIN });
+        let page = !self.top().is_dialog();
+        self.scroll_page(match (page, end) {
+            (false, _) => 0,
+            (true, true) => i16::MAX,
+            (true, false) => i16::MIN,
+        });
     }
 
     fn turn_page(&mut self, down: bool, world: &World) {
@@ -238,6 +270,7 @@ impl Shell {
         if is_interrupt(key) {
             return Flow::Quit;
         }
+        let global = !self.top().is_dialog();
         let action = match key.code {
             KeyCode::Tab | KeyCode::Down | KeyCode::Right | KeyCode::Char('j') => {
                 return self.step(true, world);
@@ -258,9 +291,11 @@ impl Shell {
                 _ => return Flow::Continue,
             },
             KeyCode::Esc => Action::Back,
-            KeyCode::Char('q') => Action::Quit,
-            KeyCode::Char(',') => Action::Open(Overlay::Settings),
-            KeyCode::Char(c @ '1'..='5') => Action::Go(View::ALL[usize::from(c as u8 - b'1')].0),
+            KeyCode::Char('q') if global => Action::Quit,
+            KeyCode::Char(',') if global => Action::Open(Overlay::Settings),
+            KeyCode::Char(c @ '1'..='5') if global => {
+                Action::Go(View::ALL[usize::from(c as u8 - b'1')].0)
+            }
             _ => return Flow::Continue,
         };
         self.apply(action, world)
@@ -289,14 +324,27 @@ impl Shell {
     }
 
     fn open(&mut self, screen: Screen) -> Option<Action> {
-        self.layers.retain(|layer| *layer != screen);
+        self.layers
+            .retain(|layer| !layer.is_dialog() && *layer != screen);
         self.layers.push(screen);
-        self.pointer.focus = None;
+        let before = self.pointer.focus.take();
+        if screen.is_dialog() {
+            self.resume = before;
+        }
+        if screen == Screen::Stop {
+            self.armed_at = Instant::now() + ARMING;
+        }
         self.scroll = 0;
         Some(Screens::shown(screen))
     }
 
+    fn put_notice_away(&mut self) {
+        self.notice = None;
+        self.ended.clear();
+    }
+
     fn apply(&mut self, action: Action, world: &World) -> Flow {
+        self.put_notice_away();
         self.layout = Layout::Stale;
         let mut next = Some(action);
         while let Some(action) = next.take() {
@@ -305,9 +353,14 @@ impl Shell {
                 Action::Quit => return Flow::Quit,
                 Action::Go(view) => Some(self.go(view)),
                 Action::Back => {
-                    self.layers.pop();
-                    self.pointer.focus = None;
+                    let closed = self.layers.pop();
+                    let dialog = closed.is_some_and(|screen| screen.is_dialog());
+                    self.pointer.focus = self.resume.take().filter(|_| dialog);
                     self.scroll = 0;
+                    let busy = self.screens.stop.busy.as_ref();
+                    if let Some(plan) = busy.filter(|_| closed == Some(Screen::Stop)) {
+                        self.notice = Some(format!("{}…", super::screens::stop::stopping(plan)));
+                    }
                     None
                 }
                 Action::Open(overlay) if self.top() == overlay.into() => {
@@ -315,16 +368,77 @@ impl Shell {
                     None
                 }
                 Action::Open(overlay) => self.open(overlay.into()),
+                Action::AskStop(roots) => match actions::plan(world.me, world.snapshot, &roots) {
+                    Some(plan) => {
+                        self.screens.stop.plan = Some(plan);
+                        self.memory.set_scroll("stop", 0);
+                        self.open(Screen::Stop)
+                    }
+                    None => {
+                        let why = actions::nothing_to_stop(world.me, world.snapshot, &roots);
+                        self.notice = Some(why.into());
+                        None
+                    }
+                },
+                Action::Stop(plan) => {
+                    let stop = &mut self.screens.stop;
+                    let armed = Instant::now() >= self.armed_at;
+                    if self.layers.last() == Some(&Screen::Stop) && armed && stop.busy.is_none() {
+                        stop.busy = Some(plan.clone());
+                        self.pointer.focus = None;
+                        return Flow::Stop(plan);
+                    }
+                    None
+                }
                 local => self.screens.update(local, world).unwrap_or(None),
             };
         }
+        if !self.layers.contains(&Screen::Stop) {
+            self.screens.stop.plan = None;
+        }
         Flow::Continue
+    }
+
+    pub fn stopped(&mut self, stopped: Stopped) {
+        self.layout = Layout::Stale;
+        let Stopped { plan, stage, said } = stopped;
+        let stopping = format!("{}…", super::screens::stop::stopping(&plan));
+        self.notice.take_if(|notice| *notice == stopping);
+        let on_top = self.top() == Screen::Stop;
+        let open = on_top && self.screens.stop.follows();
+        self.screens.stop.busy = None;
+        if on_top {
+            self.armed_at = Instant::now() + ARMING;
+        }
+        let keys = plan.keys();
+        self.ended
+            .retain(|ended| !ended.keys.iter().any(|key| keys.contains(key)));
+        if open && stage == Stage::Failed {
+            self.screens.stop.said = Some(said);
+            return;
+        }
+        if open {
+            self.layers.pop();
+            self.pointer.focus = self.resume.take();
+            self.screens.stop.plan = None;
+        }
+        self.ended.push(Ended { keys, said });
+    }
+
+    fn footer_says(&self) -> Option<String> {
+        let ended = self.ended.last().map(|ended| &ended.said);
+        self.notice.as_ref().or(ended).cloned()
     }
 
     pub fn draw(&mut self, buf: &mut Buffer, world: Option<&World>) {
         self.screen = buf.area;
         self.layout = Layout::Fresh;
         self.paint(buf, world);
+        let lost = |focus: &Action| self.hits.find(focus).is_none();
+        if self.top().is_dialog() && self.pointer.focus.as_ref().is_none_or(lost) {
+            self.pointer.focus = self.hits.step(None, true);
+            self.paint(buf, world);
+        }
         self.memory.reveal = false;
     }
 
@@ -338,7 +452,12 @@ impl Shell {
         let cramped = size.cols == Cols::Narrow
             && tabs_width(&tabs[1]) > screen.width.saturating_sub(margins);
         let chrome = Chrome::of(screen, 1 + u16::from(cramped));
-        let shown = self.top();
+        let (shown, top) = (self.page(), self.top());
+        let mut says = self.footer_says();
+        let behind = match top.is_dialog() {
+            true => Tier::Standard,
+            false => self.tier,
+        };
         macro_rules! ui {
             ($buf:expr, $tier:expr) => {
                 Ui {
@@ -355,7 +474,7 @@ impl Shell {
                 }
             };
         }
-        let mut ui = ui!(&mut *buf, self.tier);
+        let mut ui = ui!(&mut *buf, behind);
         ui.fill(screen, Fill::Page);
         if size.too_small() {
             ui.paragraph(screen, TOO_SMALL, Tone::Ink);
@@ -365,12 +484,24 @@ impl Shell {
             Screen::Tab(view) => View::ALL.iter().position(|(v, _)| *v == view),
             _ => None,
         };
-        if let Some(row) = chrome.says.filter(|_| !self.online) {
-            ui.text(row, RECONNECTING, Tone::Mute);
+        if let Some(row) = chrome.says {
+            match says.take() {
+                Some(says) => ui.text(row, &says, Tone::Flag.bold()),
+                None if !self.online => ui.text(row, RECONNECTING, Tone::Mute),
+                None => 0,
+            };
         }
-        header(&mut ui, &chrome, active, &tabs, shown, self.online);
+        header(
+            &mut ui,
+            &chrome,
+            active,
+            &tabs,
+            shown,
+            says.is_some(),
+            self.online,
+        );
         let own = world.zip(self.cost);
-        footer(&mut ui, chrome.footer, self.online, own);
+        footer(&mut ui, chrome.footer, says.as_deref(), self.online, own);
         let Some(world) = world else {
             ui.text(layout::row(chrome.body, 0), WAITING, Tone::Mute);
             return;
@@ -380,7 +511,7 @@ impl Shell {
         let (from, under_from) = (ui.hits.mark(), ui.under.len());
         let tall = Rect::new(0, 0, body.width, body.height.max(page_rows(size.cols)));
         let mut canvas = Buffer::empty(tall);
-        let mut page = ui!(&mut canvas, self.tier);
+        let mut page = ui!(&mut canvas, behind);
         page.fill(tall, Fill::Page);
         let view = Rect {
             height: body.height,
@@ -413,6 +544,9 @@ impl Shell {
             let (at, rows) = (usize::from(scroll), usize::from(body.height));
             ui.scrollbar(bar, at, rows, usize::from(content));
         }
+        if top.is_dialog() {
+            self.screens.draw(top, &mut ui, screen, world);
+        }
     }
 }
 
@@ -437,6 +571,7 @@ fn header(
     active: Option<usize>,
     [tabs, like]: &[Vec<Tab>; 2],
     page: Screen,
+    covered: bool,
     online: bool,
 ) {
     let narrow = ui.size.cols == Cols::Narrow;
@@ -462,7 +597,7 @@ fn header(
     let on = (page == Screen::Settings).then_some(0);
     if !narrow {
         ui.tabs_like(layout::right(rest, 1).0, tabs, like, active);
-    } else if chrome.footer.height > 1 {
+    } else if !covered && chrome.footer.height > 1 {
         let cut = tabs.len().min(3);
         let on = active.filter(|on| *on < cut);
         ui.tabs_like(
@@ -478,7 +613,7 @@ fn header(
             &like[cut..],
             on,
         );
-    } else {
+    } else if !covered {
         ui.tabs_like(chrome.footer, tabs, like, active);
     }
     ui.tabs(links_at, &links, on);
@@ -501,11 +636,21 @@ fn own_use(world: &World, cost: OwnCost, room: u16) -> String {
     format!("pitwall itself: {cpu} of {place}, {mem}")
 }
 
-fn footer(ui: &mut Ui, area: Rect, online: bool, own: Option<(&World, OwnCost)>) {
+fn footer(
+    ui: &mut Ui,
+    area: Rect,
+    notice: Option<&str>,
+    online: bool,
+    own: Option<(&World, OwnCost)>,
+) {
     if ui.size.cols == Cols::Narrow {
+        if let Some(notice) = notice {
+            ui.hits.backdrop(area, Action::Nothing);
+            ui.text(area, notice, Tone::Flag.bold());
+        }
         return;
     }
-    let own = own.map(|(world, cost)| {
+    let own = own.filter(|_| notice.is_none()).map(|(world, cost)| {
         let hint = crate::tui::ui::text::width(HINTS[2]) + 2;
         own_use(world, cost, area.width.saturating_sub(hint))
     });
@@ -515,13 +660,15 @@ fn footer(ui: &mut Ui, area: Rect, online: bool, own: Option<(&World, OwnCost)>)
         ui.right(right, own, Tone::Mute);
     }
     let left = layout::right(left, 2).0;
-    if !online {
-        ui.text(left, RECONNECTING, Tone::Mute);
-        return;
-    }
-    let fits = |hint: &&&str| crate::tui::ui::text::width(hint) <= left.width;
-    let hint = HINTS.iter().find(fits).unwrap_or(&HINTS[3]);
-    ui.text(left, hint, Tone::Mute);
+    match notice {
+        Some(notice) => ui.text(left, notice, Tone::Flag.bold()),
+        None if !online => ui.text(left, RECONNECTING, Tone::Mute),
+        None => {
+            let fits = |hint: &&&str| crate::tui::ui::text::width(hint) <= left.width;
+            let hint = HINTS.iter().find(fits).unwrap_or(&HINTS[3]);
+            ui.text(left, hint, Tone::Mute)
+        }
+    };
 }
 
 #[cfg(test)]
