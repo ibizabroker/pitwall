@@ -23,7 +23,7 @@ fn promises(world: &World) -> [(&'static str, &'static str); 3] {
     [
         (
             "Who is waiting for you",
-            "Agents that need permission or have finished come first.",
+            "Agents that need permission or have finished come first, with a button.",
         ),
         ("What the others are doing", others),
         (

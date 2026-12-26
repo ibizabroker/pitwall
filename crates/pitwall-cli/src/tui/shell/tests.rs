@@ -81,9 +81,9 @@ impl Rig {
         flow
     }
 
-    fn told(&mut self, agent: ProcKey, stage: Stage, said: &str) {
+    fn told(&mut self, agent: ProcKey, stage: Stage, said: &str, world: &World) {
         let (about, said) = (About::Jump(agent), said.into());
-        self.shell.told(News { about, stage, said });
+        self.shell.told(News { about, stage, said }, Some(world));
     }
 
     fn keys(&mut self, keys: &str, world: &World) {
@@ -239,7 +239,7 @@ fn jumping_from_a_dialog_closes_it_so_the_footer_can_be_read() {
         let Flow::Start(Errand::Jump(agent, Err(said))) = flow else {
             panic!("{flow:?}")
         };
-        rig.told(agent, Stage::Failed, &said);
+        rig.told(agent, Stage::Failed, &said, world);
         assert_eq!(rig.shell.top(), Screen::Tab(View::Machine));
         let footer = rig.draw(world).pop().unwrap();
         assert!(footer.contains("That session has ended."), "{footer}");
@@ -247,12 +247,12 @@ fn jumping_from_a_dialog_closes_it_so_the_footer_can_be_read() {
 }
 
 #[test]
-fn the_footer_names_the_agent_on_every_page() {
+fn the_footer_names_the_agent_unless_the_page_says_it_already() {
     with_world(|world| {
         let agent = world.snapshot.sessions[0].agent;
         let mut rig = Rig::new(132, 40);
         rig.draw(world);
-        rig.told(agent, Stage::Busy, "Switching to Rex…");
+        rig.told(agent, Stage::Busy, "Switching to Rex…", world);
         let footer = |rig: &mut Rig| rig.draw(world).pop().unwrap();
         let said = format!(
             "{}: Switching",
@@ -261,6 +261,9 @@ fn the_footer_names_the_agent_on_every_page() {
         assert!(footer(&mut rig).contains(&said));
         rig.keys("4", world);
         assert!(footer(&mut rig).contains(&said), "still under way");
+        rig.keys("2", world);
+        assert!(!footer(&mut rig).contains("Switching"));
+        assert!(rig.draw(world).join("\n").contains(&said), "on the page");
 
         let mut rig = Rig::new(80, 24);
         rig.draw(world);
@@ -269,14 +272,14 @@ fn the_footer_names_the_agent_on_every_page() {
             mux: None,
             tty: None,
         };
-        rig.told(agent, Stage::Busy, &actions::may_ask(&ghostty));
+        rig.told(agent, Stage::Busy, &actions::may_ask(&ghostty), world);
         let asks = "Choose Allow if macOS asks to let your terminal control Gho";
         assert!(footer(&mut rig).contains(asks));
 
         for (height, covers) in [(20, true), (40, false)] {
             let mut rig = Rig::new(56, height);
             rig.draw(world);
-            rig.told(agent, Stage::Busy, "Switching to Rex…");
+            rig.told(agent, Stage::Busy, "Switching to Rex…", world);
             rig.keys("5", world);
             assert!(rig.footer(world).contains("Switching"), "not shown before");
             assert_eq!(!rig.footer(world).contains("Limits"), covers);
@@ -298,6 +301,14 @@ fn glance(rig: &mut Rig) {
     }
 }
 
+fn read_news(rig: &mut Rig, world: &World) {
+    rig.draw(world);
+    rig.shell.presented();
+    let (_, seen) = rig.shell.news.as_mut().unwrap();
+    assert!(seen.0.is_some(), "it is in sight");
+    seen.0 = Instant::now().checked_sub(READING);
+}
+
 #[test]
 fn a_result_is_always_somewhere_in_sight_until_it_was_read() {
     with_world(|world| {
@@ -310,12 +321,12 @@ fn a_result_is_always_somewhere_in_sight_until_it_was_read() {
                         let mut rig = Rig::new(width, height);
                         rig.keys(from, world);
                         if !late {
-                            rig.told(agent, Stage::Failed, said);
+                            rig.told(agent, Stage::Failed, said, world);
                             glance(&mut rig);
                         }
                         rig.keys(to, world);
                         if late {
-                            rig.told(agent, Stage::Failed, said);
+                            rig.told(agent, Stage::Failed, said, world);
                         }
                         rig.shell.scroll = down;
                         let lines = rig.draw(world).join("\n");
@@ -325,6 +336,37 @@ fn a_result_is_always_somewhere_in_sight_until_it_was_read() {
                 }
             }
         }
+    });
+}
+
+#[test]
+fn a_result_that_its_own_page_shows_is_read_there() {
+    with_world(|world| {
+        let agent = world.snapshot.sessions[0].agent;
+        let mut rig = Rig::new(132, 40);
+        rig.keys("2", world);
+        rig.told(agent, Stage::Failed, "Couldn't find it.", world);
+        rig.shell.notice = Some("Not saved.".into());
+        read_news(&mut rig, world);
+        rig.shell.presented();
+        assert!(rig.shell.news.is_none(), "the page has the only copy now");
+        rig.keys("4", world);
+        assert!(!rig.footer(world).contains("Couldn't find it."));
+
+        rig.keys("2", world);
+        rig.told(agent, Stage::Failed, "Couldn't find it.", world);
+        assert_eq!(rig.shell.unread().count(), 1, "leaving now would hide it");
+        let close = Action::Agents(agents::Msg::CloseResult);
+        rig.shell.apply(close, world);
+        assert_eq!(rig.shell.unread().count(), 0, "closing it is reading it");
+        assert!(
+            !rig.draw(world)
+                .join(
+                    "
+"
+                )
+                .contains("Couldn't find it.")
+        );
     });
 }
 
@@ -458,7 +500,7 @@ fn a_long_name_leaves_room_for_where_to_look() {
         for width in [56, 80, 100] {
             let mut rig = Rig::new(width, 24);
             rig.draw(world);
-            rig.told(agent, Stage::Failed, "Look for it in Ghostty.");
+            rig.told(agent, Stage::Failed, "Look for it in Ghostty.", world);
             let footer = rig.footer(world);
             assert!(footer.contains("Look for it in Ghostty."), "{footer}");
         }
@@ -476,7 +518,7 @@ fn news_behind_how_a_stop_ended_is_kept_for_the_next_look() {
             stage: Stage::Failed,
             said: "Couldn't find it.".into(),
         };
-        rig.shell.told(news);
+        rig.shell.told(news, Some(world));
         rig.shell.settled_at = Instant::now();
         rig.keys("1", world);
         let both = rig.footer(world);
@@ -697,6 +739,28 @@ fn a_terminal_that_is_too_small_says_so_and_recovers() {
     });
 }
 
+#[test]
+fn a_short_terminal_scrolls_the_page_so_no_button_is_out_of_reach() {
+    with_world(|world| {
+        let mut rig = Rig::new(80, 16);
+        rig.shell.apply(Action::Go(View::Agents), world);
+        let top = rig.draw(world);
+        let body = (20, 8);
+        assert!(rig.mouse(MouseEventKind::ScrollDown, body, world).1);
+        assert_ne!(rig.draw(world), top);
+        for _ in 0..40 {
+            rig.key(KeyCode::Tab, world);
+            let focus = rig.shell.pointer.focus.clone().unwrap();
+            let target = rig.shell.hits.find(&focus).unwrap();
+            let hidden_row = target.rect.is_empty() && target.home.is_none();
+            assert!(
+                hidden_row || target.rect.height > 0,
+                "{focus:?} is off screen"
+            );
+        }
+    });
+}
+
 fn with_ports(world: &World, agent: ProcKey, count: u64) -> Snapshot {
     let mut snapshot = world.snapshot.clone();
     let mut event = snapshot.events[0].clone();
@@ -868,25 +932,4 @@ fn losing_focus_asks_the_daemon_to_slow_down() {
     assert!(!rig.shell.demand().focused);
     rig.shell.on_event(Event::FocusGained, None);
     assert!(rig.shell.demand().focused);
-}
-
-#[test]
-fn a_short_terminal_scrolls_the_page_so_no_button_is_out_of_reach() {
-    with_world(|world| {
-        let mut rig = Rig::new(80, 16);
-        let top = rig.draw(world);
-        let body = (20, 8);
-        assert!(rig.mouse(MouseEventKind::ScrollDown, body, world).1);
-        assert_ne!(rig.draw(world), top);
-        for _ in 0..40 {
-            rig.key(KeyCode::Tab, world);
-            let focus = rig.shell.pointer.focus.clone().unwrap();
-            let target = rig.shell.hits.find(&focus).unwrap();
-            let hidden_row = target.rect.is_empty() && target.home.is_none();
-            assert!(
-                hidden_row || target.rect.height > 0,
-                "{focus:?} is off screen"
-            );
-        }
-    });
 }

@@ -59,6 +59,7 @@ pub struct Ui<'a> {
     pub(crate) under: &'a mut Vec<Underlay>,
     pub(crate) extent: u16,
     pub(crate) marks: Vec<Mark>,
+    pub(crate) told: Option<Rect>,
 }
 
 impl Ui<'_> {
@@ -190,6 +191,10 @@ impl Ui<'_> {
             }
         }
         rows
+    }
+
+    pub fn told(&mut self, area: Rect) {
+        self.told = Some(area);
     }
 
     pub fn rule(&mut self, area: Rect) {
