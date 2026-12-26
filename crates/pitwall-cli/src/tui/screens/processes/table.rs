@@ -1,11 +1,13 @@
+use std::collections::HashSet;
+
 use pitwall_core::units::{BytesPerSec, UnixMillis};
 use ratatui::layout::Rect;
 
-use super::rows::{self, By, Entry, Line, Owner, RowId, Sort};
+use super::rows::{By, Entry, Line, Owner, RowId, Sort};
 use super::{Msg, State, act, measures_power};
 use crate::tui::actions::Action;
 use crate::tui::screens::{World, words};
-use crate::tui::ui::{Fill, Slim, Surface, Tone, Ui, layout, text};
+use crate::tui::ui::{Fill, Kind, Slim, Surface, Tone, Ui, layout, text};
 
 const LIST: &str = "processes";
 const GAP: u16 = 2;
@@ -99,6 +101,20 @@ pub struct View<'v, 't, 'a> {
     pub world: &'v World<'a>,
     pub roomy: bool,
     pub beside: bool,
+    pub apps: HashSet<RowId>,
+}
+
+fn watched(ui: &Ui) -> Option<RowId> {
+    let row = |action: &Option<Action>| match action {
+        Some(Action::Processes(Msg::Pick(id) | Msg::Press(id) | Msg::Unfold(id))) => {
+            Some(id.clone())
+        }
+        _ => None,
+    };
+    let pointer = &ui.pointer;
+    row(&pointer.pressed)
+        .or_else(|| row(&pointer.hover))
+        .or_else(|| row(&pointer.focus))
 }
 
 impl View<'_, '_, '_> {
@@ -109,13 +125,23 @@ impl View<'_, '_, '_> {
             world,
             roomy,
             beside: panelled,
+            apps,
         } = self;
         let tenth = f32::from(world.snapshot.host.logical_cores.max(1)) / 10.0;
         let scale = entries
             .iter()
             .map(|entry| entry.cpu.0)
             .fold(tenth, f32::max);
-        let lines = rows::lines(entries, &state.query(world));
+        let rows = &world.snapshot.processes;
+        let gone = |id: &RowId| match id {
+            RowId::One(key) => rows.get(*key).is_none(),
+            app => !apps.contains(app),
+        };
+        let mut hold = state.hold.borrow_mut();
+        let pointing = hold.is_pointing(watched(ui).as_ref(), world.now());
+        let held = pointing || state.picked.is_some();
+        let gone = pointing.then_some(&gone as &dyn Fn(&RowId) -> bool);
+        let (lines, stale) = hold.arrange(entries, &state.query(world), held, gone);
 
         let pitch = if roomy { 2 } else { 1 };
         let rows = u16::try_from(lines.len().max(1)).unwrap_or(u16::MAX);
@@ -150,7 +176,7 @@ impl View<'_, '_, '_> {
         };
         let picked = lines
             .iter()
-            .position(|line| state.picked().is_some_and(|id| line.entry.answers_to(id)));
+            .position(|line| state.picked().is_some_and(|id| line.answers_to(id)));
         let fit = usize::from(body.height / pitch);
         let offset = scroll(ui, &lines, fit, &press);
         ui.hits.wheel(body, LIST);
@@ -159,8 +185,8 @@ impl View<'_, '_, '_> {
             let last = state.last.as_ref();
             let last = lines
                 .iter()
-                .find(|line| last.is_some_and(|id| line.entry.answers_to(id)));
-            ui.prefer(press(&last.unwrap_or(&lines[0]).entry.id));
+                .find(|line| last.is_some_and(|id| line.answers_to(id)));
+            ui.prefer(press(last.unwrap_or(&lines[0]).id()));
         }
         let cells = Cells {
             columns: &columns,
@@ -170,7 +196,7 @@ impl View<'_, '_, '_> {
         };
         let mut above = Fill::Card;
         for (index, line) in lines.iter().enumerate() {
-            let action = press(&line.entry.id);
+            let action = press(line.id());
             let slot = index.checked_sub(offset).filter(|slot| *slot < fit);
             if let Some(slot) = slot.and_then(|slot| u16::try_from(slot).ok()) {
                 let whole = Rect {
@@ -191,11 +217,19 @@ impl View<'_, '_, '_> {
             }
             if picked == Some(index) {
                 beside(ui);
-                ui.prefer(press(&line.entry.id));
+                ui.prefer(press(line.id()));
             }
         }
         if lines.len() > fit {
             ui.scrollbar(layout::right(body, 1).1, offset, fit, lines.len());
+        }
+        if stale && state.picked.is_some() {
+            let below = Rect {
+                y: inner.bottom(),
+                height: 1,
+                ..inner
+            };
+            paused(ui, frame(below));
         }
     }
 }
@@ -204,13 +238,22 @@ fn frame(row: Rect) -> Rect {
     layout::left(layout::right(row, 2).0, 1).1
 }
 
+fn paused(ui: &mut Ui, area: Rect) {
+    let (words, button) = layout::right(area, 8);
+    if words.width > 36 {
+        let why = "Rows stay put while one is open.";
+        ui.right(layout::right(words, 2).0, why, Tone::Mute);
+    }
+    ui.button(button, "Sort now", Kind::Link, act(Msg::Settle));
+}
+
 fn scroll(ui: &mut Ui, lines: &[Line], fit: usize, press: &dyn Fn(&RowId) -> Action) -> usize {
     let last = lines.len().saturating_sub(fit);
     let mut offset = ui.memory.scroll(LIST).min(last);
     if ui.memory.reveal && fit > 0 {
         let focused = lines
             .iter()
-            .position(|line| ui.touch(&press(&line.entry.id)).focus);
+            .position(|line| ui.touch(&press(line.id())).focus);
         if let Some(row) = focused {
             offset = offset.clamp((row + 1).saturating_sub(fit), row);
         }
@@ -312,23 +355,30 @@ impl Cells<'_, '_> {
         }
         ui.hits.press(row, action);
         self.draw(ui, frame(layout::row(place.whole, 0)), line);
-        let entry = &line.entry;
-        if entry.is_app() {
-            let arrow = layout::left(first, 3).0;
-            ui.hits.backdrop(arrow, act(Msg::Unfold(entry.id.clone())));
-        }
-        if place.layout == RowLayout::OwnerBelow {
-            let below = layout::left(frame(layout::row(place.whole, 1)), 2).1;
-            let (owner, tone) = owner(entry.lead().owner);
-            let tone = if tone == Tone::Ink { Tone::Mute } else { tone };
-            ui.text(below, &owner, tone);
+        if let Line::Live { entry, .. } = line {
+            if entry.is_app() {
+                let arrow = layout::left(first, 3).0;
+                ui.hits.backdrop(arrow, act(Msg::Unfold(entry.id.clone())));
+            }
+            if place.layout == RowLayout::OwnerBelow {
+                let below = layout::left(frame(layout::row(place.whole, 1)), 2).1;
+                let (owner, tone) = owner(entry.lead().owner);
+                let tone = if tone == Tone::Ink { Tone::Mute } else { tone };
+                ui.text(below, &owner, tone);
+            }
         }
         fill
     }
 
     fn draw(&self, ui: &mut Ui, frame: Rect, line: &Line) {
-        let Line { entry, child, open } = line;
-        let (child, open) = (*child, *open);
+        let (entry, child, open) = match line {
+            Line::Live { entry, child, open } => (entry, *child, *open),
+            Line::Gone { name, .. } => {
+                let at = layout::left(self.columns[0].in_row(frame), 2).1;
+                ui.text(at, &format!("{name} (ended)"), Tone::Mute);
+                return;
+            }
+        };
         for column in self.columns {
             let at = column.in_row(frame);
             match column.by {
