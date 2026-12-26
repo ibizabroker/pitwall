@@ -1,3 +1,5 @@
+pub(crate) mod split;
+
 use std::path::PathBuf;
 
 use crate::collector::AllowedEnv;
