@@ -2,6 +2,7 @@
 
 pub mod alerts;
 pub mod assemble;
+pub mod client;
 pub mod collector;
 pub mod daemon;
 pub mod harness;
