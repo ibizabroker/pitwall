@@ -1,5 +1,5 @@
 pub mod applescript;
-
+pub mod cli;
 pub mod cmd;
 
 use std::path::PathBuf;
@@ -246,14 +246,32 @@ pub enum JumpLevel {
 }
 
 pub fn jump(target: &TerminalRef, attempt: &Attempt) -> JumpOutcome {
-    let level =
-        applescript::jump(target, attempt).or_else(|| applescript::activate(&target.app, attempt));
-    match level {
+    match focus_app(target, attempt) {
         Some(level) => JumpOutcome::Focused { level },
         None => JumpOutcome::TextOnly {
             location: location(target),
         },
     }
+}
+
+fn focus_app(target: &TerminalRef, attempt: &Attempt) -> Option<JumpLevel> {
+    if let Some(level) = cli::jump(target, attempt) {
+        show_pane(target, attempt);
+        return Some(level);
+    }
+    applescript::jump(target, attempt).or_else(|| applescript::activate(&target.app, attempt))
+}
+
+fn show_pane(target: &TerminalRef, attempt: &Attempt) {
+    if let TerminalApp::Rex { block } = &target.app
+        && cfg!(target_os = "macos")
+    {
+        let session = cli::rex_session(block, attempt);
+        if session.is_some_and(|s| applescript::show_rex_session(&s, attempt)) {
+            return;
+        }
+    }
+    applescript::activate(&target.app, attempt);
 }
 
 pub fn location(target: &TerminalRef) -> String {

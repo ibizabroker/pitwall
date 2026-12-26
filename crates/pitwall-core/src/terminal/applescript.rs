@@ -20,6 +20,10 @@ pub fn activate(app: &TerminalApp, attempt: &Attempt) -> Option<JumpLevel> {
     (found == FOUND).then_some(JumpLevel::App)
 }
 
+pub fn show_rex_session(session: &str, attempt: &Attempt) -> bool {
+    rex_show(session).run(attempt).as_deref() == Some(FOUND)
+}
+
 const FOUND: &str = "found";
 
 pub fn bundle_id(app: &TerminalApp) -> Option<&'static str> {
@@ -122,6 +126,29 @@ pub fn ghostty(tty: &str) -> Cmd {
     )
 }
 
+pub fn rex_show(session: &str) -> Cmd {
+    let uuid = session.rsplit(':').next().unwrap_or_default();
+    osascript(
+        &[
+            "on run argv",
+            "set wantedId to item 1 of argv",
+            "if wantedId is \"\" then return \"missing\"",
+            "if application id \"com.superlogical.rex\" is not running then return \"missing\"",
+            "tell application id \"com.superlogical.rex\"",
+            "repeat with s in sessions",
+            "if id of s contains wantedId then",
+            "show s",
+            "return \"found\"",
+            "end if",
+            "end repeat",
+            "end tell",
+            "return \"missing\"",
+            "end run",
+        ],
+        &[uuid],
+    )
+}
+
 pub fn apple_terminal(tty: &str) -> Cmd {
     osascript(
         &[
@@ -189,6 +216,7 @@ mod tests {
             ghostty("/dev/ttys1"),
             apple_terminal("/dev/ttys1"),
             iterm2("", "/dev/ttys1"),
+            rex_show("session:0a1b"),
             activate_cmd("com.apple.Terminal"),
         ] {
             assert!(script(&cmd).contains("is not running then return"));
