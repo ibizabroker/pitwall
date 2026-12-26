@@ -81,6 +81,15 @@ impl Ui<'_> {
         self.hits.quiet = false;
     }
 
+    pub fn at_least(&mut self, area: Rect, rows: u16) -> Rect {
+        let height = area
+            .height
+            .max(rows)
+            .min(self.buf.area.height.saturating_sub(area.y));
+        self.extent = self.extent.max(area.y + height);
+        Rect { height, ..area }
+    }
+
     pub fn prefer(&mut self, action: Action) {
         self.hits.preferred = Some(action);
     }

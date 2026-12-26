@@ -1,4 +1,25 @@
+use pitwall_core::snapshot::{Harness, Session};
 use pitwall_core::units::Bytes;
+
+pub fn agent_name(harness: Harness) -> &'static str {
+    match harness {
+        Harness::ClaudeCode => "Claude",
+        Harness::Codex => "Codex",
+        Harness::OpenCode => "OpenCode",
+        Harness::Unknown => "Agent",
+    }
+}
+
+pub fn session_name(session: &Session) -> String {
+    let path = session
+        .repo
+        .as_ref()
+        .map_or(&session.cwd, |repo| &repo.root);
+    path.file_name().map_or_else(
+        || path.display().to_string(),
+        |name| name.to_string_lossy().into_owned(),
+    )
+}
 
 pub fn memory(bytes: Bytes) -> String {
     const MB: f64 = 1024.0 * 1024.0;

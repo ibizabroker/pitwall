@@ -7,7 +7,7 @@ use ratatui::layout::Rect;
 use super::Flow;
 use super::actions::Action;
 use super::cost::OwnCost;
-use super::screens::{Demand, Overlay, Screen, View, World, not_ready, words};
+use super::screens::{Overlay, Screen, Screens, View, World, words};
 use super::ui::hit::{HitMap, Memory, Pointer};
 use super::ui::{
     Cols, Fill, Size, Tab, Theme, Tier, Tone, Ui, Underlay, layout, page_rows, tabs_width,
@@ -21,6 +21,7 @@ const TOO_SMALL: &str = "pitwall needs more room: at least 40 columns and 12 row
 pub struct Shell {
     tab: View,
     layers: Vec<Screen>,
+    pub screens: Screens,
     pointer: Pointer,
     hits: HitMap,
     memory: Memory,
@@ -84,6 +85,7 @@ impl Shell {
         Self {
             tab: View::Machine,
             layers: Vec::new(),
+            screens: Screens::default(),
             pointer: Pointer::default(),
             hits: HitMap::default(),
             memory: Memory::default(),
@@ -105,7 +107,7 @@ impl Shell {
     }
 
     pub fn demand(&self) -> ViewDemand {
-        let demand = Demand::SESSIONS;
+        let demand = self.screens.demand(self.top());
         ViewDemand {
             focused: self.focused,
             processes: demand.processes,
@@ -180,7 +182,7 @@ impl Shell {
                 if self.hits.order().contains(&&action) {
                     self.pointer.focus = Some(action.clone());
                 }
-                (self.apply(action), true)
+                (self.apply(action, world), true)
             }
             MouseEventKind::ScrollDown => (Flow::Continue, self.wheel(mouse, 3, world)),
             MouseEventKind::ScrollUp => (Flow::Continue, self.wheel(mouse, -3, world)),
@@ -261,7 +263,7 @@ impl Shell {
             KeyCode::Char(c @ '1'..='5') => Action::Go(View::ALL[usize::from(c as u8 - b'1')].0),
             _ => return Flow::Continue,
         };
-        self.apply(action)
+        self.apply(action, world)
     }
 
     fn step(&mut self, forward: bool, world: &World) -> Flow {
@@ -278,35 +280,43 @@ impl Shell {
         Flow::Continue
     }
 
-    fn go(&mut self, view: View) {
+    fn go(&mut self, view: View) -> Action {
         self.tab = view;
         self.layers.clear();
         self.pointer.focus = None;
         self.scroll = 0;
+        Screens::shown(Screen::Tab(view))
     }
 
-    fn open(&mut self, screen: Screen) {
+    fn open(&mut self, screen: Screen) -> Option<Action> {
         self.layers.retain(|layer| *layer != screen);
         self.layers.push(screen);
         self.pointer.focus = None;
         self.scroll = 0;
+        Some(Screens::shown(screen))
     }
 
-    fn apply(&mut self, action: Action) -> Flow {
+    fn apply(&mut self, action: Action, world: &World) -> Flow {
         self.layout = Layout::Stale;
-        match action {
-            Action::Nothing => {}
-            Action::Quit => return Flow::Quit,
-            Action::Go(view) => self.go(view),
-            Action::Back => {
-                self.layers.pop();
-                self.pointer.focus = None;
-                self.scroll = 0;
-            }
-            Action::Open(overlay) if self.top() == overlay.into() => {
-                self.layers.pop();
-            }
-            Action::Open(overlay) => self.open(overlay.into()),
+        let mut next = Some(action);
+        while let Some(action) = next.take() {
+            next = match action {
+                Action::Nothing => None,
+                Action::Quit => return Flow::Quit,
+                Action::Go(view) => Some(self.go(view)),
+                Action::Back => {
+                    self.layers.pop();
+                    self.pointer.focus = None;
+                    self.scroll = 0;
+                    None
+                }
+                Action::Open(overlay) if self.top() == overlay.into() => {
+                    self.layers.pop();
+                    None
+                }
+                Action::Open(overlay) => self.open(overlay.into()),
+                local => self.screens.update(local, world).unwrap_or(None),
+            };
         }
         Flow::Continue
     }
@@ -361,10 +371,10 @@ impl Shell {
         header(&mut ui, &chrome, active, &tabs, shown, self.online);
         let own = world.zip(self.cost);
         footer(&mut ui, chrome.footer, self.online, own);
-        if world.is_none() {
+        let Some(world) = world else {
             ui.text(layout::row(chrome.body, 0), WAITING, Tone::Mute);
             return;
-        }
+        };
         let body = chrome.body;
         ui.hits.wheel(body, PAGE);
         let (from, under_from) = (ui.hits.mark(), ui.under.len());
@@ -376,7 +386,7 @@ impl Shell {
             height: body.height,
             ..tall
         };
-        not_ready(&mut page, view);
+        self.screens.draw(shown, &mut page, view, world);
         let content = page.extent.max(body.height);
         self.body_rows = body.height;
         self.scroll = self.scroll.min(content - body.height);
