@@ -1,8 +1,8 @@
 use pitwall_cli::clock::Clock;
 use pitwall_core::names::ProcessKind;
 use pitwall_core::snapshot::{
-    Activity, Cost, CostBasis, Harness, Mux, Session, SessionState, TerminalApp, TerminalRef,
-    WaitReason,
+    Account, AccountId, Activity, Cost, CostBasis, Harness, Mux, Session, SessionState,
+    TerminalApp, TerminalRef, WaitReason, WindowKind,
 };
 use pitwall_core::units::{Bytes, UnixMillis, Usd};
 
@@ -144,6 +144,12 @@ pub fn rows(says: &str, width: u16) -> u16 {
     wrap(says, width).0
 }
 
+pub fn settle(says: &str, width: u16) -> u16 {
+    let (rows, _) = wrap(says, width);
+    let fits = |width: &u16| matches!(wrap(says, *width), (r, last) if r == rows && last > 1);
+    (width / 2..=width).rev().find(fits).unwrap_or(width)
+}
+
 fn wrap(says: &str, width: u16) -> (u16, usize) {
     let (mut rows, mut used, mut words) = (1, 0, 0);
     for word in says.split_whitespace() {
@@ -155,6 +161,80 @@ fn wrap(says: &str, width: u16) -> (u16, usize) {
         words += 1;
     }
     (rows, words)
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct LimitName {
+    pub agent: &'static str,
+    pub span: String,
+    pub account: Option<String>,
+}
+
+pub fn limit_name(
+    usage: &[Account],
+    account: &AccountId,
+    kind: WindowKind,
+    length_s: Option<u32>,
+) -> LimitName {
+    let known = usage.iter().find(|a| a.id == *account);
+    let with_limits = usage
+        .iter()
+        .filter(|a| a.id.harness == account.harness && !a.windows.is_empty());
+    let label = known.filter(|_| with_limits.count() > 1);
+    let window = known.and_then(|a| a.windows.iter().find(|w| w.kind == kind));
+    let length_s = length_s.or(window.and_then(|w| w.length_s));
+    LimitName {
+        agent: agent_name(account.harness),
+        span: span(kind, length_s),
+        account: label.map(|a| a.label.clone()),
+    }
+}
+
+impl LimitName {
+    pub fn title(&self) -> String {
+        self.label(self.agent)
+    }
+
+    pub fn owned(&self) -> String {
+        self.label(&format!("{}'s", self.agent))
+    }
+
+    fn label(&self, agent: &str) -> String {
+        let account = self.account.as_ref();
+        let account = account.map_or(String::new(), |label| format!(" ({label})"));
+        format!("{agent} {}{account}", self.span)
+    }
+
+    pub fn verb<'v>(&self, one: &'v str, many: &'v str) -> &'v str {
+        if self.span.ends_with("hours") || self.span.ends_with("days") {
+            many
+        } else {
+            one
+        }
+    }
+}
+
+fn span(kind: WindowKind, length_s: Option<u32>) -> String {
+    const HOUR: u32 = 3600;
+    const DAY: u32 = 24 * HOUR;
+    let length = match length_s {
+        None | Some(0) => None,
+        Some(DAY) => Some("day".to_string()),
+        Some(HOUR) => Some("hour".to_string()),
+        Some(s) if s == 7 * DAY => Some("week".to_string()),
+        Some(s) if (28 * DAY..=31 * DAY).contains(&s) => Some("month".to_string()),
+        Some(s) if s % DAY == 0 => Some(format!("{} days", s / DAY)),
+        Some(s) if s % HOUR == 0 => Some(format!("{} hours", s / HOUR)),
+        Some(_) => None,
+    };
+    match kind {
+        WindowKind::ClaudeSevenDayOpus => "Opus week".into(),
+        WindowKind::ClaudeSevenDaySonnet => "Sonnet week".into(),
+        WindowKind::ClaudeFiveHour => "5 hours".into(),
+        WindowKind::ClaudeSevenDay => "week".into(),
+        WindowKind::CodexSecondary => length.unwrap_or_else(|| "second limit".into()),
+        WindowKind::CodexPrimary | WindowKind::Unknown => length.unwrap_or_else(|| "limit".into()),
+    }
 }
 
 pub fn if_stopped(kind: ProcessKind) -> &'static str {
@@ -369,5 +449,25 @@ mod tests {
         assert_eq!(after(5_000), NOT_SURE);
         session.transcript = None;
         assert_eq!(doing(&session, UnixMillis(written)).0, NOT_SURE);
+    }
+
+    #[test]
+    fn a_limit_is_named_by_its_length_and_by_its_account_when_there_are_several() {
+        with_world(|world| {
+            let mut usage = world.snapshot.usage.to_vec();
+            let claude = usage[0].id.clone();
+            let name = limit_name(&usage, &claude, WindowKind::ClaudeSevenDay, None);
+            assert_eq!(name.owned(), "Claude's week");
+            assert_eq!(name.verb("runs", "run"), "runs");
+            usage[1].windows = usage[0].windows.clone();
+            let name = limit_name(&usage, &claude, WindowKind::ClaudeFiveHour, None);
+            assert_eq!(name.title(), "Claude 5 hours (claude)");
+            assert_eq!(name.verb("runs", "run"), "run");
+        });
+        let codex = |length| span(WindowKind::CodexPrimary, length);
+        assert_eq!(codex(Some(30 * 86_400)), "month");
+        assert_eq!(codex(Some(3 * 86_400)), "3 days");
+        assert_eq!(codex(None), "limit");
+        assert_eq!(codex(Some(1000)), "limit");
     }
 }

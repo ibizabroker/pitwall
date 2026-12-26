@@ -146,6 +146,8 @@ fn it_opens_on_machine_and_keys_1_to_5_switch_tabs_and_what_the_daemon_collects(
             (demand.processes, demand.usage_visible),
             (ProcScope::All, false)
         );
+        rig.keys("4", world);
+        assert!(rig.shell.demand().usage_visible);
         rig.keys("2", world);
         let demand = rig.shell.demand();
         assert_eq!(
