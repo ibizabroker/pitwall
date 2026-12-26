@@ -1,3 +1,6 @@
+#[cfg(test)]
+pub mod testing;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum View {
     Machine,
