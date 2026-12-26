@@ -6,11 +6,12 @@ use std::time::{Duration, Instant};
 
 use pitwall_core::DaemonSettings;
 use pitwall_core::collector::{CollectError, Collector, Ctx, Partial};
+use pitwall_core::platform::linux::battery::BatteryCollector;
 use pitwall_core::platform::linux::cpu::CpuCollector;
 use pitwall_core::platform::linux::memory::MemoryCollector;
 use pitwall_core::platform::linux::net::NetCollector;
-use pitwall_core::snapshot::{CoreClass, MemoryPressure, PressureLevel};
-use pitwall_core::units::{BytesPerSec, UnixMillis};
+use pitwall_core::snapshot::{BatteryState, CoreClass, MemoryPressure, PressureLevel};
+use pitwall_core::units::{BytesPerSec, UnixMillis, Watts};
 
 const STAT_1: &str = include_str!("fixtures/linux-system/proc/stat.1");
 const STAT_2: &str = include_str!("fixtures/linux-system/proc/stat.2");
@@ -152,5 +153,38 @@ fn network_counts_device_backed_interfaces_per_second() {
     assert_eq!(
         (net.rx, net.tx),
         (BytesPerSec(750_000), BytesPerSec(200_000))
+    );
+}
+
+#[test]
+fn battery_skips_peripherals_and_mains() {
+    let root = tempfile::tempdir().unwrap();
+    let bat = "sys/class/power_supply/BAT0";
+    put(root.path(), &format!("{bat}/type"), "Battery\n");
+    put(root.path(), &format!("{bat}/status"), "Discharging\n");
+    put(root.path(), &format!("{bat}/energy_now"), "45000000\n");
+    put(root.path(), &format!("{bat}/energy_full"), "60000000\n");
+    put(root.path(), &format!("{bat}/power_now"), "15000000\n");
+    put(root.path(), &format!("{bat}/cycle_count"), "88\n");
+    let mouse = "sys/class/power_supply/hidpp_battery_0";
+    put(root.path(), &format!("{mouse}/type"), "Battery\n");
+    put(root.path(), &format!("{mouse}/scope"), "Device\n");
+    put(root.path(), &format!("{mouse}/capacity"), "5\n");
+    put(root.path(), "sys/class/power_supply/AC/type", "Mains\n");
+    let mut battery = BatteryCollector::with_root(&DaemonSettings::default(), root.path());
+
+    let out = sample(&mut battery, Instant::now()).unwrap();
+
+    let [Partial::Battery(Some(battery))] = out.as_slice() else {
+        panic!("expected one Battery partial, got {out:?}");
+    };
+    assert_eq!(battery.charge.get(), 75.0);
+    assert_eq!(battery.draw, Some(Watts(15.0)));
+    assert_eq!(battery.cycles, Some(88));
+    assert_eq!(
+        battery.state,
+        BatteryState::Discharging {
+            empty_in_s: Some(10_800)
+        }
     );
 }
