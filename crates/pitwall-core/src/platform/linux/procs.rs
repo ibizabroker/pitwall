@@ -4,11 +4,13 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use crate::collector::{CollectError, Collector, Ctx, Demand, Partial, ProcessSample};
+use crate::collector::{
+    AgentProc, AllowedEnv, CollectError, Collector, Ctx, Demand, Partial, ProcessSample,
+};
 use crate::platform::invocation::{Comm, Invocation, invocation};
 use crate::settings::DaemonSettings;
 use crate::snapshot::process::join_args;
-use crate::snapshot::{ProcKey, Process};
+use crate::snapshot::{Harness, ProcKey, Process};
 use crate::units::{Bytes, BytesPerSec, Cores, Pid, UnixMillis};
 
 const COMM_LEN: usize = 15;
@@ -38,6 +40,7 @@ struct Ident {
     argc: u16,
     args: Option<String>,
     args_end: Option<u16>,
+    agent: Option<Box<(Harness, AllowedEnv)>>,
 }
 
 impl ProcsCollector {
@@ -84,6 +87,7 @@ impl Collector for ProcsCollector {
         let secs = ctx.dt.map(|dt| dt.as_secs_f64()).filter(|secs| *secs > 0.0);
         let mut seen = HashMap::with_capacity(self.seen.len());
         let mut rows = Vec::with_capacity(self.seen.len());
+        let mut agents = Vec::new();
 
         for pid in pids(&self.root)? {
             let dir = self.root.join(pid.0.to_string());
@@ -115,6 +119,9 @@ impl Collector for ProcsCollector {
                     let delta = now?.checked_sub(before?)?;
                     Some(BytesPerSec((delta as f64 / secs) as u64))
                 };
+                if ident.agent.is_some() {
+                    agents.push((key, stat.tty_nr));
+                }
                 rows.push(Process {
                     key,
                     ppid: Pid(stat.ppid),
@@ -142,9 +149,57 @@ impl Collector for ProcsCollector {
             return Ok(());
         }
         rows.sort_by_key(|row| row.key);
-        out.push(Partial::Processes(ProcessSample { at: ctx.wall, rows }));
+        let agents = agents
+            .into_iter()
+            .filter_map(|(key, tty_nr)| {
+                let (harness, env) = self.seen.get(&key)?.ident.agent.as_deref()?;
+                let dir = self.root.join(key.pid.0.to_string());
+                agent_proc(&dir, key, *harness, env, tty_nr, &rows)
+            })
+            .collect();
+        out.push(Partial::Processes(ProcessSample {
+            at: ctx.wall,
+            rows,
+            agents,
+        }));
         Ok(())
     }
+}
+
+fn agent_proc(
+    dir: &Path,
+    key: ProcKey,
+    harness: Harness,
+    env: &AllowedEnv,
+    tty_nr: i32,
+    rows: &[Process],
+) -> Option<AgentProc> {
+    let cwd = fs::read_link(dir.join("cwd")).ok()?;
+    let tty = tty_name(tty_nr);
+    Some(AgentProc {
+        key,
+        harness,
+        cwd,
+        config_dir: crate::harness::config_dir(harness, env),
+        terminal: crate::terminal::detect(env, tty.as_deref(), &ancestors(key.pid, rows)),
+    })
+}
+
+fn ancestors(pid: Pid, rows: &[Process]) -> Vec<String> {
+    let by_pid: HashMap<Pid, &Process> = rows.iter().map(|row| (row.key.pid, row)).collect();
+    let mut names = Vec::new();
+    let mut current = by_pid.get(&pid).map(|row| row.ppid);
+    while let Some(ppid) = current {
+        let Some(parent) = by_pid.get(&ppid) else {
+            break;
+        };
+        if names.len() >= 64 {
+            break;
+        }
+        names.push(parent.exe.clone());
+        current = Some(parent.ppid).filter(|next| *next != ppid);
+    }
+    names
 }
 
 fn read_ident(dir: &Path, comm: &str) -> Ident {
@@ -160,6 +215,10 @@ fn read_ident(dir: &Path, comm: &str) -> Ident {
     };
     let Invocation { exe, argv } = invocation(path, name, argv);
     let rest = argv.get(1..).unwrap_or_default();
+    let agent = crate::harness::identify(&exe, &argv).map(|harness| {
+        let env = fs::read(dir.join("environ")).map(|bytes| allowed_env(&bytes));
+        Box::new((harness, env.unwrap_or_default()))
+    });
     let (args, args_end) = join_args(rest);
     Ident {
         comm: comm.to_string(),
@@ -167,6 +226,7 @@ fn read_ident(dir: &Path, comm: &str) -> Ident {
         argc: u16::try_from(rest.len()).unwrap_or(u16::MAX),
         args,
         args_end,
+        agent,
     }
 }
 
@@ -179,6 +239,20 @@ fn split_nul(bytes: &[u8]) -> Vec<String> {
         .split(|byte| *byte == 0)
         .map(|part| String::from_utf8_lossy(part).into_owned())
         .collect()
+}
+
+pub fn environment(pid: u32) -> Option<AllowedEnv> {
+    let bytes = fs::read(format!("/proc/{pid}/environ")).ok()?;
+    Some(allowed_env(&bytes))
+}
+
+fn allowed_env(bytes: &[u8]) -> AllowedEnv {
+    AllowedEnv::from_vars(bytes.split(|byte| *byte == 0).filter_map(|entry| {
+        let eq = entry.iter().position(|byte| *byte == b'=')?;
+        let key = std::str::from_utf8(&entry[..eq]).ok()?;
+        let value = std::str::from_utf8(&entry[eq + 1..]).ok()?;
+        Some((key, value))
+    }))
 }
 
 fn pids(root: &Path) -> Result<Vec<Pid>, CollectError> {
@@ -206,6 +280,7 @@ struct Stat {
     comm: String,
     ppid: u32,
     pgrp: u32,
+    tty_nr: i32,
     flags: u32,
     utime: u64,
     stime: u64,
@@ -222,6 +297,7 @@ fn parse_stat(text: &str) -> Option<Stat> {
         comm,
         ppid: field(4)?.parse().ok()?,
         pgrp: field(5)?.parse().ok()?,
+        tty_nr: field(7)?.parse().ok()?,
         flags: field(9)?.parse().ok()?,
         utime: field(14)?.parse().ok()?,
         stime: field(15)?.parse().ok()?,
@@ -270,6 +346,18 @@ fn parse_btime(text: &str) -> Option<u64> {
     text.lines()
         .find_map(|line| line.strip_prefix("btime "))
         .and_then(|rest| rest.trim().parse().ok())
+}
+
+fn tty_name(tty_nr: i32) -> Option<String> {
+    let dev = tty_nr as u32;
+    let major = (dev >> 8) & 0xfff;
+    let minor = (dev & 0xff) | ((dev >> 12) & 0xfff00);
+    match major {
+        0 => None,
+        136..=143 => Some(format!("/dev/pts/{}", (major - 136) * 256 + minor)),
+        4 if minor < 64 => Some(format!("/dev/tty{minor}")),
+        _ => None,
+    }
 }
 
 #[cfg(test)]
@@ -401,12 +489,35 @@ mod tests {
                 comm: "claude (node) x".into(),
                 ppid: 4100,
                 pgrp: 4242,
+                tty_nr: 34819,
                 flags: 4_194_304,
                 utime: 350,
                 stime: 120,
                 starttime: 987_654,
             }
         );
+    }
+
+    #[test]
+    fn environ_keeps_only_allowlisted_variables() {
+        let env = allowed_env(fixture("environ").as_bytes());
+        assert_eq!(
+            env,
+            AllowedEnv {
+                tmux: Some("/tmp/tmux-1000/default,3101,0".into()),
+                tmux_pane: Some("%7".into()),
+                claude_config_dir: Some("/home/dev/.claude-work".into()),
+                ..AllowedEnv::default()
+            }
+        );
+    }
+
+    #[test]
+    fn tty_nr_names_pseudo_terminals_and_consoles() {
+        assert_eq!(tty_name(34819).as_deref(), Some("/dev/pts/3"));
+        assert_eq!(tty_name((137 << 8) | 5).as_deref(), Some("/dev/pts/261"));
+        assert_eq!(tty_name((4 << 8) | 2).as_deref(), Some("/dev/tty2"));
+        assert_eq!(tty_name(0), None);
     }
 
     fn titled(exe: &str, comm: &str, title: &str) -> Ident {
@@ -588,6 +699,50 @@ mod tests {
 
         let got = sample(&mut collector, Some(Duration::from_secs(2))).unwrap();
         assert!(got.rows.is_empty());
+    }
+
+    #[test]
+    fn sample_reports_an_agent_identified_from_argv() {
+        let fake = FakeProc::new();
+        fake.spawn(&SHELL);
+        let agent = FakePid {
+            pid: 500,
+            comm: "node",
+            ppid: SHELL.pid,
+            ticks: 0,
+            start: 15_000,
+            argv: &["/usr/bin/node", "/home/dev/.local/bin/claude", "--resume"],
+        };
+        fake.spawn(&agent);
+        fake.spawn(&SERVER);
+        fake.link("500/cwd", "/home/dev/work/app");
+        fake.write("500/environ", &fixture("environ"));
+        let mut collector = ProcsCollector::with_root(fake.root());
+        sample(&mut collector, None);
+
+        let got = sample(&mut collector, Some(Duration::from_secs(2))).unwrap();
+        let agents: Vec<_> = got
+            .agents
+            .iter()
+            .map(|agent| {
+                (
+                    agent.key.pid,
+                    agent.harness,
+                    agent.cwd.clone(),
+                    agent.config_dir.clone(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            agents,
+            [(
+                Pid(500),
+                Harness::ClaudeCode,
+                PathBuf::from("/home/dev/work/app"),
+                Some(PathBuf::from("/home/dev/.claude-work")),
+            )]
+        );
+        assert_eq!(ancestors(Pid(500), &got.rows), ["bash"]);
     }
 
     #[test]
