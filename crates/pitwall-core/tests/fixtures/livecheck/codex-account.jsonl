@@ -1,0 +1,2 @@
+{"method":"account/updated","params":{"authMode":"chatgpt","planType":"plus"}}
+{"id":2,"result":{"account":{"type":"chatgpt","planType":"plus"},"requiresOpenaiAuth":true}}
