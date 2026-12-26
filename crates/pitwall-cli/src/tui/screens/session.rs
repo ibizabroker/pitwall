@@ -1,10 +1,15 @@
+mod kit;
 mod page;
 mod place;
+mod started;
 mod top;
+
+use std::cell::Cell;
 
 use pitwall_core::snapshot::ProcKey;
 use ratatui::layout::Rect;
 
+use self::started::Fold;
 use super::{Demand, View, World};
 use crate::tui::actions::Action;
 use crate::tui::errands::News;
@@ -15,12 +20,17 @@ use crate::tui::ui::{Kind, Tone, Ui, layout, text};
 pub struct State {
     pub agent: Option<ProcKey>,
     name: Option<String>,
+    picked: Option<ProcKey>,
+    unfolded: Vec<Fold>,
     told: Option<News>,
+    opened: Cell<bool>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Msg {
     Shown,
+    Pick(ProcKey),
+    Unfold(Fold),
     Told(News),
 }
 
@@ -32,6 +42,9 @@ pub fn draw(ui: &mut Ui, area: Rect, state: &State, world: &World) {
     let Some(session) = state.agent.and_then(|agent| world.session(agent)) else {
         return draw_gone(ui, area, state);
     };
+    if state.opened.take() {
+        ui.memory.set_scroll(started::LIST, 0);
+    }
     page::draw(ui, area, session, state, world);
 }
 
@@ -58,8 +71,17 @@ pub fn update(state: &mut State, msg: Msg, world: &World) -> Option<Action> {
                 agent: state.agent,
                 name: session.map(session_name),
                 told: state.told.take(),
+                opened: Cell::new(true),
+                ..State::default()
             }
         }
+        Msg::Pick(key) => state.picked = Some(key),
+        Msg::Unfold(fold) => match state.unfolded.iter().position(|open| *open == fold) {
+            Some(at) => {
+                state.unfolded.remove(at);
+            }
+            None => state.unfolded.push(fold),
+        },
         Msg::Told(news) => state.told = Some(news),
     }
     None
