@@ -131,6 +131,7 @@ fn a_key_in_an_unexpected_shape_does_not_hide_the_rest() {
 }
 
 const SESSION: &str = include_str!("../../../tests/fixtures/harness-claude/session.jsonl");
+const SUBAGENT: &str = include_str!("../../../tests/fixtures/harness-claude/subagent.jsonl");
 
 fn parse(lines: &[&str]) -> TranscriptParse {
     let mut parse = TranscriptParse::default();
@@ -201,6 +202,165 @@ fn transcript_keeps_last_real_model_first_cwd_and_first_time() {
     assert_eq!(parse.cwd(), Some(Path::new("/home/someone/repo")));
     assert_eq!(parse.first_record_at(), Some(UnixMillis(1_766_224_800_000)));
     assert_eq!(parse.tail(), Tail::TurnEnded);
+}
+
+#[test]
+fn tokens_split_by_the_model_of_each_message_including_subagents() {
+    let session = parse(&SESSION.lines().collect::<Vec<_>>());
+    let subagent = parse(&SUBAGENT.lines().collect::<Vec<_>>());
+
+    let split = session_tokens_by_model(&session, [&subagent]);
+    let models: Vec<&str> = split.iter().map(|used| used.model.as_str()).collect();
+    assert_eq!(
+        models,
+        ["claude-haiku-5-5", "claude-opus-5-5", "claude-sonnet-5-5"]
+    );
+    let sum = split.iter().fold(TokenTotals::default(), |total, used| {
+        total.saturating_add(used.tokens)
+    });
+    assert_eq!(sum, session_tokens(&session, [&subagent]));
+    assert_eq!(split[0].tokens.input, 100);
+}
+
+#[test]
+fn usage_without_a_real_model_is_billed_at_the_main_model() {
+    let session = parse(&SESSION.lines().collect::<Vec<_>>());
+    let synthetic = r#"{"type":"assistant","isSidechain":true,"message":{"id":"m9","model":"<synthetic>","content":[],"usage":{"input_tokens":70}}}"#;
+    let subagent = parse(&[synthetic]);
+
+    let split = session_tokens_by_model(&session, [&subagent]);
+    let sum = split.iter().fold(TokenTotals::default(), |total, used| {
+        total.saturating_add(used.tokens)
+    });
+    assert_eq!(sum, session_tokens(&session, [&subagent]));
+    let main = session_tokens_by_model(&session, []);
+    let sonnet = |split: &[ModelUse]| {
+        split
+            .iter()
+            .find(|used| used.model == "claude-sonnet-5-5")
+            .unwrap()
+            .tokens
+            .input
+    };
+    assert_eq!(sonnet(&split), sonnet(&main) + 70);
+}
+
+const MIDNIGHT: UnixMillis = UnixMillis(1_797_897_600_000);
+
+fn spent(id: &str, model: &str, time: &str, input: u64) -> String {
+    format!(
+        r#"{{"type":"assistant","timestamp":"{time}","message":{{"id":"{id}","model":"{model}","content":[],"usage":{{"input_tokens":{input}}}}}}}"#
+    )
+}
+
+#[test]
+fn today_counts_each_message_once_at_its_first_line_and_model() {
+    let main = parse(&[
+        &spent("a", "opus", "2026-12-21T23:59:58Z", 100),
+        &spent("a", "opus", "2026-12-22T00:00:01Z", 150),
+        &spent("b", "opus", "2026-12-22T00:00:02Z", 3),
+        &spent("b", "opus", "2026-12-22T00:00:03Z", 7),
+    ]);
+    let subagent = parse(&[
+        &spent("c", "haiku", "2026-12-22T01:00:00Z", 20),
+        &spent("d", "<synthetic>", "2026-12-22T01:00:01Z", 1),
+    ]);
+
+    let day = session_today(&main, [&subagent], MIDNIGHT).unwrap();
+    assert_eq!(day.since, MIDNIGHT);
+    assert_eq!(day.tokens.input, 28);
+    let split: Vec<(&str, u64)> = day
+        .tokens_by_model
+        .iter()
+        .map(|used| (used.model.as_str(), used.tokens.input))
+        .collect();
+    assert_eq!(split, [("haiku", 20), ("opus", 8)]);
+    assert_eq!(session_tokens(&main, [&subagent]).input, 178);
+}
+
+#[test]
+fn a_session_that_started_today_has_the_same_usage_today_as_in_total() {
+    let main = parse(&SESSION.lines().collect::<Vec<_>>());
+    let subagent = parse(&SUBAGENT.lines().collect::<Vec<_>>());
+
+    let day = session_today(&main, [&subagent], UnixMillis(0)).unwrap();
+    assert_eq!(day.tokens, session_tokens(&main, [&subagent]));
+    assert_eq!(
+        day.tokens_by_model,
+        session_tokens_by_model(&main, [&subagent])
+    );
+}
+
+#[test]
+fn a_model_that_used_nothing_is_in_neither_split() {
+    let main = parse(&[
+        &spent("a", "local", "2026-12-22T01:00:00Z", 0),
+        &spent("b", "opus", "2026-12-22T01:00:01Z", 5),
+    ]);
+    let day = session_today(&main, [], MIDNIGHT).unwrap();
+    assert_eq!(day.tokens_by_model, session_tokens_by_model(&main, []));
+}
+
+#[test]
+fn long_prompts_are_kept_apart_even_when_the_length_is_corrected() {
+    let time = "2026-12-22T01:00:00Z";
+    let main = parse(&[
+        &spent("a", "haiku", time, 60_000),
+        &spent("b", "haiku", time, 90_000),
+        &spent("b", "haiku", time, 100_001),
+    ]);
+    let split = session_tokens_by_model(&main, []);
+    let lengths: Vec<_> = split.iter().map(|u| (u.prompt, u.tokens.input)).collect();
+    let expected = [(Prompt::Short, 60_000), (Prompt::Over100K, 100_001)];
+    assert_eq!(lengths, expected);
+    let day = session_today(&main, [], MIDNIGHT).unwrap();
+    assert_eq!(day.tokens_by_model, split);
+}
+
+#[test]
+fn usage_without_a_time_makes_today_unknown() {
+    let main = parse(&[&spent("a", "opus", "not a time", 5)]);
+    assert_eq!(session_today(&main, [], MIDNIGHT), None);
+}
+
+#[test]
+fn an_untouched_transcript_is_reported_again_when_the_day_changes() {
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("projects/p");
+    fs::create_dir_all(&project).unwrap();
+    let line = spent("a", "opus", "2026-12-22T00:00:00Z", 5);
+    let path = project.join("s.jsonl");
+    fs::write(&path, format!("{line}\n")).unwrap();
+    let used_at = parse_timestamp("2026-12-22T00:00:00Z").unwrap();
+    fs::File::options()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_modified(UNIX_EPOCH + Duration::from_millis(used_at.0))
+        .unwrap();
+    let agent_dirs = [(Harness::ClaudeCode, dir.path().to_path_buf())];
+    let mut reader = ClaudeReader::new(&DaemonSettings::default(), Homes::default());
+    let mut today = |wall: UnixMillis| {
+        let ctx = Ctx {
+            now: std::time::Instant::now(),
+            wall,
+            dt: None,
+            agent_dirs: &agent_dirs,
+        };
+        let mut out = Vec::new();
+        reader.sample(&ctx, &mut out).unwrap();
+        out.into_iter().find_map(|partial| match partial {
+            Partial::Transcripts { rows, .. } => rows
+                .into_iter()
+                .find(|row| row.path == path)
+                .and_then(|row| Some(row.today?.tokens.input)),
+            _ => None,
+        })
+    };
+
+    assert_eq!(today(used_at), Some(5));
+    let next_day = local_midnight(UnixMillis(local_midnight(used_at).0 + 26 * 3_600_000));
+    assert_eq!(today(next_day), Some(0));
 }
 
 #[test]

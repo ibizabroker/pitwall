@@ -8,9 +8,11 @@ use std::time::{Duration, UNIX_EPOCH};
 use serde::Deserialize;
 
 use crate::collector::{
-    AccountInfo, CollectError, Collector, Ctx, Demand, Partial, ReadingUpdate, Tail,
-    TranscriptState,
+    AccountInfo, CollectError, Collector, Ctx, DayUsage, Demand, ModelUse, Partial, ReadingUpdate,
+    Tail, TranscriptState,
 };
+use crate::harness::day::{RecentUsage, local_midnight};
+use crate::harness::split::{Prompt, Split};
 use crate::harness::{self, FileStamp, Homes, JsonlTail, parse_timestamp};
 use crate::settings::DaemonSettings;
 use crate::snapshot::{
@@ -27,6 +29,7 @@ pub struct ClaudeReader {
     interval: Duration,
     homes: Homes,
     accounts: HashMap<PathBuf, AccountState>,
+    midnight: Option<UnixMillis>,
     buf: Vec<u8>,
 }
 
@@ -60,6 +63,7 @@ impl ClaudeReader {
             interval: settings.interval,
             homes,
             accounts: HashMap::new(),
+            midnight: None,
             buf: Vec::new(),
         }
     }
@@ -71,6 +75,8 @@ impl ClaudeReader {
                 let keep = match session.refresh(path, &mut self.buf) {
                     Ok(fresh) => {
                         changed |= fresh;
+                        let horizon = TRANSCRIPT_HORIZON.as_millis() as u64;
+                        session.forget_before(UnixMillis(cutoff.0.saturating_sub(horizon)));
                         let last_write = session.main.last_write();
                         last_write.is_some_and(|at| at >= cutoff)
                     }
@@ -103,9 +109,11 @@ impl Collector for ClaudeReader {
         self.accounts
             .retain(|dir, _| ids.iter().any(|id| &id.dir == dir));
         let mut accounts_changed = before != self.accounts.len();
+        let midnight = local_midnight(ctx.wall);
         let horizon = TRANSCRIPT_HORIZON.as_millis() as u64;
-        let cutoff = UnixMillis(ctx.wall.0.saturating_sub(horizon));
-        let mut transcripts_changed = accounts_changed;
+        let cutoff = UnixMillis(ctx.wall.0.saturating_sub(horizon)).min(midnight);
+        let new_day = self.midnight.replace(midnight) != Some(midnight);
+        let mut transcripts_changed = accounts_changed || new_day;
         let mut readings = Vec::new();
 
         for id in ids {
@@ -137,7 +145,7 @@ impl Collector for ClaudeReader {
             let rows = self
                 .accounts
                 .values()
-                .flat_map(AccountState::rows)
+                .flat_map(|account| account.rows(midnight))
                 .collect();
             out.push(Partial::Transcripts {
                 harness: Harness::ClaudeCode,
@@ -213,7 +221,7 @@ impl AccountState {
         }
     }
 
-    fn rows(&self) -> impl Iterator<Item = TranscriptState> + '_ {
+    fn rows(&self, midnight: UnixMillis) -> impl Iterator<Item = TranscriptState> + '_ {
         self.sessions.iter().filter_map(move |(path, session)| {
             let main = &session.main.parse;
             let subagents = session.subagents.values().map(|f| &f.parse);
@@ -230,13 +238,13 @@ impl AccountState {
                     Tail::Unknown
                 },
                 tail_at: main.tail_at(),
-                tokens: session_tokens(main, subagents),
-                tokens_by_model: Vec::new(),
+                tokens: session_tokens(main, subagents.clone()),
+                tokens_by_model: session_tokens_by_model(main, subagents.clone()),
                 model: main.model().map(str::to_owned),
                 reported_cost: None,
                 own_cost: None,
                 reading: !session.ready(),
-                today: None,
+                today: session_today(main, subagents, midnight),
             })
         })
     }
@@ -264,6 +272,13 @@ impl SessionFiles {
 
     fn ready(&self) -> bool {
         self.main.caught_up && self.subagents.values().all(|f| f.caught_up)
+    }
+
+    fn forget_before(&mut self, at: UnixMillis) {
+        self.main.parse.recent.forget_before(at);
+        for subagent in self.subagents.values_mut() {
+            subagent.parse.recent.forget_before(at);
+        }
     }
 
     fn refresh(&mut self, path: &Path, buf: &mut Vec<u8>) -> io::Result<bool> {
@@ -562,6 +577,8 @@ pub struct TranscriptParse {
     first_record_at: Option<UnixMillis>,
     model: Option<String>,
     tokens: TokenTotals,
+    by_model: Split,
+    recent: RecentUsage,
     last_message: Option<CountedMessage>,
     pending: Vec<PendingTool>,
     started: HashSet<String>,
@@ -573,6 +590,8 @@ pub struct TranscriptParse {
 #[derive(Clone, Debug)]
 struct CountedMessage {
     id: String,
+    model: Option<String>,
+    at: Option<UnixMillis>,
     usage: TokenTotals,
 }
 
@@ -709,7 +728,7 @@ impl TranscriptParse {
         let main_thread = record.sidechain != Some(true) && record.meta != Some(true);
         match (record.kind.as_deref(), record.message) {
             (Some("assistant"), Some(message)) => {
-                self.assistant(message, main_thread);
+                self.assistant(message, at, main_thread);
                 if main_thread {
                     self.last_at = at;
                 }
@@ -737,7 +756,7 @@ impl TranscriptParse {
         }
     }
 
-    fn assistant(&mut self, message: Message, main_thread: bool) {
+    fn assistant(&mut self, message: Message, at: Option<UnixMillis>, main_thread: bool) {
         if let Some(usage) = message.usage {
             let cache_write = usage.cache_creation_input_tokens.unwrap_or(0);
             let for_an_hour = usage
@@ -750,17 +769,36 @@ impl TranscriptParse {
                 cache_write,
                 cache_write_1h: for_an_hour.unwrap_or(0).min(cache_write),
             };
-            let previous = match (&message.id, &mut self.last_message) {
-                (Some(id), Some(last)) if last.id == *id => {
-                    std::mem::replace(&mut last.usage, usage)
+            let model = message
+                .model
+                .clone()
+                .filter(|model| model != SYNTHETIC_MODEL);
+            let (previous, model, at) = match (message.id.clone(), &mut self.last_message) {
+                (Some(id), Some(last)) if last.id == id => {
+                    let previous = std::mem::replace(&mut last.usage, usage);
+                    (previous, last.model.clone(), last.at)
                 }
                 (Some(id), _) => {
-                    let id = id.clone();
-                    self.last_message = Some(CountedMessage { id, usage });
-                    TokenTotals::default()
+                    self.last_message = Some(CountedMessage {
+                        id,
+                        model: model.clone(),
+                        at,
+                        usage,
+                    });
+                    (TokenTotals::default(), model, at)
                 }
-                (None, _) => TokenTotals::default(),
+                (None, _) => (TokenTotals::default(), model, at),
             };
+            let none = TokenTotals::default();
+            for (prompt, out, back) in [
+                (Prompt::of(&previous), previous, none),
+                (Prompt::of(&usage), none, usage),
+            ] {
+                self.recent.replace(at, model.as_deref(), prompt, out, back);
+                if let Some(model) = &model {
+                    self.by_model.replace(model, prompt, out, back);
+                }
+            }
             self.tokens = self.tokens.saturating_sub(previous).saturating_add(usage);
         }
         if !main_thread {
@@ -895,6 +933,40 @@ pub fn session_tokens<'a>(
         .fold(main.tokens(), |total, subagent| {
             total.saturating_add(subagent.tokens())
         })
+}
+
+pub fn session_tokens_by_model<'a>(
+    main: &'a TranscriptParse,
+    subagents: impl IntoIterator<Item = &'a TranscriptParse> + Clone,
+) -> Vec<ModelUse> {
+    let mut split = Split::default();
+    for parse in std::iter::once(main).chain(subagents.clone()) {
+        split.add(&parse.by_model);
+    }
+    split.summing_to(session_tokens(main, subagents), main.model())
+}
+
+fn session_today<'a>(
+    main: &'a TranscriptParse,
+    subagents: impl IntoIterator<Item = &'a TranscriptParse>,
+    midnight: UnixMillis,
+) -> Option<DayUsage> {
+    let mut tokens = TokenTotals::default();
+    let mut split = Split::default();
+    for parse in std::iter::once(main).chain(subagents) {
+        for (model, prompt, used) in parse.recent.since(midnight)? {
+            tokens = tokens.saturating_add(used);
+            if let Some(model) = model {
+                split.replace(model, prompt, TokenTotals::default(), used);
+            }
+        }
+    }
+    Some(DayUsage {
+        since: midnight,
+        tokens,
+        tokens_by_model: split.summing_to(tokens, main.model()),
+        reported_cost: None,
+    })
 }
 
 #[cfg(test)]

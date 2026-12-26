@@ -36,3 +36,55 @@ pub struct ModelUse {
     pub prompt: Prompt,
     pub tokens: TokenTotals,
 }
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Split(Vec<ModelUse>);
+
+impl Split {
+    pub fn replace(
+        &mut self,
+        model: &str,
+        prompt: Prompt,
+        previous: TokenTotals,
+        tokens: TokenTotals,
+    ) {
+        let known = |used: &&mut ModelUse| used.model == model && used.prompt == prompt;
+        match self.0.iter_mut().find(known) {
+            Some(used) => {
+                used.tokens = used.tokens.saturating_sub(previous).saturating_add(tokens);
+            }
+            None => {
+                self.0.reserve_exact(1);
+                self.0.push(ModelUse {
+                    model: model.to_owned(),
+                    prompt,
+                    tokens,
+                });
+            }
+        }
+    }
+
+    pub fn add(&mut self, other: &Self) {
+        for used in &other.0 {
+            self.replace(
+                &used.model,
+                used.prompt,
+                TokenTotals::default(),
+                used.tokens,
+            );
+        }
+    }
+
+    pub fn summing_to(mut self, total: TokenTotals, model: Option<&str>) -> Vec<ModelUse> {
+        let none = TokenTotals::default();
+        let named = self.0.iter().map(|used| used.tokens);
+        let rest = total.saturating_sub(named.fold(none, TokenTotals::saturating_add));
+        if let Some(model) = model.filter(|_| rest != none) {
+            self.replace(model, Prompt::Short, none, rest);
+        }
+        self.0.retain(|used| used.tokens != none);
+        self.0
+            .sort_by(|a, b| (&a.model, a.prompt).cmp(&(&b.model, b.prompt)));
+        self.0
+    }
+}
