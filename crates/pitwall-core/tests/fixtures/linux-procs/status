@@ -1,0 +1,17 @@
+Name:	claude
+Umask:	0022
+State:	S (sleeping)
+Tgid:	4242
+Ngid:	0
+Pid:	4242
+PPid:	4100
+TracerPid:	0
+Uid:	1000	1000	1000	1000
+Gid:	1000	1000	1000	1000
+FDSize:	64
+VmPeak:	 1300000 kB
+VmSize:	 1205600 kB
+VmHWM:	  210000 kB
+VmRSS:	  204800 kB
+RssAnon:	  180000 kB
+Threads:	11
