@@ -17,11 +17,12 @@ use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
 
 use crate::collector::{Attention, Demand};
 use crate::history::{self, Store};
+use crate::kill;
 use crate::protocol::{self, Envelope, PROTOCOL, ProtoError, Reply, Request, Response, ViewDemand};
 use crate::scheduler::{Engine, EngineHandle};
 use crate::settings::DaemonConfig;
 use crate::snapshot::{ProcScope, SCHEMA, Snapshot};
-use crate::units::UnixMillis;
+use crate::units::{Pid, UnixMillis};
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub(crate) const REPLY_WAIT: Duration = Duration::from_secs(5);
@@ -210,6 +211,7 @@ impl Bound {
                 demand: Demand::default(),
             }),
             cache: Mutex::new([None, None]),
+            sigkills: Mutex::new(Vec::new()),
             stopping,
             wake: wake_tx,
             finished: (Mutex::new(false), Condvar::new()),
@@ -227,6 +229,9 @@ impl Bound {
         }
         *lock_ignoring_poison(&shared.finished.0) = true;
         shared.finished.1.notify_all();
+        for sigkill in lock_ignoring_poison(&shared.sigkills).drain(..) {
+            let _ = sigkill.join();
+        }
         result?;
         unlocked?;
         match removed {
@@ -286,6 +291,7 @@ struct Shared<S> {
     lock: File,
     state: Mutex<State>,
     cache: Mutex<[Option<Encoded>; 2]>,
+    sigkills: Mutex<Vec<thread::JoinHandle<()>>>,
     stopping: Arc<AtomicBool>,
     wake: UnixStream,
     finished: (Mutex<bool>, Condvar),
@@ -471,6 +477,33 @@ impl<S: Source> Shared<S> {
                 }
             }
             Request::Watch { demand } => self.watch(id, writer, reader, demand),
+            Request::Kill {
+                targets,
+                tree,
+                allow_agent,
+            } => {
+                let Some(snapshot) = self.first_snapshot(ProcScope::All) else {
+                    let _ = send(&mut writer, bad_request(NOT_READY));
+                    return;
+                };
+                if hung_up(&writer) {
+                    return;
+                }
+                let spare: Vec<Pid> = peer(&writer).map(|p| Pid(p.pid)).into_iter().collect();
+                let body = match kill::kill(&snapshot, &targets, tree, allow_agent, &spare) {
+                    Ok(kill::Signaled { killed, sigkill }) => {
+                        let mut pending = lock_ignoring_poison(&self.sigkills);
+                        pending.retain(|handle| !handle.is_finished());
+                        pending.push(sigkill);
+                        Response::Killed {
+                            signaled: killed.signaled,
+                            stale: killed.stale,
+                        }
+                    }
+                    Err(error) => Response::Error { error },
+                };
+                let _ = send(&mut writer, body);
+            }
             Request::Shutdown => {
                 self.stopping.store(true, Ordering::SeqCst);
                 self.wake();
@@ -676,18 +709,48 @@ pub(crate) fn same_user(stream: &UnixStream) -> bool {
     owner(stream).is_ok_and(|uid| uid == protocol::own_uid())
 }
 
-#[cfg(target_os = "macos")]
 pub(crate) fn owner(stream: &UnixStream) -> io::Result<u32> {
+    Ok(peer(stream)?.uid)
+}
+
+fn hung_up(stream: &UnixStream) -> bool {
+    let mut byte = 0u8;
+    let flags = libc::MSG_PEEK | libc::MSG_DONTWAIT;
+    unsafe { libc::recv(stream.as_raw_fd(), (&raw mut byte).cast(), 1, flags) == 0 }
+}
+
+struct Peer {
+    uid: u32,
+    pid: u32,
+}
+
+#[cfg(target_os = "macos")]
+fn peer(stream: &UnixStream) -> io::Result<Peer> {
     let mut uid = 0;
     let mut gid = 0;
     if unsafe { libc::getpeereid(stream.as_raw_fd(), &mut uid, &mut gid) } != 0 {
         return Err(io::Error::last_os_error());
     }
-    Ok(uid)
+    let mut pid: libc::pid_t = 0;
+    let mut len = std::mem::size_of::<libc::pid_t>() as libc::socklen_t;
+    let status = unsafe {
+        libc::getsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_LOCAL,
+            libc::LOCAL_PEERPID,
+            (&raw mut pid).cast(),
+            &mut len,
+        )
+    };
+    if status != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let pid = u32::try_from(pid).map_err(io::Error::other)?;
+    Ok(Peer { uid, pid })
 }
 
 #[cfg(target_os = "linux")]
-pub(crate) fn owner(stream: &UnixStream) -> io::Result<u32> {
+fn peer(stream: &UnixStream) -> io::Result<Peer> {
     let mut cred: libc::ucred = unsafe { std::mem::zeroed() };
     let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
     let status = unsafe {
@@ -702,7 +765,8 @@ pub(crate) fn owner(stream: &UnixStream) -> io::Result<u32> {
     if status != 0 {
         return Err(io::Error::last_os_error());
     }
-    Ok(cred.uid)
+    let pid = u32::try_from(cred.pid).map_err(io::Error::other)?;
+    Ok(Peer { uid: cred.uid, pid })
 }
 
 #[cfg(test)]
@@ -710,8 +774,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_peer_is_this_user() {
+    fn a_peer_is_this_user_and_process() {
         let (a, _b) = UnixStream::pair().unwrap();
-        assert_eq!(owner(&a).unwrap(), protocol::own_uid());
+        let found = peer(&a).unwrap();
+        assert_eq!(found.uid, protocol::own_uid());
+        assert_eq!(found.pid, std::process::id());
     }
 }

@@ -78,6 +78,24 @@ impl Client {
     pub fn watch(self, demand: ViewDemand) -> Result<Watch, ClientError> {
         Watch::begin(self.stream, demand)
     }
+
+    pub fn kill(
+        self,
+        targets: Vec<ProcKey>,
+        tree: bool,
+        allow_agent: bool,
+    ) -> Result<Killed, ClientError> {
+        let request = Request::Kill {
+            targets,
+            tree,
+            allow_agent,
+        };
+        match exchange(self.stream, request)?.body {
+            Response::Killed { signaled, stale } => Ok(Killed { signaled, stale }),
+            Response::Error { error } => Err(ClientError::Refused(error)),
+            other => Err(ClientError::BadReply(format!("{other:?}"))),
+        }
+    }
 }
 
 pub struct Watch {

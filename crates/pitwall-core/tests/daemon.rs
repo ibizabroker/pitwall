@@ -2,6 +2,7 @@ use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
+use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -11,10 +12,11 @@ use std::time::{Duration, Instant};
 use pitwall_core::client::{Client, ClientError};
 use pitwall_core::collector::{Attention, CollectError, Collector, Ctx, Demand, Partial};
 use pitwall_core::daemon::{Bound, DaemonError, Source};
+use pitwall_core::kill::process_key;
 use pitwall_core::protocol::{ProtoError, Reply, Response, ViewDemand};
 use pitwall_core::scheduler::Engine;
-use pitwall_core::snapshot::{ProcScope, Snapshot};
-use pitwall_core::units::UnixMillis;
+use pitwall_core::snapshot::{ProcKey, ProcScope, Snapshot};
+use pitwall_core::units::{Pid, UnixMillis};
 use pitwall_core::{DaemonConfig, DaemonSettings};
 
 const FIXTURE: &str = include_str!("fixtures/snapshot-v1.json");
@@ -318,6 +320,90 @@ fn bad_lines_and_other_protocol_versions_get_an_error() {
 }
 
 #[test]
+fn kill_runs_on_its_own_connection() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = socket_in(&dir);
+    let _daemon = serve(&path, &Fixture::published(), IDLE);
+
+    let mut child = std::process::Command::new("sleep")
+        .arg("30")
+        .spawn()
+        .unwrap();
+    let key = process_key(Pid(child.id())).unwrap();
+    let gone = ProcKey {
+        pid: key.pid,
+        start: key.start + 1,
+    };
+    let killed = client(&path).kill(vec![key, gone], false, false).unwrap();
+    assert_eq!(killed.signaled, vec![key]);
+    assert_eq!(killed.stale, vec![gone]);
+    child.wait().unwrap();
+
+    let init = ProcKey {
+        pid: Pid(1),
+        start: 0,
+    };
+    match client(&path).kill(vec![init], false, true) {
+        Err(ClientError::Refused(ProtoError::NotPermitted)) => {}
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn kill_is_refused_until_a_snapshot_can_check_the_agent_guard() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = socket_in(&dir);
+    let _daemon = serve(&path, &Fixture::default(), IDLE);
+
+    let mut child = std::process::Command::new("sleep")
+        .arg("30")
+        .spawn()
+        .unwrap();
+    let key = process_key(Pid(child.id())).unwrap();
+    match client(&path).kill(vec![key], false, false) {
+        Err(ClientError::Refused(ProtoError::BadRequest { .. })) => {}
+        other => panic!("{other:?}"),
+    }
+    assert!(child.try_wait().unwrap().is_none());
+    child.kill().unwrap();
+    child.wait().unwrap();
+}
+
+#[test]
+fn a_shutdown_during_the_grace_period_still_sends_sigkill() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = socket_in(&dir);
+    let daemon = serve(&path, &Fixture::published(), IDLE);
+
+    let mut child = std::process::Command::new("sh")
+        .args(["-c", "trap '' TERM; exec sleep 30"])
+        .spawn()
+        .unwrap();
+    thread::sleep(Duration::from_millis(200));
+    let key = process_key(Pid(child.id())).unwrap();
+    let killed = client(&path).kill(vec![key], false, false).unwrap();
+    assert_eq!(killed.signaled, vec![key]);
+
+    let mut rest = String::new();
+    raw(&path, "{\"v\":1,\"req\":{\"op\":\"shutdown\"}}\n")
+        .read_to_string(&mut rest)
+        .unwrap();
+    daemon.join().unwrap().unwrap();
+    let deadline = Instant::now() + Duration::from_millis(500);
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the daemon exited before its SIGKILL"
+        );
+        thread::sleep(Duration::from_millis(20));
+    };
+    assert_eq!(status.signal(), Some(libc::SIGKILL));
+}
+
+#[test]
 fn shutdown_closes_the_socket_and_stops_the_source() {
     let dir = tempfile::tempdir().unwrap();
     let path = socket_in(&dir);
@@ -492,4 +578,30 @@ fn demand_changes_while_another_thread_waits_in_recv() {
 
     let seq = source.publish();
     assert_eq!(reader.join().unwrap().unwrap(), seq);
+}
+
+#[test]
+fn a_viewer_that_left_before_the_first_sample_stops_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = socket_in(&dir);
+    let fixture = Fixture::default();
+    let _daemon = serve(&path, &fixture, IDLE);
+    let mut child = std::process::Command::new("sleep")
+        .arg("30")
+        .spawn()
+        .unwrap();
+    let key = process_key(Pid(child.id())).unwrap();
+    let ask = format!(
+        "{{\"v\":1,\"req\":{{\"op\":\"kill\",\"targets\":[{{\"pid\":{},\"start\":{}}}],\"tree\":false,\"allow_agent\":false}}}}\n",
+        key.pid.0, key.start
+    );
+    let viewer = raw(&path, &ask);
+    thread::sleep(Duration::from_millis(500));
+    drop(viewer);
+    fixture.publish();
+    thread::sleep(Duration::from_millis(500));
+    let ended = child.try_wait().unwrap();
+    child.kill().ok();
+    child.wait().unwrap();
+    assert_eq!(ended, None, "it was stopped for a viewer that had left");
 }
