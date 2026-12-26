@@ -140,6 +140,25 @@ fn parse(lines: &[&str]) -> TranscriptParse {
     parse
 }
 
+fn assistant(id: &str, stop: &str, blocks: &str) -> String {
+    format!(
+        r#"{{"type":"assistant","message":{{"id":"{id}","model":"m","stop_reason":{stop},"content":[{blocks}]}}}}"#
+    )
+}
+
+fn tool_use(id: &str, name: &str) -> String {
+    format!(r#"{{"type":"tool_use","id":"{id}","name":"{name}","input":{{}}}}"#)
+}
+
+fn tool_result(id: &str) -> String {
+    format!(
+        r#"{{"type":"user","message":{{"content":[{{"type":"tool_result","tool_use_id":"{id}","content":"ok"}}]}}}}"#
+    )
+}
+
+const PROMPT: &str = r#"{"type":"user","message":{"role":"user","content":"go on"}}"#;
+const TEXT: &str = r#"{"type":"text","text":"done"}"#;
+
 #[test]
 fn transcript_tokens_count_each_message_once() {
     let parse = parse(&SESSION.lines().collect::<Vec<_>>());
@@ -181,4 +200,82 @@ fn transcript_keeps_last_real_model_first_cwd_and_first_time() {
     assert_eq!(parse.model(), Some("claude-sonnet-5-5"));
     assert_eq!(parse.cwd(), Some(Path::new("/home/someone/repo")));
     assert_eq!(parse.first_record_at(), Some(UnixMillis(1_766_224_800_000)));
+    assert_eq!(parse.tail(), Tail::TurnEnded);
+}
+
+#[test]
+fn the_tail_says_whether_the_agent_works_waits_or_has_ended_its_turn() {
+    const SIDECHAIN: &str = r#"{"type":"user","isSidechain":true,"message":{"content":"sub"}}"#;
+    const META: &str = r#"{"type":"user","isMeta":true,"message":{"content":"caveat"}}"#;
+    const MARKER: &str = r#"{"type":"system","subtype":"turn_duration","durationMs":5}"#;
+    const STARTED: &str = r#"{"type":"call-started","toolUseId":"t1","name":"Bash"}"#;
+    const INTERRUPT: &str = r#"{"type":"user","message":{"content":[{"type":"text","text":"[Request interrupted by user for tool use]"}]}}"#;
+    const COMMAND: &str =
+        r#"{"type":"user","message":{"content":"<command-name>/model</command-name>"}}"#;
+    const OUTPUT: &str = r#"{"type":"user","message":{"content":"<local-command-stdout>Set</local-command-stdout>"}}"#;
+    const COMPACTED: &str =
+        r#"{"type":"user","isCompactSummary":true,"message":{"content":"so far"}}"#;
+    const SKILL: &str =
+        r#"{"type":"user","message":{"content":"<command-message>pr</command-message>"}}"#;
+    let answer = &assistant("a", r#""end_turn""#, TEXT);
+    let later_answer = &assistant("b", r#""end_turn""#, TEXT);
+    let streaming = &assistant("a", "null", TEXT);
+    let calls = |blocks: &[String]| assistant("a", r#""tool_use""#, &blocks.join(","));
+    let bash = &calls(&[tool_use("t1", "Bash")]);
+    let subagent = &calls(&[tool_use("t1", "Agent")]);
+    let subagent_and_edit = &calls(&[tool_use("t2", "Task"), tool_use("t3", "Edit")]);
+    let answered = &tool_result("t1");
+
+    let cases: [(Tail, &[&[&str]]); 4] = [
+        (Tail::Unknown, &[&[], &["not json", r#"{"type":"mode"}"#]]),
+        (
+            Tail::InProgress,
+            &[
+                &[PROMPT],
+                &[PROMPT, streaming],
+                &[PROMPT, STARTED, bash],
+                &[PROMPT, bash, answered],
+                &[PROMPT, subagent],
+                &[PROMPT, COMMAND, OUTPUT],
+                &[PROMPT, COMPACTED],
+                &[PROMPT, answer, SKILL],
+            ],
+        ),
+        (
+            Tail::ToolCallPending,
+            &[
+                &[PROMPT, bash],
+                &[PROMPT, subagent_and_edit],
+                &[PROMPT, bash, COMMAND],
+            ],
+        ),
+        (
+            Tail::TurnEnded,
+            &[
+                &[PROMPT, answer],
+                &[PROMPT, MARKER],
+                &[PROMPT, bash, INTERRUPT],
+                &[PROMPT, bash, later_answer],
+                &[PROMPT, answer, SIDECHAIN, META],
+                &[PROMPT, answer, COMMAND, OUTPUT],
+                &[COMMAND],
+                &[PROMPT, COMPACTED, COMMAND],
+            ],
+        ),
+    ];
+    for (tail, transcripts) in cases {
+        for lines in transcripts {
+            assert_eq!(parse(lines).tail(), tail, "{lines:#?}");
+        }
+    }
+}
+
+#[test]
+fn the_tail_is_as_old_as_the_record_that_decides_it() {
+    let end = r#"{"type":"system","subtype":"turn_duration","timestamp":"1970-01-01T00:00:05Z"}"#;
+    let command = r#"{"type":"user","timestamp":"1970-01-01T00:00:09Z","message":{"content":"<command-name>/model</command-name>"}}"#;
+    let ledger = r#"{"type":"cost-state","timestamp":"1970-01-01T00:00:10Z"}"#;
+
+    let parsed = parse(&[PROMPT, end, command, ledger]);
+    assert_eq!(parsed.tail_at(), Some(UnixMillis(5_000)));
 }

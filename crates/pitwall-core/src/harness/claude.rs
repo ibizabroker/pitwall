@@ -1,10 +1,12 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use serde::Deserialize;
 
-use crate::collector::{AccountInfo, CollectError, Collector, Ctx, Demand, Partial, ReadingUpdate};
+use crate::collector::{
+    AccountInfo, CollectError, Collector, Ctx, Demand, Partial, ReadingUpdate, Tail,
+};
 use crate::harness::{self, FileStamp, Homes, parse_timestamp};
 use crate::settings::DaemonSettings;
 use crate::snapshot::{
@@ -327,6 +329,11 @@ pub struct TranscriptParse {
     model: Option<String>,
     tokens: TokenTotals,
     last_message: Option<CountedMessage>,
+    pending: Vec<PendingTool>,
+    started: HashSet<String>,
+    last: Last,
+    last_at: Option<UnixMillis>,
+    main_message: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -335,16 +342,40 @@ struct CountedMessage {
     usage: TokenTotals,
 }
 
+#[derive(Clone, Debug)]
+struct PendingTool {
+    id: String,
+    runs_subagent: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+enum Last {
+    #[default]
+    Nothing,
+    Assistant {
+        stop_reason: Option<String>,
+    },
+    Prompt,
+    Compacted,
+    Interrupted,
+    TurnDone,
+}
+
 #[derive(Deserialize)]
 struct Record {
     #[serde(rename = "type")]
     kind: Option<String>,
+    subtype: Option<String>,
     timestamp: Option<String>,
     cwd: Option<PathBuf>,
     #[serde(rename = "isSidechain")]
     sidechain: Option<bool>,
     #[serde(rename = "isMeta")]
     meta: Option<bool>,
+    #[serde(rename = "isCompactSummary")]
+    compact_summary: Option<bool>,
+    #[serde(rename = "toolUseId")]
+    tool_use_id: Option<String>,
     message: Option<Message>,
 }
 
@@ -352,7 +383,10 @@ struct Record {
 struct Message {
     id: Option<String>,
     model: Option<String>,
+    stop_reason: Option<String>,
     usage: Option<Usage>,
+    #[serde(default)]
+    content: Content,
 }
 
 #[derive(Deserialize)]
@@ -369,6 +403,61 @@ struct CacheCreation {
     ephemeral_1h_input_tokens: Option<u64>,
 }
 
+#[derive(Default)]
+struct Content(Vec<Block>);
+
+#[derive(Deserialize)]
+struct Block {
+    #[serde(rename = "type")]
+    kind: Option<String>,
+    id: Option<String>,
+    name: Option<String>,
+    tool_use_id: Option<String>,
+    text: Option<String>,
+}
+
+impl<'de> Deserialize<'de> for Content {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Visitor;
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = Content;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a string or a list of content blocks")
+            }
+            fn visit_str<E>(self, text: &str) -> Result<Content, E> {
+                Ok(Content(vec![Block {
+                    kind: Some("text".into()),
+                    id: None,
+                    name: None,
+                    tool_use_id: None,
+                    text: Some(text.to_owned()),
+                }]))
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Content, A::Error> {
+                let mut blocks = Vec::new();
+                while let Some(block) = seq.next_element()? {
+                    blocks.push(block);
+                }
+                Ok(Content(blocks))
+            }
+            fn visit_unit<E>(self) -> Result<Content, E> {
+                Ok(Content::default())
+            }
+        }
+        deserializer.deserialize_any(Visitor)
+    }
+}
+
+const INTERRUPTED: &str = "[Request interrupted by user";
+const LOCAL_COMMAND: [&str; 3] = [
+    "<command-name>",
+    "<local-command-stdout>",
+    "<local-command-stderr>",
+];
+const SUBAGENT_TOOLS: [&str; 2] = ["Agent", "Task"];
 const SYNTHETIC_MODEL: &str = "<synthetic>";
 
 impl TranscriptParse {
@@ -384,8 +473,33 @@ impl TranscriptParse {
             self.cwd = record.cwd.clone();
         }
         let main_thread = record.sidechain != Some(true) && record.meta != Some(true);
-        if let (Some("assistant"), Some(message)) = (record.kind.as_deref(), record.message) {
-            self.assistant(message, main_thread);
+        match (record.kind.as_deref(), record.message) {
+            (Some("assistant"), Some(message)) => {
+                self.assistant(message, main_thread);
+                if main_thread {
+                    self.last_at = at;
+                }
+            }
+            (Some("user"), Some(message)) if main_thread => {
+                if self.user(message) {
+                    self.last_at = at;
+                }
+                if record.compact_summary == Some(true) {
+                    self.last = Last::Compacted;
+                }
+            }
+            (Some("system"), _)
+                if main_thread && record.subtype.as_deref() == Some("turn_duration") =>
+            {
+                self.end_turn(Last::TurnDone);
+                self.last_at = at;
+            }
+            (Some("call-started"), _) => {
+                if let Some(id) = record.tool_use_id {
+                    self.started.insert(id);
+                }
+            }
+            _ => {}
         }
     }
 
@@ -418,9 +532,80 @@ impl TranscriptParse {
         if !main_thread {
             return;
         }
+        if message.id.is_some() && message.id != self.main_message {
+            self.main_message = message.id;
+            self.pending.clear();
+        }
         if let Some(model) = message.model.filter(|model| model != SYNTHETIC_MODEL) {
             self.model = Some(model);
         }
+        for block in message.content.0 {
+            if block.kind.as_deref() == Some("tool_use")
+                && let Some(id) = block.id
+            {
+                let runs_subagent = block
+                    .name
+                    .as_deref()
+                    .is_some_and(|n| SUBAGENT_TOOLS.contains(&n));
+                self.pending.push(PendingTool { id, runs_subagent });
+            }
+        }
+        self.last = Last::Assistant {
+            stop_reason: message.stop_reason,
+        };
+    }
+
+    fn user(&mut self, message: Message) -> bool {
+        let mut tool_results = false;
+        for block in &message.content.0 {
+            match block.kind.as_deref() {
+                Some("tool_result") => {
+                    tool_results = true;
+                    if let Some(id) = &block.tool_use_id {
+                        self.pending.retain(|tool| &tool.id != id);
+                        self.started.remove(id);
+                    }
+                }
+                Some("text")
+                    if block
+                        .text
+                        .as_deref()
+                        .is_some_and(|t| t.starts_with(INTERRUPTED)) =>
+                {
+                    self.end_turn(Last::Interrupted);
+                    return true;
+                }
+                Some("text")
+                    if block
+                        .text
+                        .as_deref()
+                        .is_some_and(|t| LOCAL_COMMAND.iter().any(|tag| t.starts_with(tag))) =>
+                {
+                    return self.local_command();
+                }
+                _ => {}
+            }
+        }
+        if !tool_results {
+            self.pending.clear();
+            self.started.clear();
+        }
+        self.last = Last::Prompt;
+        true
+    }
+
+    fn end_turn(&mut self, last: Last) {
+        self.pending.clear();
+        self.started.clear();
+        self.last = last;
+    }
+
+    fn local_command(&mut self) -> bool {
+        let free = matches!(self.last, Last::Nothing | Last::Compacted);
+        if free {
+            self.last = Last::TurnDone;
+        }
+        free
     }
 
     pub fn tokens(&self) -> TokenTotals {
@@ -437,6 +622,33 @@ impl TranscriptParse {
 
     pub fn first_record_at(&self) -> Option<UnixMillis> {
         self.first_record_at
+    }
+
+    pub fn tail_at(&self) -> Option<UnixMillis> {
+        self.last_at
+    }
+
+    pub fn tail(&self) -> Tail {
+        match &self.last {
+            Last::Nothing => Tail::Unknown,
+            Last::TurnDone | Last::Interrupted => Tail::TurnEnded,
+            Last::Prompt | Last::Compacted => Tail::InProgress,
+            Last::Assistant { .. } if !self.pending.is_empty() => {
+                let blocked = self
+                    .pending
+                    .iter()
+                    .any(|tool| !tool.runs_subagent && !self.started.contains(&tool.id));
+                if blocked {
+                    Tail::ToolCallPending
+                } else {
+                    Tail::InProgress
+                }
+            }
+            Last::Assistant {
+                stop_reason: Some(reason),
+            } if reason != "tool_use" => Tail::TurnEnded,
+            Last::Assistant { .. } => Tail::InProgress,
+        }
     }
 }
 
