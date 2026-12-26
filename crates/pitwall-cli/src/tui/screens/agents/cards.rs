@@ -209,12 +209,14 @@ fn line(facts: &[String], room: u16) -> String {
 }
 
 fn beside(ui: &mut Ui, area: Rect, who: &Who, world: &World) {
+    let agent = who.session.agent;
     let inner = ui.card(area, Surface::Flagged);
+    ui.target(area, Action::Session(agent));
     let narrow = ui.size.cols == Cols::Narrow;
     let (text, buttons) = if narrow {
         layout::right(inner, if inner.width >= 44 { 20 } else { 12 })
     } else {
-        layout::right(inner, if inner.width >= 100 { 40 } else { 20 })
+        layout::right(inner, if inner.width >= 100 { 59 } else { 32 })
     };
     let text = layout::right(text, 2).0;
     who.title(ui, layout::row(text, 0));
@@ -235,11 +237,16 @@ fn beside(ui: &mut Ui, area: Rect, who: &Who, world: &World) {
         line(&all, text.width)
     };
     ui.text(layout::row(text, 2), &third, Tone::Mute);
-    ui.button(buttons, "Go to it", Kind::Main, go_to(who.session.agent));
+    if narrow {
+        ui.button(buttons, "Go to it", Kind::Main, go_to(agent));
+    } else {
+        both_buttons(ui, buttons, Kind::Main, agent);
+    }
 }
 
 fn stacked(ui: &mut Ui, area: Rect, who: &Who, world: &World) {
     let inner = ui.card(area, Surface::Flagged);
+    ui.target(area, Action::Session(who.session.agent));
     let whose = who.agent_in_terminal();
     let mut all = facts(who, world);
     let top = layout::row(inner, 0);
@@ -259,12 +266,23 @@ fn stacked(ui: &mut Ui, area: Rect, who: &Who, world: &World) {
     if ui.size.tall {
         ui.text(layout::row(inner, 3), &who.started(world), Tone::Mute);
     }
-    let button = layout::left(layout::bottom(inner, 3).1, 40).0;
-    ui.button(button, "Go to it", Kind::Main, go_to(who.session.agent));
+    both_buttons(
+        ui,
+        layout::bottom(inner, 3).1,
+        Kind::Main,
+        who.session.agent,
+    );
+}
+
+pub fn both_buttons(ui: &mut Ui, area: Rect, go_kind: Kind, agent: ProcKey) {
+    let (go, details) = layout::left(area, area.width.min(64) * 5 / 8);
+    ui.button(go, "Go to it", go_kind, go_to(agent));
+    let details = layout::left(layout::left(details, 1).1, 26).0;
+    ui.button(details, "Details", Kind::Plain, Action::Session(agent));
 }
 
 fn more(ui: &mut Ui, area: Rect, waiting: &[Who], world: &World) {
-    let rows = waiting.iter().map(|w| go_to(w.session.agent));
+    let rows = waiting.iter().map(|w| Action::Session(w.session.agent));
     let list = List {
         id: "agents-waiting",
         row_height: 1,
@@ -274,6 +292,10 @@ fn more(ui: &mut Ui, area: Rect, waiting: &[Who], world: &World) {
     let wide = ui.size.cols > Cols::Narrow;
     for (index, row) in ui.list(super::table::outset(area), list) {
         let who = &waiting[index];
+        let (row, button) = layout::right(row, 12);
+        let button = layout::right(button, 8).1;
+        ui.button(button, "Go to it", Kind::Link, go_to(who.session.agent));
+        let row = layout::right(row, 2).0;
         let (doing, tone) = words::doing(who.session, world.now());
         let row = if wide {
             let (row, waited) = layout::right(row, 14);

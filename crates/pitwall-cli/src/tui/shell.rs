@@ -11,7 +11,7 @@ use super::Flow;
 use super::actions::{self, Action};
 use super::cost::OwnCost;
 use super::errands::{Errand, News, Stage};
-use super::screens::{Overlay, Screen, Screens, View, World, agents, words};
+use super::screens::{Overlay, Screen, Screens, View, World, agents, session, words};
 use super::stopping::Stopped;
 use super::ui::hit::{HitMap, Memory, Pointer};
 use super::ui::{
@@ -399,6 +399,10 @@ impl Shell {
                     None
                 }
                 Action::Open(overlay) => self.open(overlay.into()),
+                Action::Session(agent) => {
+                    self.screens.session.agent = Some(agent);
+                    self.open(Screen::Session)
+                }
                 Action::Jump(agent) => {
                     if self.top().is_dialog() {
                         self.layers.pop();
@@ -497,8 +501,12 @@ impl Shell {
     pub fn told(&mut self, news: News, world: Option<&World>) {
         self.layout = Layout::Stale;
         if let Some(world) = world {
-            let told = Action::Agents(agents::Msg::Told(news.clone()));
-            let _ = self.screens.update(told, world);
+            for told in [
+                Action::Agents(agents::Msg::Told(news.clone())),
+                Action::OneSession(session::Msg::Told(news.clone())),
+            ] {
+                let _ = self.screens.update(told, world);
+            }
         }
         self.news = Some((news, Seen::default()));
     }

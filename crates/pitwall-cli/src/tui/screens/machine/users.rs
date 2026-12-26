@@ -175,7 +175,7 @@ pub fn users(world: &World, leftovers: Option<&Leftovers>, names: &mut Names) ->
                     new(
                         words::session_name(session),
                         &session_kind(session, world),
-                        Action::Go(View::Agents),
+                        Action::Session(session.agent),
                     )
                 })
         } else if let Some(left) = leftovers.filter(|_| left.contains(&process.key)) {

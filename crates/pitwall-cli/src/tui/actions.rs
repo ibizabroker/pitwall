@@ -14,7 +14,7 @@ use pitwall_core::terminal::{self, Attempt, JumpLevel, JumpOutcome, ViewerEnv};
 use pitwall_core::units::Bytes;
 
 use super::errands::Stage;
-use super::screens::{Overlay, View, agents, machine, stop, words};
+use super::screens::{Overlay, View, agents, machine, session, stop, words};
 
 const MISSED: &str = "pitwall couldn't switch to it";
 
@@ -23,6 +23,7 @@ pub enum Action {
     Nothing,
     Go(View),
     Open(Overlay),
+    Session(ProcKey),
     Back,
     Quit,
     Jump(ProcKey),
@@ -30,6 +31,7 @@ pub enum Action {
     Stop(StopPlan),
     Machine(machine::Msg),
     Agents(agents::Msg),
+    OneSession(session::Msg),
     StopDialog(stop::Msg),
 }
 
