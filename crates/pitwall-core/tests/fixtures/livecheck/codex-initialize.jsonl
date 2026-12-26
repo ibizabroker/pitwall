@@ -1,0 +1,2 @@
+{"id":1,"result":{"userAgent":"pitwall/0.0.0","platformFamily":"unix","platformOs":"macos"}}
+{"method":"remoteControl/status/changed","params":{"status":"disabled"}}

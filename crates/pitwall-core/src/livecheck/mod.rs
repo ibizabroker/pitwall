@@ -1,4 +1,5 @@
 pub mod claude;
+pub mod codex;
 
 use std::ffi::OsString;
 use std::io::{BufRead, BufReader, Read, Write};

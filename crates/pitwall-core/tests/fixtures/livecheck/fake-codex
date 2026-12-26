@@ -1,0 +1,6 @@
+#!/bin/sh
+read -r _; /bin/cat "$FIXTURES/codex-initialize.jsonl"
+read -r _
+read -r _; /bin/cat "$FIXTURES/$ACCOUNT"
+read -r _; /bin/cat "$FIXTURES/codex-rate-limits.jsonl"
+read -r _
