@@ -1,6 +1,7 @@
 use std::collections::VecDeque;
 
 use pitwall_core::Snapshot;
+use pitwall_core::snapshot::Power;
 use pitwall_core::units::{Percent, UnixMillis};
 
 const REACH_MS: u64 = 5 * 60_000;
@@ -82,9 +83,17 @@ impl Series {
     }
 }
 
+pub fn watts_drawn(power: &Power) -> Option<f32> {
+    let parts = [power.cpu, power.gpu, power.ane, power.ram];
+    let parts = parts.into_iter().flatten().map(|watts| watts.0);
+    let whole = power.system.or(power.package).map(|watts| watts.0);
+    whole.or_else(|| parts.reduce(|sum, watts| sum + watts))
+}
+
 #[derive(Default)]
 pub struct History {
     pub cpu: Series,
+    pub power: Series,
     pub heat: Series,
     pub memory: Series,
     pub graphics: Series,
@@ -99,6 +108,11 @@ impl History {
         if let Some(memory) = &system.memory {
             let used = Percent::from_ratio(memory.used.0, memory.total.0);
             self.memory.push(memory.at, used.get());
+        }
+        if let Some(power) = &system.power
+            && let Some(watts) = watts_drawn(power)
+        {
+            self.power.push(power.at, watts);
         }
         if let Some(thermal) = &system.thermal
             && let Some(heat) = thermal.cpu.or(thermal.gpu)

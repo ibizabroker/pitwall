@@ -1,18 +1,21 @@
-use pitwall_core::snapshot::{Memory, PressureLevel};
+use pitwall_core::snapshot::{BatteryState, Memory, PressureLevel};
 use pitwall_core::units::Percent;
 
-use super::super::World;
+use super::super::{World, words};
 use super::{HOT_CELSIUS, noun};
 use crate::tui::history::Series;
 use crate::tui::ui::Tone;
 
 const STEADY_MS: u64 = 10_000;
 const FLAT_OUT: f32 = 90.0;
+const LOW_BATTERY: f32 = 20.0;
+const EMPTY_BATTERY: f32 = 10.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Subject {
     Memory,
     Processor,
+    Battery,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -21,6 +24,7 @@ enum Trouble {
     MemoryTight,
     Hot { busy: Option<f32> },
     FlatOut,
+    BatteryLow { charge: f32, left_s: Option<u32> },
 }
 
 pub struct Verdict {
@@ -65,6 +69,17 @@ fn troubles(world: &World) -> Vec<Trouble> {
     if steady(&world.history.cpu, busy).is_some_and(|busy| busy >= FLAT_OUT) {
         found.push(Trouble::FlatOut);
     }
+    if let Some(battery) = &system.battery
+        && let BatteryState::Discharging { empty_in_s } = battery.state
+        && battery.charge.get() <= LOW_BATTERY
+    {
+        let low = Trouble::BatteryLow {
+            charge: battery.charge.get(),
+            left_s: empty_in_s,
+        };
+        let at = if low.is_red() { 0 } else { found.len() };
+        found.insert(at, low);
+    }
     found
 }
 
@@ -73,6 +88,7 @@ impl Trouble {
         match self {
             Self::MemoryFull | Self::MemoryTight => Subject::Memory,
             Self::Hot { .. } | Self::FlatOut => Subject::Processor,
+            Self::BatteryLow { .. } => Subject::Battery,
         }
     }
 
@@ -82,15 +98,33 @@ impl Trouble {
             Self::MemoryTight => ("Memory is getting tight", Tone::Flag),
             Self::Hot { .. } => ("The processor is hot", Tone::Red),
             Self::FlatOut => ("The processor is flat out", Tone::Flag),
+            Self::BatteryLow { charge, .. } if charge <= EMPTY_BATTERY => {
+                ("The battery is almost empty", Tone::Red)
+            }
+            Self::BatteryLow { .. } => ("The battery is running low", Tone::Flag),
         }
     }
 
-    fn advice(self) -> &'static str {
+    fn is_red(self) -> bool {
+        self.headline().1 == Tone::Red
+    }
+
+    fn advice(self) -> String {
         match self {
-            Self::MemoryFull => "Close something you don't need. Until then, apps can be slow.",
-            Self::MemoryTight => "Everything still works. Freeing some will help keep it quick.",
-            Self::Hot { .. } => "It slows down by itself if it gets too hot.",
-            Self::FlatOut => "Other apps can feel slow until it has less to do.",
+            Self::MemoryFull => {
+                "Close something you don't need. Until then, apps can be slow.".into()
+            }
+            Self::MemoryTight => {
+                "Everything still works. Freeing some will help keep it quick.".into()
+            }
+            Self::Hot { .. } => "It slows down by itself if it gets too hot.".into(),
+            Self::FlatOut => "Other apps can feel slow until it has less to do.".into(),
+            Self::BatteryLow { charge, left_s } => {
+                let when = if self.is_red() { "now" } else { "soon" };
+                let time = left_s.map(|left| words::duration(u64::from(left) * 1000));
+                let time = time.map_or_else(String::new, |time| format!(", about {time}"));
+                format!("{charge:.0}% left{time}. Plug it in {when}.")
+            }
         }
     }
 
@@ -103,6 +137,9 @@ impl Trouble {
             }
             Self::Hot { .. } => "The processor is hot too.".into(),
             Self::FlatOut => "The processor is flat out too.".into(),
+            Self::BatteryLow { charge, .. } => {
+                format!("The battery is running low too: {charge:.0}% left.")
+            }
         }
     }
 }
@@ -125,7 +162,7 @@ pub fn verdict(world: &World) -> Verdict {
         return Verdict {
             title: title.into(),
             tone,
-            notes: [first.advice().into(), second],
+            notes: [first.advice(), second],
             trouble: Some(first.subject()),
         };
     }

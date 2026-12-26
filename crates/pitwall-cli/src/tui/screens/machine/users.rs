@@ -3,7 +3,7 @@ use std::hash::{BuildHasher, RandomState};
 
 use pitwall_core::names::{self, ProcessKind};
 use pitwall_core::snapshot::{Os, ProcKey, Process, Session, SessionState, Snapshot};
-use pitwall_core::units::{Bytes, Cores};
+use pitwall_core::units::{Bytes, Cores, Watts};
 
 use super::super::{View, World, words};
 use crate::tui::actions::{self, Action};
@@ -12,6 +12,7 @@ use crate::tui::actions::{self, Action};
 pub enum Resource {
     Memory,
     Processor,
+    Power,
 }
 
 pub struct User {
@@ -21,6 +22,7 @@ pub struct User {
     pub leftover: bool,
     cpu: Cores,
     memory: Bytes,
+    power: Option<Watts>,
 }
 
 impl User {
@@ -28,6 +30,7 @@ impl User {
         match of {
             Resource::Memory => self.memory.0 as f64,
             Resource::Processor => f64::from(self.cpu.0),
+            Resource::Power => self.power.map_or(0.0, |watts| f64::from(watts.0)),
         }
     }
 
@@ -35,12 +38,16 @@ impl User {
         match of {
             Resource::Memory => words::memory(self.memory),
             Resource::Processor => world.processor(self.cpu),
+            Resource::Power => format!("{:.1} W", self.amount(of)),
         }
     }
 
     fn add(&mut self, process: &Process) {
         self.cpu.0 += process.cpu.0;
         self.memory.0 += process.mem.0;
+        if let Some(watts) = process.power {
+            self.power = Some(Watts(self.power.map_or(0.0, |sum| sum.0) + watts.0));
+        }
     }
 }
 
@@ -158,6 +165,7 @@ pub fn users(world: &World, leftovers: Option<&Leftovers>, names: &mut Names) ->
             leftover: false,
             cpu: Cores(0.0),
             memory: Bytes(0),
+            power: None,
         };
         let session = owner.get(&process.key);
         let user = if let Some(session) = session {
@@ -212,6 +220,7 @@ pub fn most(users: &[User], of: Resource) -> Vec<&User> {
     let floor = match of {
         Resource::Memory => 1.0,
         Resource::Processor => 0.005,
+        Resource::Power => 0.05,
     };
     let mut most: Vec<&User> = users.iter().filter(|u| u.amount(of) >= floor).collect();
     most.sort_by(|a, b| {

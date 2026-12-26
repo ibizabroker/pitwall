@@ -2,8 +2,8 @@ use std::sync::Arc;
 
 use pitwall_core::Snapshot;
 use pitwall_core::snapshot::{
-    CoreClass, CoreClassUsage, MemoryPressure, PressureLevel, ProcKey, ProcScope, Process,
-    SessionState, System,
+    BatteryState, CoreClass, CoreClassUsage, MemoryPressure, PressureLevel, ProcKey, ProcScope,
+    Process, SessionState, System,
 };
 use pitwall_core::units::{Bytes, Celsius, Cores, Percent, Pid, UnixMillis};
 use ratatui::layout::Rect;
@@ -52,6 +52,11 @@ fn heat(snapshot: &mut Snapshot, degrees: f32) {
 
 fn busy(snapshot: &mut Snapshot, percent: f32) {
     snapshot.system.cpu.as_mut().unwrap().usage = Percent::new(percent);
+}
+
+fn charge(snapshot: &mut Snapshot, percent: f32, state: BatteryState) {
+    let battery = snapshot.system.battery.as_mut().unwrap();
+    (battery.charge, battery.state) = (Percent::new(percent), state);
 }
 
 fn without_leftovers(snapshot: &mut Snapshot) {
@@ -107,13 +112,15 @@ fn sweep_snapshot(snapshot: &Snapshot) {
 #[test]
 fn fits_every_size() {
     crate::tui::screens::testing::sweep(|ui, area, world| draw(ui, area, &State::default(), world));
+    let mut low = calm();
+    charge(&mut low, 9.0, on_battery(40));
     let mut hot = calm();
     heat(&mut hot, 97.0);
     let mut nothing = calm();
     nothing.system = System::default();
     nothing.processes.rows.clear();
     nothing.sessions = Arc::default();
-    for snapshot in [hot, nothing, crowd()] {
+    for snapshot in [low, hot, nothing, crowd()] {
         sweep_snapshot(&snapshot);
     }
 }
@@ -154,6 +161,8 @@ fn many_cores(count: u16) -> Snapshot {
 fn the_headline_names_the_most_important_true_problem() {
     let mut mac = calm();
     assert_eq!(title(&mac), "Your Mac is running well");
+    charge(&mut mac, 18.0, on_battery(40));
+    assert_eq!(title(&mac), "The battery is running low");
     busy(&mut mac, 97.0);
     assert_eq!(title(&mac), "The processor is flat out");
     heat(&mut mac, 92.0);
@@ -220,15 +229,22 @@ fn freeing_memory_is_offered_only_when_something_was_left_behind() {
 fn what_is_unknown_is_left_out() {
     let mut mac = calm();
     let whole = view(&mac, 132, 40).text();
-    for part in ["Graphics", "Network", "Heat", "turns a minute"] {
+    for part in [
+        "Battery",
+        "Graphics",
+        "Power",
+        "Network",
+        "Heat",
+        "turns a minute",
+    ] {
         assert!(whole.contains(part), "{part}");
     }
     let system = &mut mac.system;
-    system.fans = None;
+    (system.battery, system.power, system.fans) = (None, None, None);
     system.gpus.clear();
     system.thermal = None;
     let bare = view(&mac, 132, 40).text();
-    for part in ["Graphics", "Heat", "fan"] {
+    for part in ["Battery", "Graphics", "Power", "Heat", "fan"] {
         assert!(!bare.contains(part), "{part}");
     }
     assert!(bare.contains("Memory and the processor are fine."));
@@ -381,6 +397,37 @@ fn a_process_that_becomes_another_program_gets_its_new_name() {
     assert!(shown(&after, "Slack") && !shown(&after, "Spotify"));
 }
 
+fn on_battery(minutes: u32) -> BatteryState {
+    BatteryState::Discharging {
+        empty_in_s: Some(minutes * 60),
+    }
+}
+
+#[test]
+fn an_almost_empty_battery_goes_before_every_other_problem() {
+    let mut mac = calm();
+    heat(&mut mac, 95.0);
+    let memory = [
+        (PressureLevel::Warning, "Memory is getting tight"),
+        (PressureLevel::Critical, "Memory is almost full"),
+    ];
+    for (pressure, words) in memory {
+        level(&mut mac, pressure);
+        charge(&mut mac, 18.0, on_battery(40));
+        assert_eq!(title(&mac), words, "a low battery can wait");
+        charge(&mut mac, 3.0, BatteryState::Charging { full_in_s: None });
+        assert_eq!(title(&mac), words, "a charging battery is no problem");
+        charge(&mut mac, 3.0, on_battery(4));
+        assert_eq!(title(&mac), "The battery is almost empty");
+        for (width, height) in [(208, 72), (132, 40), (80, 24)] {
+            let screen = view(&mac, width, height).text();
+            assert!(screen.contains("3% left, about 4 min. Plug it in now."));
+            let second = format!("{words} too. The processor is hot, but only 38% busy.");
+            assert!(screen.contains(&second), "at {width}x{height}");
+        }
+    }
+}
+
 #[test]
 fn one_hot_reading_changes_neither_the_headline_nor_the_heat() {
     let mut mac = calm();
@@ -463,13 +510,14 @@ fn a_leftover_that_keeps_the_processor_busy_is_not_behind_see_it() {
 #[test]
 fn every_list_is_ranked_by_what_its_panel_is_about() {
     let mut mac = calm();
-    let mut add = |pid, name, cores, megabytes| {
-        mac.processes
-            .rows
-            .push(process(pid, name, cores, megabytes));
+    let mut add = |pid, name, cores, megabytes, watts| {
+        let mut row = process(pid, name, cores, megabytes);
+        row.power = Some(pitwall_core::units::Watts(watts));
+        mac.processes.rows.push(row);
     };
-    add(9300, "Slack", 0.1, 30_000);
-    add(9301, "Spotify", 9.0, 10);
+    add(9300, "Slack", 0.1, 30_000, 0.1);
+    add(9301, "Spotify", 9.0, 10, 0.2);
+    add(9302, "Blender", 0.2, 20, 30.0);
     mac.processes.rows.sort_by_key(|row| row.key);
     let first = |snapshot: &Snapshot, nth: usize| {
         let lines = view(snapshot, 208, 72).lines();
@@ -481,4 +529,19 @@ fn every_list_is_ranked_by_what_its_panel_is_about() {
         (first(&mac, 0), first(&mac, 1)),
         ("Slack".into(), "Spotify".into())
     );
+    charge(&mut mac, 15.0, on_battery(40));
+    assert_eq!(first(&mac, 0), "Blender");
+}
+
+#[test]
+fn power_adds_up_to_the_same_number_in_the_text_and_the_chart() {
+    let mut mac = calm();
+    let power = mac.system.power.as_mut().unwrap();
+    (power.system, power.package, power.gpu, power.ane) = (None, None, None, None);
+    power.cpu = Some(pitwall_core::units::Watts(9.0));
+    power.ram = Some(pitwall_core::units::Watts(6.0));
+    let mut history = History::default();
+    history.push(&mac);
+    assert_eq!(history.power.values().collect::<Vec<_>>(), [15.0]);
+    assert!(view(&mac, 132, 40).text().contains("15 W"));
 }

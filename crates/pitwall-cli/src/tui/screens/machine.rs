@@ -1,3 +1,4 @@
+mod battery;
 mod memory;
 mod panel;
 mod processor;
@@ -10,7 +11,7 @@ mod verdict;
 
 use std::cell::RefCell;
 
-use pitwall_core::snapshot::{Cpu, Host, Memory, Os, ProcScope, System};
+use pitwall_core::snapshot::{Battery, Cpu, Host, Memory, Os, ProcScope, System};
 use ratatui::layout::Rect;
 use ratatui::style::Color;
 
@@ -99,6 +100,7 @@ fn stack(area: Rect, needs: &[Need]) -> Vec<Rect> {
 enum Panel<'a> {
     Memory(&'a Memory),
     Processor(&'a Cpu),
+    Battery(&'a Battery),
 }
 
 impl Panel<'_> {
@@ -106,6 +108,7 @@ impl Panel<'_> {
         match self {
             Self::Memory(_) => Subject::Memory,
             Self::Processor(_) => Subject::Processor,
+            Self::Battery(_) => Subject::Battery,
         }
     }
 }
@@ -115,6 +118,7 @@ impl Subject {
         match self {
             Self::Memory => system.memory.as_ref().map(Panel::Memory),
             Self::Processor => system.cpu.as_ref().map(Panel::Processor),
+            Self::Battery => system.battery.as_ref().map(Panel::Battery),
         }
     }
 }
@@ -134,7 +138,8 @@ pub fn draw(ui: &mut Ui, area: Rect, state: &State, world: &World) {
         subjects.retain(|subject| *subject != trouble);
         subjects.insert(0, trouble);
     }
-    let shown: Vec<Panel> = subjects.iter().filter_map(|s| s.panel(system)).collect();
+    let mut shown: Vec<Panel> = subjects.iter().filter_map(|s| s.panel(system)).collect();
+    shown.truncate(2);
     let subjects: Vec<Subject> = shown.iter().map(Panel::subject).collect();
 
     let wide = ui.size.cols >= Cols::Wide && !subjects.is_empty();
@@ -147,6 +152,7 @@ pub fn draw(ui: &mut Ui, area: Rect, state: &State, world: &World) {
     let need = |(index, panel): (usize, &Panel)| match panel {
         Panel::Memory(memory) => panels.memory_need(memory, main, index == 0),
         Panel::Processor(cpu) => panels.processor_need(cpu, main, index == 0),
+        Panel::Battery(_) => panels.battery_need(main),
     };
     let mut needs: Vec<Need> = shown.iter().enumerate().map(need).collect();
     let rest = rest::need(
@@ -175,6 +181,7 @@ pub fn draw(ui: &mut Ui, area: Rect, state: &State, world: &World) {
         match panel {
             Panel::Memory(memory) => panels.memory(ui, *at, memory, surface),
             Panel::Processor(cpu) => panels.processor(ui, *at, cpu, surface),
+            Panel::Battery(battery) => panels.battery(ui, *at, battery, surface, tone),
         }
     }
     if rest.least == 0 {
