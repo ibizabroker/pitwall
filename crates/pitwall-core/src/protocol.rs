@@ -7,6 +7,7 @@ use serde::de::value::MapAccessDeserializer;
 use serde::de::{DeserializeOwned, Deserializer, Error, IgnoredAny, MapAccess, Visitor};
 use serde::{Deserialize, Serialize};
 
+use crate::settings::SavedSettings;
 use crate::snapshot::{ProcKey, ProcScope, Snapshot};
 
 pub const PROTOCOL: u32 = 1;
@@ -35,6 +36,9 @@ pub enum Request {
         tree: bool,
         allow_agent: bool,
     },
+    Configure {
+        saved: SavedSettings,
+    },
     Shutdown,
 }
 
@@ -62,6 +66,7 @@ pub enum Response {
         signaled: Vec<ProcKey>,
         stale: Vec<ProcKey>,
     },
+    Configured,
     Error {
         error: ProtoError,
     },
@@ -89,6 +94,7 @@ impl<'de> Visitor<'de> for TypeFirst {
         enum Type {
             Snapshot,
             Killed,
+            Configured,
             Error,
             #[serde(other)]
             Unknown,
@@ -122,6 +128,7 @@ impl<'de> Visitor<'de> for TypeFirst {
             Type::Error => Response::Error {
                 error: Failed::deserialize(rest)?.error,
             },
+            Type::Configured => IgnoredAny::deserialize(rest).map(|_| Response::Configured)?,
             Type::Unknown => IgnoredAny::deserialize(rest).map(|_| Response::Unknown)?,
         })
     }
@@ -354,6 +361,7 @@ mod tests {
                 signaled: vec![key],
                 stale: Vec::new(),
             },
+            Response::Configured,
             Response::Error {
                 error: ProtoError::AgentGuard,
             },

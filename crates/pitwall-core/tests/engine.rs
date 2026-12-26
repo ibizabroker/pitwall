@@ -1,18 +1,23 @@
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use pitwall_core::DaemonSettings;
 use pitwall_core::assemble::Assembler;
+use pitwall_core::client::Client;
 use pitwall_core::collector::{
     AgentProc, Attention, CollectError, Collector, Ctx, Demand, Partial, ProcessSample,
 };
+use pitwall_core::daemon::Bound;
+use pitwall_core::protocol::ViewDemand;
 use pitwall_core::scheduler::{Engine, EngineHandle};
 use pitwall_core::snapshot::{
     Arch, Gpu, GpuVendor, Harness, Host, Network, Os, ProcKey, ProcScope, Process, SCHEMA, SelfCost,
 };
 use pitwall_core::units::{Bytes, BytesPerSec, Cores, Percent, Pid, UnixMillis};
+use pitwall_core::{DaemonConfig, DaemonSettings};
 
 type Runs = Arc<Mutex<Vec<Option<Duration>>>>;
 
@@ -346,6 +351,40 @@ fn a_new_interval_applies_at_once_and_keeps_what_was_sampled() {
         .expect("a publish long before the old interval is over");
     assert!(next.system.network.is_some());
     assert!(runs.lock().unwrap()[2].is_some(), "a fresh start has no dt");
+    engine.shutdown();
+}
+
+#[test]
+fn a_saved_interval_reaches_the_engine_through_the_socket() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    let socket = dir.path().join("daemon.sock");
+    let every = |interval| {
+        let settings = DaemonSettings {
+            interval,
+            ..DaemonSettings::default()
+        };
+        DaemonConfig::new(settings, None, UnixMillis::now())
+    };
+    let slow = every(Duration::from_secs(60));
+    let (engine, _) = start(slow.interval);
+    let bound = Bound::bind(&socket, slow.clone()).unwrap();
+    let source = engine.clone();
+    thread::spawn(move || bound.serve(source));
+    let _watch = Client::connect_at(&socket, &slow, None)
+        .unwrap()
+        .watch(ViewDemand {
+            focused: true,
+            processes: ProcScope::SessionsOnly,
+            usage_visible: false,
+        })
+        .unwrap();
+    let seq = engine.latest(ProcScope::SessionsOnly).seq;
+
+    let fast = every(Duration::from_millis(10));
+    assert!(Client::configure(&socket, &fast.saved).unwrap());
+    let next = engine.wait_newer(seq, ProcScope::SessionsOnly, WAIT);
+    assert!(next.is_some(), "still sampling at the old interval");
     engine.shutdown();
 }
 

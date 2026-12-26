@@ -7,12 +7,13 @@ use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::daemon::{self, REPLY_WAIT};
+use crate::daemon::{self, REPLY_WAIT, VERSION};
 use crate::protocol::{self, Envelope, PROTOCOL, ProtoError, Reply, Request, Response, ViewDemand};
-use crate::settings::DaemonConfig;
+use crate::settings::{DaemonConfig, SavedSettings};
 use crate::snapshot::{ProcKey, ProcScope, Snapshot};
 
 const START_WAIT: Duration = Duration::from_secs(2);
@@ -73,6 +74,7 @@ pub struct Client {
 
 struct Expect {
     path: PathBuf,
+    config: DaemonConfig,
     start: Starter,
 }
 
@@ -86,16 +88,37 @@ impl Client {
         config: &DaemonConfig,
         file: Option<&Path>,
     ) -> Result<Client, ClientError> {
-        Self::connect_with(path, starter(path, config, file))
+        Self::connect_with(path, config, starter(path, config, file))
     }
 
-    pub fn connect_with(path: &Path, start: Starter) -> Result<Client, ClientError> {
+    pub fn connect_with(
+        path: &Path,
+        config: &DaemonConfig,
+        start: Starter,
+    ) -> Result<Client, ClientError> {
         let expect = Expect {
             path: path.to_path_buf(),
+            config: config.clone(),
             start,
         };
         let stream = expect.stream()?;
         Ok(Client { stream, expect })
+    }
+
+    pub fn configure(path: &Path, saved: &SavedSettings) -> Result<bool, ClientError> {
+        let stream = match connect(path) {
+            Err(err) if daemon_absent(&err) => return Ok(false),
+            stream => stream?,
+        };
+        let request = Request::Configure {
+            saved: saved.clone(),
+        };
+        match exchange(stream, &request)?.map(|reply| reply.body) {
+            None => Ok(false),
+            Some(Response::Configured) => Ok(true),
+            Some(Response::Error { error }) => Err(ClientError::Refused(error)),
+            Some(other) => Err(ClientError::BadReply(format!("{other:?}"))),
+        }
     }
 
     pub fn get(self, scope: ProcScope) -> Result<Snapshot, ClientError> {
@@ -105,15 +128,22 @@ impl Client {
             Some(reply) => reply,
             None => exchange(expect.stream()?, &request)?.ok_or_else(closed)?,
         };
-        into_snapshot(reply)
+        let (version, snapshot) = into_snapshot(reply)?;
+        expect.settle(&version, &snapshot);
+        Ok(snapshot)
     }
 
     pub fn watch(self, demand: ViewDemand) -> Result<Watch, ClientError> {
         let expect = self.expect;
-        match Watch::begin(self.stream, demand) {
-            Err(ClientError::Io(err)) if was_closed(&err) => Watch::begin(expect.stream()?, demand),
-            begun => begun,
-        }
+        let (mut watch, version, first) = match Watch::begin(self.stream, demand) {
+            Err(ClientError::Io(err)) if was_closed(&err) => {
+                Watch::begin(expect.stream()?, demand)?
+            }
+            begun => begun?,
+        };
+        expect.settle(&version, &first);
+        watch.pending = Some(first);
+        Ok(watch)
     }
 
     pub fn kill(
@@ -138,6 +168,18 @@ impl Client {
 impl Expect {
     fn stream(&self) -> Result<UnixStream, ClientError> {
         connect_or_start(&self.path, &self.start)
+    }
+
+    fn settle(&self, version: &str, snapshot: &Snapshot) {
+        let DaemonConfig { settings, saved } = &self.config;
+        let agrees = snapshot.pitwall.config_hash == saved.settings.config_hash();
+        let refused =
+            !agrees && version == VERSION && Client::configure(&self.path, saved).is_err();
+        let running = self.path.parent().and_then(daemon::running_settings_hash);
+        let differs = running.is_some_and(|hash| hash != settings.config_hash());
+        if refused || (differs && (agrees || *settings != saved.settings)) {
+            warn_flags_ignored();
+        }
     }
 }
 
@@ -164,16 +206,19 @@ impl Watch {
         })
     }
 
-    fn begin(stream: UnixStream, demand: ViewDemand) -> Result<Watch, ClientError> {
+    fn begin(
+        stream: UnixStream,
+        demand: ViewDemand,
+    ) -> Result<(Watch, String, Snapshot), ClientError> {
         let mut watch = Self::open(stream, demand)?;
-        watch.pending = Some(watch.recv_reply()?);
-        Ok(watch)
+        let (version, first) = watch.recv_reply()?;
+        Ok((watch, version, first))
     }
 
     pub fn recv(&mut self) -> Result<Snapshot, ClientError> {
         match self.pending.take() {
             Some(snapshot) => Ok(snapshot),
-            None => self.recv_reply(),
+            None => Ok(self.recv_reply()?.1),
         }
     }
 
@@ -187,7 +232,7 @@ impl Watch {
         })
     }
 
-    fn recv_reply(&mut self) -> Result<Snapshot, ClientError> {
+    fn recv_reply(&mut self) -> Result<(String, Snapshot), ClientError> {
         loop {
             let reply: Reply = protocol::read_msg(&mut self.reader)?.ok_or_else(closed)?;
             if reply.body == Response::Unknown {
@@ -236,9 +281,9 @@ fn was_closed(err: &io::Error) -> bool {
     )
 }
 
-fn into_snapshot(reply: Reply) -> Result<Snapshot, ClientError> {
+fn into_snapshot(reply: Reply) -> Result<(String, Snapshot), ClientError> {
     match reply.body {
-        Response::Snapshot { snapshot } => Ok(*snapshot),
+        Response::Snapshot { snapshot } => Ok((reply.daemon_version, *snapshot)),
         Response::Error { error } => Err(ClientError::Refused(error)),
         other => Err(ClientError::BadReply(format!("{other:?}"))),
     }
@@ -278,6 +323,15 @@ fn daemon_absent(err: &io::Error) -> bool {
         err.kind(),
         io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
     )
+}
+
+fn warn_flags_ignored() {
+    static WARNED: AtomicBool = AtomicBool::new(false);
+    if !WARNED.swap(true, AtomicOrdering::Relaxed) {
+        eprintln!(
+            "pitwall: its background helper already runs with other settings, so these options are ignored"
+        );
+    }
 }
 
 fn starter(path: &Path, config: &DaemonConfig, file: Option<&Path>) -> Starter {

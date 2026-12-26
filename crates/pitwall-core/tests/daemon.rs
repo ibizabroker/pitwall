@@ -13,7 +13,9 @@ use pitwall_core::client::{Client, ClientError, Starter};
 use pitwall_core::collector::{Attention, CollectError, Collector, Ctx, Demand, Partial};
 use pitwall_core::daemon::{Bound, DaemonError, Source};
 use pitwall_core::kill::process_key;
-use pitwall_core::protocol::{ProtoError, Reply, Response, ViewDemand};
+use pitwall_core::protocol::{
+    Envelope, PROTOCOL, ProtoError, Reply, Request, Response, ViewDemand, write_msg,
+};
 use pitwall_core::scheduler::Engine;
 use pitwall_core::snapshot::{ProcKey, ProcScope, Snapshot};
 use pitwall_core::units::{Pid, UnixMillis};
@@ -26,7 +28,7 @@ const IDLE: Duration = Duration::from_secs(60);
 struct Inner {
     snapshot: Option<Arc<Snapshot>>,
     demands: Vec<Demand>,
-
+    settings: Vec<DaemonSettings>,
     clients: u16,
     stopped: bool,
 }
@@ -58,6 +60,12 @@ impl Fixture {
     fn demand(&self) -> Demand {
         let inner = self.0.0.lock().unwrap();
         inner.demands.last().copied().unwrap_or_default()
+    }
+
+    fn intervals(&self) -> Vec<u64> {
+        let inner = self.0.0.lock().unwrap();
+        let seconds = inner.settings.iter().map(|s| s.interval.as_secs());
+        seconds.collect()
     }
 
     fn clients(&self) -> u16 {
@@ -101,6 +109,10 @@ impl Source for Fixture {
         self.0.0.lock().unwrap().demands.push(demand);
     }
 
+    fn configure(&self, settings: DaemonSettings) {
+        self.0.0.lock().unwrap().settings.push(settings);
+    }
+
     fn set_clients(&self, clients: u16) {
         self.0.0.lock().unwrap().clients = clients;
     }
@@ -128,8 +140,16 @@ fn config_with_idle(idle_exit: Duration) -> DaemonConfig {
     DaemonConfig::new(settings, None, UnixMillis(1_000))
 }
 
-fn client(path: &Path) -> Client {
-    Client::connect_with(path, no_start()).unwrap()
+fn saved_later(interval: u64, read_at: u64) -> DaemonConfig {
+    let settings = DaemonSettings {
+        interval: Duration::from_secs(interval),
+        ..config().settings
+    };
+    DaemonConfig::new(settings, None, UnixMillis(read_at))
+}
+
+fn connect(path: &Path, config: &DaemonConfig) -> Client {
+    Client::connect_with(path, config, no_start()).unwrap()
 }
 
 fn serve(path: &Path, source: &Fixture, idle: Duration) -> JoinHandle<Result<(), DaemonError>> {
@@ -145,6 +165,10 @@ fn socket_in(dir: &tempfile::TempDir) -> PathBuf {
 
 fn no_start() -> Starter {
     Arc::new(|| panic!("a daemon was already running"))
+}
+
+fn client(path: &Path) -> Client {
+    connect(path, &config())
 }
 
 fn raw(path: &Path, line: &str) -> BufReader<UnixStream> {
@@ -478,7 +502,7 @@ fn a_watch_that_meets_a_dying_daemon_starts_the_next_one() {
     let path = socket_in(&dir);
     let dying = std::os::unix::net::UnixListener::bind(&path).unwrap();
     let starts = Arc::new(AtomicUsize::new(0));
-    let client = Client::connect_with(&path, counting_starter(&path, &starts)).unwrap();
+    let client = Client::connect_with(&path, &config(), counting_starter(&path, &starts)).unwrap();
     drop(dying);
 
     let mut watch = client.watch(watching(true, ProcScope::All)).unwrap();
@@ -494,7 +518,7 @@ fn an_idle_daemon_exits_but_not_while_a_watcher_is_connected() {
     let idle = Duration::from_millis(300);
     let daemon = serve(&path, &source, idle);
 
-    let mut watch = client(&path)
+    let mut watch = connect(&path, &config_with_idle(idle))
         .watch(watching(false, ProcScope::SessionsOnly))
         .unwrap();
     watch.recv().unwrap();
@@ -596,7 +620,7 @@ fn racing_clients_start_one_daemon() {
             let path = path.clone();
             let start = counting_starter(&path, &starts);
             thread::spawn(move || {
-                Client::connect_with(&path, start)
+                Client::connect_with(&path, &config(), start)
                     .unwrap()
                     .get(ProcScope::All)
                     .unwrap()
@@ -613,6 +637,145 @@ fn racing_clients_start_one_daemon() {
         .permissions()
         .mode();
     assert_eq!(mode & 0o777, 0o700);
+}
+
+#[test]
+fn a_changed_config_file_reaches_the_running_daemon_and_drops_no_viewer() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = socket_in(&dir);
+    let source = Fixture::published();
+    let _daemon = serve(&path, &source, IDLE);
+    let mut other = client(&path)
+        .watch(watching(false, ProcScope::SessionsOnly))
+        .unwrap();
+    other.recv().unwrap();
+
+    let saved = saved_later(2, 2_000);
+    let first = connect(&path, &saved).get(ProcScope::All).unwrap();
+    let mut watch = connect(&path, &saved)
+        .watch(watching(true, ProcScope::All))
+        .unwrap();
+    assert_eq!(first.seq, watch.recv().unwrap().seq);
+    let now = connect(&path, &saved).get(ProcScope::All).unwrap();
+    assert_eq!(now.pitwall.config_hash, saved.config_hash());
+    assert_eq!(source.intervals(), [2], "told once, not by every client");
+
+    let seq = source.publish();
+    assert_eq!(watch.recv().unwrap().seq, seq);
+    assert_eq!(other.recv().unwrap().seq, seq);
+    assert!(!source.stopped());
+}
+
+#[test]
+fn a_viewer_that_read_the_file_before_the_last_save_does_not_undo_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = socket_in(&dir);
+    let source = Fixture::published();
+    let _daemon = serve(&path, &source, IDLE);
+
+    connect(&path, &saved_later(2, 3_000))
+        .get(ProcScope::All)
+        .unwrap();
+    for stale in [config(), saved_later(5, 2_999)] {
+        connect(&path, &stale).get(ProcScope::All).unwrap();
+    }
+    assert_eq!(source.intervals(), [2]);
+}
+
+#[test]
+fn a_time_from_a_clock_that_was_ahead_does_not_block_later_saves() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = socket_in(&dir);
+    let source = Fixture::published();
+    let _daemon = serve(&path, &source, IDLE);
+
+    let tomorrow = UnixMillis::now().0 + 24 * 3_600_000;
+    for config in [saved_later(2, tomorrow), saved_later(3, tomorrow / 2)] {
+        connect(&path, &config).get(ProcScope::All).unwrap();
+    }
+    assert_eq!(source.intervals(), [2, 3]);
+}
+
+#[test]
+fn a_shorter_idle_exit_applies_to_the_running_daemon() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = socket_in(&dir);
+    let daemon = serve(&path, &Fixture::published(), IDLE);
+
+    let mut shorter = config_with_idle(Duration::from_millis(100));
+    shorter.saved.read_at = UnixMillis(2_000);
+    connect(&path, &shorter).get(ProcScope::All).unwrap();
+    eventually("the idle exit", || daemon.is_finished());
+}
+
+#[test]
+fn a_save_that_meets_a_dying_daemon_finds_nobody_there() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = socket_in(&dir);
+    let dying = std::os::unix::net::UnixListener::bind(&path).unwrap();
+    thread::spawn(move || {
+        while let Ok((stream, _)) = dying.accept() {
+            drop(stream);
+        }
+    });
+    for _ in 0..3000 {
+        assert!(!Client::configure(&path, &config().saved).unwrap());
+    }
+}
+
+#[test]
+fn an_interval_that_would_break_the_daemon_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = socket_in(&dir);
+    let source = Fixture::published();
+    let _daemon = serve(&path, &source, IDLE);
+
+    for interval in [0, u64::MAX] {
+        let mut line = Vec::new();
+        let saved = saved_later(interval, 2_000).saved;
+        let req = Request::Configure { saved };
+        write_msg(&mut line, &Envelope { v: PROTOCOL, req }).unwrap();
+        let reply = read_reply(&mut raw(&path, std::str::from_utf8(&line).unwrap()));
+        assert!(matches!(
+            reply.body,
+            Response::Error {
+                error: ProtoError::BadRequest { .. }
+            }
+        ));
+    }
+    assert!(source.intervals().is_empty());
+}
+
+#[test]
+fn a_daemon_with_other_flags_or_another_file_is_kept() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = socket_in(&dir);
+    let source = Fixture::published();
+    let _daemon = serve(&path, &source, IDLE);
+    for interval in [2, 3] {
+        let with_flags = DaemonConfig {
+            settings: saved_later(interval, 0).settings,
+            ..config()
+        };
+        connect(&path, &with_flags).get(ProcScope::All).unwrap();
+    }
+    let other_file = DaemonConfig::new(
+        saved_later(4, 0).settings,
+        Some(Path::new("/other.toml")),
+        UnixMillis(2_000),
+    );
+    connect(&path, &other_file).get(ProcScope::All).unwrap();
+    assert!(!source.stopped());
+    assert!(source.intervals().is_empty());
+
+    let flag_on_the_saved_key = DaemonConfig {
+        settings: saved_later(30, 0).settings,
+        ..saved_later(2, 3_000)
+    };
+    connect(&path, &flag_on_the_saved_key)
+        .get(ProcScope::All)
+        .unwrap();
+    assert_eq!(source.intervals(), [2], "the file's value, not the flag's");
 }
 
 #[test]
