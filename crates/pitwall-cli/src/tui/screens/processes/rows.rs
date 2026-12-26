@@ -56,6 +56,15 @@ impl Sort {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Show {
+    #[default]
+    All,
+    Agents,
+    Leftovers,
+    Ports,
+}
+
 #[derive(Clone, Copy)]
 pub enum Owner<'a> {
     Agent(&'a Session),
@@ -109,7 +118,16 @@ pub struct Item<'a> {
     app: Option<String>,
 }
 
-impl Item<'_> {}
+impl Item<'_> {
+    pub fn shown_by(&self, show: Show) -> bool {
+        match show {
+            Show::All => true,
+            Show::Agents => matches!(self.owner, Owner::Agent(_)),
+            Show::Leftovers => matches!(self.owner, Owner::Left(_)),
+            Show::Ports => !self.ports.is_empty(),
+        }
+    }
+}
 
 pub fn items<'a>(world: &World<'a>, me: u32) -> Vec<Item<'a>> {
     let mut sessions: HashMap<ProcKey, &Session> = HashMap::new();
@@ -260,7 +278,7 @@ impl Rank {
     }
 }
 
-pub fn sorted<'t, 'a>(entries: Vec<Entry<'t, 'a>>, sort: Sort) -> Vec<Entry<'t, 'a>> {
+fn sorted<'t, 'a>(entries: Vec<Entry<'t, 'a>>, sort: Sort) -> Vec<Entry<'t, 'a>> {
     let mut ranked: Vec<(Rank, Entry)> = entries
         .into_iter()
         .map(|entry| (entry.rank(sort.by), entry))
@@ -292,8 +310,25 @@ pub fn group<'t, 'a>(items: &'t [Item<'a>]) -> Vec<Entry<'t, 'a>> {
 }
 
 pub struct Query<'q> {
+    pub show: Show,
     pub sort: Sort,
     pub open: &'q BTreeSet<RowId>,
+}
+
+impl Query<'_> {
+    pub fn pick<'t, 'a>(&self, groups: Vec<Entry<'t, 'a>>) -> Vec<Entry<'t, 'a>> {
+        let fits = |item: &Item| item.shown_by(self.show);
+        let mut kept = Vec::new();
+        for entry in groups {
+            let fitting: Vec<&Item> = entry.items.iter().copied().filter(|i| fits(i)).collect();
+            if fitting.len() == entry.items.len() {
+                kept.push(entry);
+            } else {
+                kept.extend(fitting.into_iter().map(Entry::one));
+            }
+        }
+        sorted(kept, self.sort)
+    }
 }
 
 pub struct Line<'t, 'a> {
