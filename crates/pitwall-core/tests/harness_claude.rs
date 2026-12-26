@@ -3,7 +3,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
-use pitwall_core::collector::{Ctx, Partial, Tail, TranscriptState};
+use pitwall_core::collector::{Ctx, Partial, Tail, TranscriptClaim, TranscriptState};
 use pitwall_core::harness::Homes;
 use pitwall_core::harness::claude::{ClaudeReader, ReadLimits};
 use pitwall_core::snapshot::Harness;
@@ -32,6 +32,7 @@ struct Account {
     dir: PathBuf,
     reader: ClaudeReader,
     rows: Vec<TranscriptState>,
+    claims: Vec<TranscriptClaim>,
     _tmp: tempfile::TempDir,
 }
 
@@ -40,11 +41,13 @@ impl Account {
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path().join("claude-test");
         fs::create_dir_all(dir.join("projects/-work-app")).unwrap();
+        fs::create_dir_all(dir.join("sessions")).unwrap();
         Self {
             _tmp: tmp,
             dir,
             reader: reader(),
             rows: Vec::new(),
+            claims: Vec::new(),
         }
     }
 
@@ -56,6 +59,14 @@ impl Account {
         let path = self.path(id);
         fs::write(&path, lines.join("\n") + "\n").unwrap();
         path
+    }
+
+    fn claim(&self, pid: u32, id: &str) {
+        fs::write(
+            self.dir.join(format!("sessions/{pid}.json")),
+            format!(r#"{{"pid":{pid},"sessionId":"{id}","status":"idle"}}"#),
+        )
+        .unwrap();
     }
 
     fn sample(&mut self) {
@@ -78,14 +89,23 @@ impl Account {
         let mut out = Vec::new();
         self.reader.sample(&ctx, &mut out).unwrap();
         for partial in out {
-            if let Partial::Transcripts { rows, .. } = partial {
-                self.rows = rows;
+            match partial {
+                Partial::Transcripts { rows, .. } => self.rows = rows,
+                Partial::TranscriptClaims(claims) => self.claims = claims,
+                _ => {}
             }
         }
     }
 
     fn row(&self, id: &str) -> &TranscriptState {
         self.rows.iter().find(|row| row.session_id == id).unwrap()
+    }
+
+    fn claimed(&self) -> Vec<(u32, &str)> {
+        self.claims
+            .iter()
+            .map(|claim| (claim.pid.0, claim.session_id.as_str()))
+            .collect()
     }
 
     fn sample_until_read(&mut self, id: &str) {
@@ -198,6 +218,47 @@ fn a_file_replaced_or_truncated_during_the_read_restarts_the_totals() {
         assert_eq!(row.tokens.input, 3, "in place: {in_place}");
         assert_eq!(row.tail, Tail::TurnEnded);
     }
+}
+
+#[test]
+fn only_a_running_process_keeps_an_old_transcript() {
+    let mut account = Account::new();
+    let lines = [PROMPT.to_owned(), message("a", "end_turn", 1, "")];
+    set_age(&account.write("mine", &lines), 72);
+    set_age(&account.write("ended", &lines), 72);
+    set_age(&account.write("resumed", &lines), 72);
+    account.claim(std::process::id(), "mine");
+
+    account.sample();
+    assert_eq!(account.rows.len(), 1);
+    assert_eq!(account.row("mine").tail, Tail::TurnEnded);
+
+    account.claim(std::process::id(), "resumed");
+    account.sample();
+    assert_eq!(account.claimed(), [(std::process::id(), "resumed")]);
+    assert_eq!(account.rows.len(), 1);
+    assert_eq!(account.row("resumed").tail, Tail::TurnEnded);
+}
+
+#[test]
+fn records_of_dead_processes_and_other_files_claim_nothing() {
+    let mut account = Account::new();
+    let mut child = std::process::Command::new("true").spawn().unwrap();
+    child.wait().unwrap();
+    account.claim(child.id(), "gone");
+    let own = std::process::id();
+    let sessions = account.dir.join("sessions");
+    fs::write(sessions.join("notes.json"), r#"{"pid":1,"sessionId":"x"}"#).unwrap();
+    fs::write(sessions.join(format!("{own}.key")), "secret").unwrap();
+
+    account.sample();
+    assert!(account.claimed().is_empty());
+
+    account.claim(own, "mine");
+    account.sample();
+    fs::write(sessions.join(format!("{own}.json")), "{\"pid\"").unwrap();
+    account.sample();
+    assert_eq!(account.claimed(), [(own, "mine")]);
 }
 
 #[test]
