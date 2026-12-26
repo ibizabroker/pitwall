@@ -5,13 +5,14 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
 use crate::collector::{
-    AgentProc, Listener, ProcessSample, Tail, TranscriptClaim, TranscriptState,
+    AgentProc, Listener, ModelUse, ProcessSample, Tail, TranscriptClaim, TranscriptState,
 };
+use crate::prices::{Prices, Prompt};
 use crate::snapshot::{
-    AccountId, Activity, Harness, Port, ProcKey, Process, Repo, Session, SessionState, Transcript,
-    WaitReason,
+    AccountId, Activity, Cost, CostBasis, Harness, Port, ProcKey, Process, Repo, Session,
+    SessionState, Today, TokenTotals, Transcript, WaitReason,
 };
-use crate::units::{Pid, UnixMillis};
+use crate::units::{Pid, UnixMillis, Usd};
 
 const START_SLACK_MS: u64 = 2_000;
 const IDLE_CORES: f32 = 0.2;
@@ -23,6 +24,7 @@ pub fn build_sessions(
     transcripts: &[TranscriptState],
     claims: &[TranscriptClaim],
     prev: &[Session],
+    prices: &Prices,
     wall: UnixMillis,
 ) -> Vec<Session> {
     if procs.rows.is_empty() {
@@ -69,7 +71,7 @@ pub fn build_sessions(
         let idle = tree.cpu(&descendants) + tree.cpu(&[agent.key]) < IDLE_CORES;
         let tail = matched.map(|state| current_tail(state, earliest(&tree, agent)));
         let activity = guess_activity(tail, idle, was, wall);
-        sessions.push(live_session(agent, descendants, matched, activity));
+        sessions.push(live_session(agent, descendants, matched, activity, prices));
     }
     for before in prev.iter().filter(|before| !tree.contains(before.agent)) {
         let orphans = tree.claim_survivors(&before.descendants, &agent_keys, &mut claimed);
@@ -81,9 +83,13 @@ pub fn build_sessions(
             .transcript
             .as_ref()
             .and_then(|known| transcripts.iter().find(|state| state.path == known.path));
-        if let Some(state) = latest {
-            session.transcript = Some(transcript(state));
-            session.reading_transcript = state.reading;
+        match (latest, &mut session.transcript) {
+            (Some(state), _) => {
+                session.transcript = Some(transcript(state, prices));
+                session.reading_transcript = state.reading;
+            }
+            (None, Some(known)) => known.today = None,
+            (None, None) => {}
         }
         sessions.push(session);
     }
@@ -99,6 +105,7 @@ fn live_session(
     mut descendants: Vec<ProcKey>,
     matched: Option<&TranscriptState>,
     activity: Activity,
+    prices: &Prices,
 ) -> Session {
     descendants.sort();
     let account = match &agent.config_dir {
@@ -114,7 +121,7 @@ fn live_session(
         account,
         cwd: agent.cwd.clone(),
         repo: find_repo(&agent.cwd),
-        transcript: matched.map(transcript),
+        transcript: matched.map(|state| transcript(state, prices)),
         reading_transcript: matched.is_some_and(|state| state.reading),
         state: SessionState::Live { activity },
         descendants,
@@ -297,17 +304,126 @@ fn newest<'t>(states: &[&'t TranscriptState]) -> Option<&'t TranscriptState> {
     }
 }
 
-fn transcript(state: &TranscriptState) -> Transcript {
+fn transcript(state: &TranscriptState, prices: &Prices) -> Transcript {
+    let model = state.model.as_deref();
+    let mut whole = priced(
+        state.reported_cost,
+        model,
+        state.tokens,
+        &state.tokens_by_model,
+        prices,
+    );
+    let own = state.own_cost.as_ref();
+    let price = |split: &[ModelUse]| priced(None, None, TokenTotals::default(), split, prices);
+    let after = own.map(|own| price(&own.since)).unwrap_or_default();
+    if let Some(own) = own {
+        let usd = own.usd.0.saturating_add(after.micros());
+        if usd > whole.micros() {
+            whole = Priced::own(usd, after.unpriced.clone());
+        }
+    }
+    let ceiling = whole.micros();
     Transcript {
         session_id: state.session_id.clone(),
         path: state.path.clone(),
         last_write: state.last_write,
         tokens: state.tokens,
         model: state.model.clone(),
-        cost: None,
-        unpriced: Vec::new(),
-        today: None,
+        cost: whole.cost,
+        unpriced: whole.unpriced,
+        today: state.today.as_ref().map(|day| {
+            let mut part = priced(
+                day.reported_cost,
+                model,
+                day.tokens,
+                &day.tokens_by_model,
+                prices,
+            );
+            if let Some(own) = own.and_then(|own| own.today.as_ref()) {
+                let grown = own.grown.0.saturating_add(after.micros());
+                let hidden = grown.saturating_sub(price(&own.shown).micros());
+                let usd = part.micros().saturating_add(hidden).min(ceiling);
+                if usd > part.micros() {
+                    part = Priced::own(usd, part.unpriced);
+                }
+            }
+            Today {
+                since: day.since,
+                tokens: day.tokens,
+                cost: part.cost,
+                unpriced: part.unpriced,
+            }
+        }),
     }
+}
+
+#[derive(Default)]
+struct Priced {
+    cost: Option<Cost>,
+    unpriced: Vec<String>,
+}
+
+impl Priced {
+    fn micros(&self) -> u64 {
+        self.cost.as_ref().map_or(0, |cost| cost.usd.0)
+    }
+
+    fn own(usd: u64, unpriced: Vec<String>) -> Self {
+        let cost = Some(Cost {
+            usd: Usd(usd),
+            basis: CostBasis::ReportedThenPriced,
+        });
+        Self { cost, unpriced }
+    }
+}
+
+fn priced(
+    reported: Option<Usd>,
+    model: Option<&str>,
+    tokens: TokenTotals,
+    by_model: &[ModelUse],
+    prices: &Prices,
+) -> Priced {
+    if let Some(usd) = reported {
+        return Priced {
+            cost: Some(Cost {
+                usd,
+                basis: CostBasis::Reported,
+            }),
+            ..Priced::default()
+        };
+    }
+    let whole = model.map(|model| ModelUse {
+        model: model.to_owned(),
+        prompt: Prompt::Short,
+        tokens,
+    });
+    let split = by_model
+        .iter()
+        .chain(whole.as_ref().filter(|_| by_model.is_empty()));
+    let mut found = Priced::default();
+    if model.is_some() && by_model.is_empty() && tokens == TokenTotals::default() {
+        found.cost = Some(Cost {
+            usd: Usd(0),
+            basis: CostBasis::PriceTable,
+        });
+        return found;
+    }
+    for used in split {
+        match prices.cost(&used.model, used.prompt, &used.tokens) {
+            Some(Usd(usd)) => {
+                let cost = found.cost.get_or_insert(Cost {
+                    usd: Usd(0),
+                    basis: CostBasis::PriceTable,
+                });
+                cost.usd = Usd(cost.usd.0.saturating_add(usd));
+            }
+            None if used.tokens == TokenTotals::default() => {}
+            None if found.unpriced.contains(&used.model) => {}
+            None => found.unpriced.push(used.model.clone()),
+        }
+    }
+    found
 }
 
 fn ports_of(session: &Session, listeners: &[Listener]) -> Vec<Port> {

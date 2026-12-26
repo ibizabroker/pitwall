@@ -3,14 +3,16 @@ use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 
 use pitwall_core::collector::{
-    AgentProc, Listener, ProcessSample, Tail, TranscriptClaim, TranscriptState,
+    AgentProc, DayUsage, Listener, ModelUse, OwnCost, OwnToday, ProcessSample, Tail,
+    TranscriptClaim, TranscriptState,
 };
 use pitwall_core::join::build_sessions;
+use pitwall_core::prices::{Prices, Prompt};
 use pitwall_core::snapshot::{
-    AccountId, Activity, BindScope, Harness, ProcKey, Process, Repo, Session, SessionState,
-    TokenTotals, WaitReason,
+    AccountId, Activity, BindScope, Cost, CostBasis, Harness, ProcKey, Process, Repo, Session,
+    SessionState, Today, TokenTotals, WaitReason,
 };
-use pitwall_core::units::{Bytes, Cores, Pid, UnixMillis};
+use pitwall_core::units::{Bytes, Cores, Pid, UnixMillis, Usd};
 
 const NOW: u64 = 1_800_000_000_000;
 
@@ -92,6 +94,7 @@ impl Join<'_> {
             self.transcripts,
             self.claims,
             self.prev,
+            &Prices::bundled(),
             UnixMillis(self.wall),
         )
     }
@@ -555,6 +558,7 @@ fn a_session_gets_the_transcript_of_its_harness_and_cwd_written_since_it_started
     let mut mine = transcript("mine", "/work/a", Some(started(100) + 5_000), NOW - 1_000);
     mine.model = Some("model-x".into());
     mine.reading = true;
+    mine.reported_cost = Some(Usd(1_500_000));
     let transcripts = [
         transcript("elsewhere", "/work/b", None, NOW),
         transcript("stale", "/work/a", None, started(100) - 60_000),
@@ -571,6 +575,13 @@ fn a_session_gets_the_transcript_of_its_harness_and_cwd_written_since_it_started
     assert_eq!(found.session_id, "mine");
     assert_eq!(found.model.as_deref(), Some("model-x"));
     assert!(sessions[0].reading_transcript, "its totals are not final");
+    assert_eq!(
+        found.cost,
+        Some(Cost {
+            usd: Usd(1_500_000),
+            basis: CostBasis::Reported
+        })
+    );
     assert_eq!(sessions[0].account, Some(transcripts[0].account.clone()));
 }
 
@@ -775,6 +786,73 @@ fn without_a_transcript_signal_the_activity_is_unknown() {
     assert_eq!(activity(&sessions), Activity::Unknown);
 }
 
+#[test]
+fn each_model_of_a_session_is_priced_at_its_own_rate() {
+    let procs = sample(
+        vec![row(1, 0), row(100, 1)],
+        vec![agent(100, Harness::ClaudeCode, "/work/a")],
+    );
+    let million = |model: &str| {
+        let tokens = TokenTotals {
+            input: 1_000_000,
+            ..TokenTotals::default()
+        };
+        ModelUse {
+            model: model.to_owned(),
+            prompt: Prompt::Short,
+            tokens,
+        }
+    };
+    let priced = |split: Vec<ModelUse>| {
+        let mut state = transcript("mine", "/work/a", None, NOW);
+        state.model = Some("claude-opus-5-5".into());
+        state.tokens.input = split.iter().map(|used| used.tokens.input).sum();
+        state.tokens_by_model = split;
+        let transcripts = [state];
+        let sessions = Join {
+            transcripts: &transcripts,
+            ..Join::default()
+        }
+        .run(&procs);
+        let found = sessions[0].transcript.clone().unwrap();
+        let listed = |cost: Cost| {
+            assert_eq!(cost.basis, CostBasis::PriceTable);
+            cost.usd.0
+        };
+        (found.cost.map(listed), found.unpriced)
+    };
+    let (haiku, opus) = (million("claude-haiku-5-5"), million("claude-opus-5-5"));
+    let (new, newer) = (million("new-model"), million("newer-model"));
+    let unused = ModelUse {
+        tokens: TokenTotals::default(),
+        ..million("unused-model")
+    };
+    let long = ModelUse {
+        prompt: Prompt::Over100K,
+        ..haiku.clone()
+    };
+
+    assert_eq!(
+        priced(vec![haiku.clone(), opus.clone()]),
+        (Some(4_100_000), vec![])
+    );
+    assert_eq!(priced(vec![haiku, long]), (Some(600_000), vec![]));
+    assert_eq!(
+        priced(vec![opus, unused, new.clone(), newer.clone()]),
+        (
+            Some(4_000_000),
+            vec!["new-model".into(), "newer-model".into()]
+        ),
+        "the known part is not hidden, and the rest is named"
+    );
+    assert_eq!(priced(vec![new]), (None, vec!["new-model".into()]));
+    assert_eq!(
+        priced(Vec::new()),
+        (Some(0), vec![]),
+        "no split falls back to the one model"
+    );
+}
+
 fn claim(pid: u32, id: &str) -> TranscriptClaim {
     TranscriptClaim {
         account: AccountId {
@@ -897,4 +975,154 @@ fn a_turn_cut_off_before_its_session_was_resumed_is_not_still_running() {
             activity: Activity::Working { .. }
         }
     ));
+}
+
+#[test]
+fn a_harness_own_total_is_used_where_it_is_the_higher_one() {
+    let procs = sample(
+        vec![row(1, 0), row(100, 1)],
+        vec![agent(100, Harness::ClaudeCode, "/work/a")],
+    );
+    let haiku = |millions: u64| ModelUse {
+        model: "claude-haiku-5-5".into(),
+        prompt: Prompt::Short,
+        tokens: TokenTotals {
+            input: millions * 1_000_000,
+            ..TokenTotals::default()
+        },
+    };
+    let costs = |usd: u64, today: Option<(u64, u64)>, model: &str, since: &[ModelUse]| {
+        let used = |millions| {
+            vec![ModelUse {
+                model: model.into(),
+                ..haiku(millions)
+            }]
+        };
+        let mut state = transcript("mine", "/work/a", None, NOW);
+        state.tokens = haiku(5).tokens;
+        state.tokens_by_model = used(5);
+        state.today = Some(DayUsage {
+            since: UnixMillis(NOW - 1),
+            tokens: haiku(2).tokens,
+            tokens_by_model: used(2),
+            reported_cost: None,
+        });
+        state.own_cost = Some(OwnCost {
+            usd: Usd(usd),
+            since: since.to_vec(),
+            today: today.map(|(grown, shown)| OwnToday {
+                grown: Usd(grown),
+                shown: used(shown),
+            }),
+        });
+        let transcripts = [state];
+        let sessions = Join {
+            transcripts: &transcripts,
+            ..Join::default()
+        }
+        .run(&procs);
+        let found = sessions[0].transcript.clone().unwrap();
+        let today = found
+            .today
+            .unwrap()
+            .cost
+            .map(|cost| (cost.usd.0, cost.basis));
+        let whole = found.cost.map(|cost| (cost.usd.0, cost.basis)).unwrap();
+        assert!(today.is_none_or(|today| today.0 <= whole.0));
+        (whole, today)
+    };
+    let own = |usd| (usd, CostBasis::ReportedThenPriced);
+    let ours = |usd| (usd, CostBasis::PriceTable);
+    let listed = "claude-haiku-5-5";
+    let known = |usd, today| costs(usd, today, listed, &[haiku(1)]);
+    assert_eq!(known(600_000, None), (own(700_000), Some(ours(200_000))));
+    let hidden = Some((150_000, 1));
+    assert_eq!(known(600_000, hidden), (own(700_000), Some(own(350_000))));
+    let none_hidden = Some((0, 2));
+    assert_eq!(
+        known(600_000, none_hidden),
+        (own(700_000), Some(ours(200_000)))
+    );
+    let too_much = Some((900_000, 0));
+    assert_eq!(
+        known(300_000, too_much),
+        (ours(500_000), Some(own(500_000)))
+    );
+
+    let unlisted = costs(600_000, Some((0, 0)), "no-such-model", &[]);
+    assert_eq!(unlisted, (own(600_000), None), "no made-up $0 for today");
+}
+
+#[test]
+fn a_day_without_any_use_costs_nothing_even_on_a_model_without_a_price() {
+    let procs = sample(
+        vec![row(1, 0), row(100, 1)],
+        vec![agent(100, Harness::ClaudeCode, "/work/a")],
+    );
+    let mut state = transcript("mine", "/work/a", None, NOW);
+    state.model = Some("no-such-model".into());
+    state.tokens.input = 5;
+    state.today = Some(DayUsage {
+        since: UnixMillis(NOW - 1),
+        tokens: TokenTotals::default(),
+        tokens_by_model: Vec::new(),
+        reported_cost: None,
+    });
+    let transcripts = [state];
+    let sessions = Join {
+        transcripts: &transcripts,
+        ..Join::default()
+    }
+    .run(&procs);
+
+    let found = sessions[0].transcript.as_ref().unwrap();
+    assert_eq!((&found.cost, found.unpriced.len()), (&None, 1));
+    let today = found.today.as_ref().unwrap();
+    assert_eq!(today.cost.as_ref().unwrap().usd, Usd(0));
+}
+
+#[test]
+fn todays_part_is_priced_like_the_whole_and_leaves_out_other_days() {
+    let procs = sample(
+        vec![row(1, 0), row(100, 1)],
+        vec![agent(100, Harness::ClaudeCode, "/work/a")],
+    );
+    let million = TokenTotals {
+        input: 1_000_000,
+        ..TokenTotals::default()
+    };
+    let used = |model: &str| ModelUse {
+        model: model.to_owned(),
+        prompt: Prompt::Short,
+        tokens: million,
+    };
+    let haiku = used("claude-haiku-5-5");
+    let mut state = transcript("mine", "/work/a", None, NOW);
+    state.model = Some("claude-opus-5-5".into());
+    state.tokens_by_model = vec![haiku.clone(), used("no-such-model")];
+    state.today = Some(DayUsage {
+        since: UnixMillis(NOW - 1),
+        tokens: million,
+        tokens_by_model: vec![haiku],
+        reported_cost: None,
+    });
+    let transcripts = [state];
+    let sessions = Join {
+        transcripts: &transcripts,
+        ..Join::default()
+    }
+    .run(&procs);
+
+    let found = sessions[0].transcript.as_ref().unwrap();
+    assert_eq!(found.unpriced, ["no-such-model"], "used yesterday");
+    let expected = Today {
+        since: UnixMillis(NOW - 1),
+        tokens: million,
+        cost: Some(Cost {
+            usd: Usd(100_000),
+            basis: CostBasis::PriceTable,
+        }),
+        unpriced: Vec::new(),
+    };
+    assert_eq!(found.today, Some(expected));
 }
