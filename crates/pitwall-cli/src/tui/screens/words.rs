@@ -1,7 +1,7 @@
 use pitwall_cli::clock::Clock;
 use pitwall_core::names::ProcessKind;
 use pitwall_core::snapshot::{
-    Account, AccountId, Activity, Cost, CostBasis, Harness, Mux, Session, SessionState,
+    Account, AccountId, Activity, Cost, CostBasis, EventKind, Harness, Mux, Session, SessionState,
     TerminalApp, TerminalRef, WaitReason, WindowKind,
 };
 use pitwall_core::units::{Bytes, UnixMillis, Usd};
@@ -211,6 +211,32 @@ impl LimitName {
         } else {
             one
         }
+    }
+}
+
+pub fn limit_news(usage: &[Account], event: &EventKind) -> Option<(LimitName, String)> {
+    let name = |account, window| limit_name(usage, account, window, None);
+    match event {
+        EventKind::UsageThreshold {
+            account,
+            window,
+            threshold,
+            ..
+        } => {
+            let name = name(account, *window);
+            let level = threshold.percent()?.get();
+            let says = if level >= 100.0 {
+                format!("{} used up", name.verb("was", "were"))
+            } else {
+                format!("passed {level:.0}% used")
+            };
+            Some((name, says))
+        }
+        EventKind::UsageRenewed { account, window } => Some((
+            name(account, *window),
+            "renewed, so the full limit is back".into(),
+        )),
+        _ => None,
     }
 }
 

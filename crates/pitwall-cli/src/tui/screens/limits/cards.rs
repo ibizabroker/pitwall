@@ -1,17 +1,18 @@
-use pitwall_cli::clock::Clock;
-use pitwall_core::snapshot::{Account, LiveCheckError, LiveCheckState, Os};
+use pitwall_cli::clock::{self, Clock};
+use pitwall_core::snapshot::{Account, EventKind, LiveCheckError, LiveCheckState, Os};
 use pitwall_core::units::UnixMillis;
 use ratatui::layout::Rect;
 
-use super::model::Limit;
+use super::model::{Key, Limit};
 use super::{GAP, Msg};
 use crate::tui::actions::Action;
-use crate::tui::screens::words::{self};
+use crate::tui::screens::words::{self, limit_news};
 use crate::tui::screens::{Overlay, World};
 use crate::tui::ui::{Kind, List, Surface, Tone, Ui, layout, text};
 
 const EVEN_PACE: &str = "The tick marks an even pace.";
 const SETTINGS: &str = "Open Settings";
+const MOST_NEWS: usize = 12;
 
 type Says = (String, Tone);
 
@@ -351,6 +352,91 @@ fn extra(world: &World, clock: Clock) -> Vec<(String, String)> {
         }
     }
     lines
+}
+
+pub struct News {
+    seq: u64,
+    at: UnixMillis,
+    title: String,
+    says: String,
+    key: Key,
+}
+
+pub fn news(limits: &[Limit], world: &World) -> Vec<News> {
+    let events = world.snapshot.events.iter().rev();
+    let news = events.filter_map(|event| {
+        let (name, says) = limit_news(&world.snapshot.usage, &event.kind)?;
+        let (EventKind::UsageThreshold {
+            account, window, ..
+        }
+        | EventKind::UsageRenewed { account, window }) = &event.kind
+        else {
+            return None;
+        };
+        let key = (account.clone(), *window);
+        limits.iter().find(|limit| limit.key == key)?;
+        Some(News {
+            seq: event.seq,
+            at: event.at,
+            title: name.title(),
+            says,
+            key,
+        })
+    });
+    news.take(MOST_NEWS).collect()
+}
+
+pub fn news_rows(news: &[News], most: u16) -> u16 {
+    match u16::try_from(news.len()).unwrap_or(u16::MAX) {
+        0 => 0,
+        lines => GAP + 4 + lines.min(most.saturating_sub(5).max(3)),
+    }
+}
+
+pub fn draw_news(ui: &mut Ui, area: Rect, news: &[News], clock: Clock, now: UnixMillis) {
+    let area = layout::top(area, GAP).1;
+    if area.is_empty() {
+        return;
+    }
+    let inner = ui.card(area, Surface::Card);
+    let title = "What your limits did lately";
+    ui.text(layout::row(inner, 0), title, Tone::Ink.bold());
+    let rows = news
+        .iter()
+        .map(|n| Action::Limits(Msg::News(n.seq, n.key.clone())));
+    let list = List {
+        id: "limits-news",
+        row_height: 1,
+        rows: rows.collect(),
+        selected: None,
+    };
+    let area = layout::top(inner, 2).1;
+    let area = Rect {
+        x: area.x - 1,
+        width: area.width + 2,
+        ..area
+    };
+    for (index, row) in ui.list(area, list) {
+        let News {
+            at, title, says, ..
+        } = &news[index];
+        let (time, rest) = layout::left(row, 14);
+        ui.text(layout::right(time, 1).0, &when(clock, *at, now), Tone::Mute);
+        let says = format!(" {says}");
+        ui.spans(
+            rest,
+            &[(title, Tone::Ink.bold()), (&says, Tone::Ink.into())],
+        );
+    }
+}
+
+fn when(clock: Clock, at: UnixMillis, now: UnixMillis) -> String {
+    let (day, time) = (clock.local(at).day, clock.stamp(at));
+    if day == clock.local(now).day {
+        time
+    } else {
+        format!("{} {time}", &clock::weekday(day)[..3])
+    }
 }
 
 pub fn nothing_yet(ui: &mut Ui, area: Rect, world: &World) {

@@ -23,6 +23,7 @@ pub struct State {
 pub enum Msg {
     Shown,
     Show(Key),
+    News(u64, Key),
 }
 
 pub fn demand(_state: &State) -> Demand {
@@ -35,14 +36,14 @@ pub fn demand(_state: &State) -> Demand {
 pub fn update(state: &mut State, msg: Msg, _world: &World) -> Option<Action> {
     state.picked = match msg {
         Msg::Shown => None,
-        Msg::Show(key) => Some(key),
+        Msg::Show(key) | Msg::News(_, key) => Some(key),
     };
     None
 }
 
 pub fn draw(ui: &mut Ui, area: Rect, state: &State, world: &World) {
     let limits = model::limits(world.snapshot);
-    let clock = state.clock;
+    let (now, clock) = (world.now(), state.clock);
     let trouble = model::soonest_trouble(&limits);
     let (title, notes) = model::headline(&limits, trouble, clock, world);
     let tone = match trouble {
@@ -60,6 +61,7 @@ pub fn draw(ui: &mut Ui, area: Rect, state: &State, world: &World) {
     };
     let others = limits.iter().filter(|limit| limit.key != shown.key);
     let side = Side::new(others.collect(), world, clock);
+    let news = cards::news(&limits, world);
 
     let head = body.y - area.y;
     let most = ui.buf.area.height.saturating_sub(body.y);
@@ -72,12 +74,17 @@ pub fn draw(ui: &mut Ui, area: Rect, state: &State, world: &World) {
         let side_width = each * count + 2 * (count - 1);
         let main_width = body.width - side_width - 2;
         let plan = side.plan(side_width, count, most);
+        let news_rows = cards::news_rows(&news, body.height / 4);
         let big = big::rows(shown, main_width, clock, world);
-        let rows = plan.rows.max(big);
+        let fits = big + news_rows <= most;
+        let news_rows = if fits { news_rows } else { 0 };
+        let rows = plan.rows.max(big + news_rows);
         let area = ui.at_least(area, head + rows);
         let body = layout::top(area, head).1;
         let (main, rest) = layout::left(body, main_width);
-        big::draw(ui, layout::top(main, big).0, shown, clock, world);
+        let (at, below) = layout::top(main, big);
+        big::draw(ui, at, shown, clock, world);
+        cards::draw_news(ui, layout::top(below, news_rows).0, &news, clock, now);
         side.draw(ui, layout::left(rest, 2).1, &plan);
         return;
     }
@@ -85,10 +92,15 @@ pub fn draw(ui: &mut Ui, area: Rect, state: &State, world: &World) {
     let count = if ui.size.cols == Cols::Medium { 2 } else { 1 };
     let room = most.saturating_sub(big + GAP);
     let plan = side.plan(body.width, count, room);
-    let area = ui.at_least(area, head + big + GAP + plan.rows);
+    let room = room.saturating_sub(plan.rows);
+    let news_rows = Some(cards::news_rows(&news, 6)).filter(|rows| *rows <= room);
+    let news_rows = news_rows.unwrap_or(0);
+    let area = ui.at_least(area, head + big + GAP + plan.rows + news_rows);
     let (at, below) = layout::top(layout::top(area, head).1, big);
     big::draw(ui, at, shown, clock, world);
-    side.draw(ui, layout::top(below, GAP).1, &plan);
+    let (at, below) = layout::top(layout::top(below, GAP).1, plan.rows);
+    side.draw(ui, at, &plan);
+    cards::draw_news(ui, layout::top(below, news_rows).0, &news, clock, now);
 }
 
 #[cfg(test)]
