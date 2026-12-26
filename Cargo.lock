@@ -1140,6 +1140,7 @@ name = "pitwall-cli"
 version = "0.0.0"
 dependencies = [
  "ab_glyph",
+ "base64",
  "clap",
  "crossterm",
  "libc",

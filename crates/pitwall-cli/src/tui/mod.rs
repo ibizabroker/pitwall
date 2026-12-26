@@ -84,6 +84,7 @@ enum Msg {
 
 fn restore_terminal() {
     let mut out = io::stdout();
+    graphics::clear();
     let _ = execute!(
         out,
         EndSynchronizedUpdate,
