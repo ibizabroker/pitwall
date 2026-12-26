@@ -1,6 +1,8 @@
 mod daemon_cmd;
 mod json;
 mod line;
+#[cfg(target_os = "macos")]
+mod memory_restart;
 
 use std::process::ExitCode;
 
@@ -30,6 +32,17 @@ enum Command {
     Daemon(daemon_cmd::DaemonArgs),
 }
 
+impl Cli {
+    #[cfg(target_os = "macos")]
+    fn stays(&self) -> bool {
+        match &self.command {
+            Some(Command::Daemon(args)) => !args.restart,
+            Some(Command::Line(_)) => false,
+            None => !self.json.json,
+        }
+    }
+}
+
 fn run(cli: Cli) -> Result {
     let config = config::load(&cli.config)?;
     match cli.command {
@@ -42,6 +55,10 @@ fn run(cli: Cli) -> Result {
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
+    #[cfg(target_os = "macos")]
+    if cli.stays() {
+        memory_restart::restart_with_spare_memory();
+    }
     match run(cli) {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
