@@ -69,6 +69,17 @@ impl Trend<'_> {
     }
 }
 
+pub fn round_ceiling(series: &Series) -> f32 {
+    let top = series.values().fold(1.0, f32::max);
+    let size = 10f32.powf(top.log10().floor());
+    let steps = [1.0, 2.0, 5.0, 10.0];
+    steps
+        .into_iter()
+        .map(|step| step * size)
+        .find(|round| *round >= top)
+        .unwrap_or(top)
+}
+
 pub fn rate(bytes: u64) -> String {
     match bytes / 1024 {
         kb @ 0..1024 => format!("{kb} KB/s"),

@@ -1,19 +1,21 @@
 use std::borrow::Cow;
 
-use pitwall_core::snapshot::{Fans, Gpu, Os, Snapshot};
+use pitwall_core::snapshot::{Battery, BatteryState, Fans, Gpu, Os, Power, PowerQuality, Snapshot};
 use pitwall_core::units::Percent;
 use ratatui::layout::Rect;
 
 use super::super::{World, words};
 use super::panel::Need;
-use super::trend::{Trend, rate};
+use super::trend::{Trend, rate, round_ceiling};
 use super::verdict::{Subject, processor_is_hot};
 use super::{HOT_CELSIUS, noun};
+use crate::tui::history::watts_drawn;
 use crate::tui::ui::{Pen, Slim, Surface, Tone, Ui, layout};
 
 const WARM: f32 = 70.0;
 const COOLEST_CELSIUS: f32 = 30.0;
 const HEAT_TOP: f32 = 110.0;
+const HELD_ON_PURPOSE_FROM: f32 = 70.0;
 const MOST_GPUS: usize = 3;
 const CHART_MIN: u16 = 5;
 const CHART_MAX: u16 = 18;
@@ -174,6 +176,84 @@ fn several_graphics(gpus: &[Gpu]) -> Section<'static> {
     }
 }
 
+fn power<'a>(world: &'a World, power: &Power) -> Option<Section<'a>> {
+    let parts = [
+        ("Processor", power.cpu),
+        ("Graphics", power.gpu),
+        ("Neural engine", power.ane),
+        ("Memory", power.ram),
+    ];
+    let total = watts_drawn(power)?;
+    if total <= 0.0 {
+        return None;
+    }
+    let about = match power.quality {
+        PowerQuality::Measured => "",
+        PowerQuality::Estimated | PowerQuality::Unknown => "about ",
+    };
+    let part = |(name, watts): (&'static str, Option<pitwall_core::units::Watts>)| {
+        let watts = watts.filter(|watts| watts.0 >= 0.05)?.0;
+        Some(Line::Part {
+            name: name.into(),
+            value: format!("{watts:.1} W"),
+            share: watts / total * 100.0,
+        })
+    };
+    Some(Section {
+        name: "Power".into(),
+        value: format!("{about}{total:.0} W"),
+        tone: Tone::Ink.bold(),
+        lines: parts.into_iter().filter_map(part).collect(),
+        trend: Some(Trend {
+            series: &world.history.power,
+            floor: 0.0,
+            ceiling: round_ceiling(&world.history.power),
+            tone: Tone::Mint,
+            unit: " W",
+        }),
+    })
+}
+
+pub fn battery_words(battery: &Battery) -> (&'static str, Option<String>) {
+    let time = |seconds: u32| {
+        let about = if seconds < 60 { "" } else { "about " };
+        format!("{about}{}", words::duration(u64::from(seconds) * 1000))
+    };
+    match battery.state {
+        BatteryState::Charging { full_in_s } => (
+            "Charging",
+            full_in_s.map(|s| format!("Full in {}.", time(s))),
+        ),
+        BatteryState::Discharging { empty_in_s } => (
+            "In use",
+            empty_in_s.map(|s| format!("Lasts {} more.", time(s))),
+        ),
+        BatteryState::Full => ("Full", None),
+        BatteryState::NotCharging if battery.charge.get() >= HELD_ON_PURPOSE_FROM => {
+            ("Plugged in", Some("Held below full to protect it.".into()))
+        }
+        BatteryState::NotCharging => ("Plugged in", Some("It is not charging now.".into())),
+        BatteryState::Unknown => ("", None),
+    }
+}
+
+fn battery(battery: &Battery) -> Section<'static> {
+    let (word, sentence) = battery_words(battery);
+    let mut lines: Vec<Line> = sentence.map(Line::Note).into_iter().collect();
+    if let Some(cycles) = battery.cycles {
+        lines.push(Line::Note(format!("Charged {cycles} times so far.")));
+    }
+    Section {
+        name: "Battery".into(),
+        value: format!("{:.0}% {word}", battery.charge.get())
+            .trim_end()
+            .into(),
+        tone: Tone::Ink.bold(),
+        lines,
+        trend: None,
+    }
+}
+
 fn short(name: &str, percent: f32) -> Section<'static> {
     Section {
         name: name.into(),
@@ -200,6 +280,10 @@ fn sections<'a>(world: &'a World, shown: &[Subject]) -> Vec<Section<'a>> {
         [] => {}
         [gpu] => all.push(graphics(world, gpu)),
         gpus => all.push(several_graphics(gpus)),
+    }
+    if left(Subject::Battery) {
+        all.extend(system.power.as_ref().and_then(|p| power(world, p)));
+        all.extend(system.battery.as_ref().map(battery));
     }
     if let Some(network) = &system.network {
         all.push(Section {
