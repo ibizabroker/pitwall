@@ -1,4 +1,4 @@
-use super::screens::{Overlay, View};
+use super::screens::{Overlay, View, machine};
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Action {
@@ -7,4 +7,5 @@ pub enum Action {
     Open(Overlay),
     Back,
     Quit,
+    Machine(machine::Msg),
 }

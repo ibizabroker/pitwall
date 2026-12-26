@@ -1,0 +1,175 @@
+use std::collections::HashMap;
+use std::hash::{BuildHasher, RandomState};
+
+use pitwall_core::names::{self, ProcessKind};
+use pitwall_core::snapshot::{Os, ProcKey, Process, Session, SessionState, Snapshot};
+use pitwall_core::units::Bytes;
+
+use super::super::{View, World, words};
+use crate::tui::actions::Action;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Resource {
+    Memory,
+}
+
+pub struct User {
+    pub name: String,
+    pub kind: String,
+    pub open: Action,
+    memory: Bytes,
+}
+
+impl User {
+    pub fn amount(&self, of: Resource) -> f64 {
+        match of {
+            Resource::Memory => self.memory.0 as f64,
+        }
+    }
+
+    pub fn text(&self, of: Resource) -> String {
+        match of {
+            Resource::Memory => words::memory(self.memory),
+        }
+    }
+
+    fn add(&mut self, process: &Process) {
+        self.memory.0 += process.mem.0;
+    }
+}
+
+pub fn is_ended(session: &Session) -> bool {
+    matches!(session.state, SessionState::Ended { .. })
+}
+
+fn session_kind(session: &Session, world: &World) -> String {
+    let agent = words::agent_name(session.harness);
+    let name = words::session_name(session);
+    let twin = |other: &Session| other.agent != session.agent && words::session_name(other) == name;
+    let branch = session.repo.as_ref().and_then(|repo| repo.branch.as_ref());
+    match branch.filter(|_| world.snapshot.sessions.iter().any(twin)) {
+        Some(branch) => format!("{agent}, {branch}"),
+        None => format!("{agent} session"),
+    }
+}
+
+#[derive(PartialEq, Eq, Hash)]
+enum Group {
+    Session(ProcKey),
+    App(String),
+}
+
+struct Named {
+    hash: u64,
+    name: String,
+    kind: &'static str,
+}
+
+#[derive(Default)]
+pub struct Names {
+    hasher: RandomState,
+    known: HashMap<ProcKey, Named>,
+}
+
+impl Names {
+    fn of(&mut self, process: &Process, os: Os) -> &Named {
+        let hash = self.hasher.hash_one((&process.exe, &process.args));
+        let known = self.known.entry(process.key);
+        let known = known.or_insert_with(|| named(process, os, hash));
+        if known.hash != hash {
+            *known = named(process, os, hash);
+        }
+        known
+    }
+
+    fn forget_ended(&mut self, snapshot: &Snapshot) {
+        if self.known.len() > snapshot.processes.rows.len() * 2 {
+            self.known
+                .retain(|key, _| snapshot.processes.get(*key).is_some());
+        }
+    }
+}
+
+fn named(process: &Process, os: Os, hash: u64) -> Named {
+    let app = names::app_name(process);
+    let label = names::describe(process);
+    Named {
+        hash,
+        kind: match app {
+            Some(_) => "app",
+            None => kind(label.kind(), os),
+        },
+        name: app.unwrap_or_else(|| label.into_title()).into_owned(),
+    }
+}
+
+pub fn users(world: &World, names: &mut Names) -> Vec<User> {
+    let snapshot = world.snapshot;
+    let mut owner = HashMap::new();
+    for session in snapshot.sessions.iter().filter(|s| !is_ended(s)) {
+        owner.insert(session.agent, session);
+        owner.extend(session.descendants.iter().map(|key| (*key, session)));
+    }
+    let mut found: HashMap<Group, User> = HashMap::new();
+    for process in &snapshot.processes.rows {
+        let new = |name, kind: &str, open| User {
+            name,
+            kind: kind.to_string(),
+            open,
+            memory: Bytes(0),
+        };
+        let session = owner.get(&process.key);
+        let user = if let Some(session) = session {
+            found
+                .entry(Group::Session(session.agent))
+                .or_insert_with(|| {
+                    new(
+                        words::session_name(session),
+                        &session_kind(session, world),
+                        Action::Go(View::Agents),
+                    )
+                })
+        } else {
+            let Named { name, kind, .. } = names.of(process, snapshot.host.os);
+            let user = found
+                .entry(Group::App(name.clone()))
+                .or_insert_with(|| new(name.clone(), kind, Action::Go(View::Processes)));
+            if *kind == "app" {
+                user.kind = (*kind).into();
+            }
+            user
+        };
+        user.add(process);
+    }
+    names.forget_ended(snapshot);
+    found.into_values().collect()
+}
+
+fn kind(kind: ProcessKind, os: Os) -> &'static str {
+    match kind {
+        ProcessKind::Agent => "agent",
+        ProcessKind::DevServer => "dev server",
+        ProcessKind::TestRunner => "tests",
+        ProcessKind::Build => "build",
+        ProcessKind::Mcp => "agent helper",
+        ProcessKind::Shell => "terminal",
+        ProcessKind::Editor | ProcessKind::Browser | ProcessKind::App => "app",
+        ProcessKind::System => match os {
+            Os::Macos => "part of macOS",
+            Os::Linux | Os::Unknown => "part of the system",
+        },
+        ProcessKind::Other => "program",
+    }
+}
+
+pub fn most(users: &[User], of: Resource) -> Vec<&User> {
+    let floor = match of {
+        Resource::Memory => 1.0,
+    };
+    let mut most: Vec<&User> = users.iter().filter(|u| u.amount(of) >= floor).collect();
+    most.sort_by(|a, b| {
+        let size = b.amount(of).total_cmp(&a.amount(of));
+        size.then_with(|| a.name.cmp(&b.name))
+    });
+    most
+}

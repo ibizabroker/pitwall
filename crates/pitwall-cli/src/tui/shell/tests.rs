@@ -120,6 +120,25 @@ fn no_text_from_an_argument_is_on_any_screen() {
 }
 
 #[test]
+fn it_opens_on_machine_and_keys_1_to_5_switch_tabs_and_what_the_daemon_collects() {
+    with_world(|world| {
+        let mut rig = Rig::new(132, 40);
+        assert!(rig.draw(world)[4].contains("Memory is getting tight"));
+        assert_eq!(rig.shell.demand().processes, ProcScope::All);
+        rig.keys("3", world);
+        assert_eq!(rig.shell.top(), Screen::Tab(View::Processes));
+        rig.keys("2", world);
+        let demand = rig.shell.demand();
+        assert_eq!(
+            (demand.processes, demand.usage_visible),
+            (ProcScope::SessionsOnly, false)
+        );
+        rig.keys("5", world);
+        assert_eq!(rig.shell.top(), Screen::Tab(View::Activity));
+    });
+}
+
+#[test]
 fn the_agents_tab_carries_the_number_waiting_on_every_screen() {
     with_world(|world| {
         let mut rig = Rig::new(132, 40);
@@ -397,4 +416,25 @@ fn losing_focus_asks_the_daemon_to_slow_down() {
     assert!(!rig.shell.demand().focused);
     rig.shell.on_event(Event::FocusGained, None);
     assert!(rig.shell.demand().focused);
+}
+
+#[test]
+fn a_short_terminal_scrolls_the_page_so_no_button_is_out_of_reach() {
+    with_world(|world| {
+        let mut rig = Rig::new(80, 16);
+        let top = rig.draw(world);
+        let body = (20, 8);
+        assert!(rig.mouse(MouseEventKind::ScrollDown, body, world).1);
+        assert_ne!(rig.draw(world), top);
+        for _ in 0..40 {
+            rig.key(KeyCode::Tab, world);
+            let focus = rig.shell.pointer.focus.clone().unwrap();
+            let target = rig.shell.hits.find(&focus).unwrap();
+            let hidden_row = target.rect.is_empty() && target.home.is_none();
+            assert!(
+                hidden_row || target.rect.height > 0,
+                "{focus:?} is off screen"
+            );
+        }
+    });
 }

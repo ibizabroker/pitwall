@@ -1,14 +1,16 @@
+pub mod machine;
 #[cfg(test)]
 pub mod testing;
 
 pub mod words;
 
 use pitwall_core::Snapshot;
-use pitwall_core::snapshot::{Os, ProcScope};
-use pitwall_core::units::{Cores, UnixMillis};
+use pitwall_core::snapshot::{Os, ProcKey, ProcScope, Session};
+use pitwall_core::units::{Bytes, Cores, UnixMillis};
 use ratatui::layout::Rect;
 
 use super::History;
+use super::actions::Action;
 use super::ui::{Tone, Ui, layout};
 use crate::config::Config;
 
@@ -83,6 +85,10 @@ impl World<'_> {
         }
     }
 
+    pub fn session(&self, agent: ProcKey) -> Option<&Session> {
+        self.snapshot.sessions.iter().find(|s| s.agent == agent)
+    }
+
     pub fn share(&self, cores: Cores) -> f32 {
         let all = f32::from(self.snapshot.host.logical_cores.max(1));
         (cores.0 / all * 100.0).clamp(0.0, 100.0)
@@ -94,9 +100,72 @@ impl World<'_> {
             share => format!("{}%", share.round()),
         }
     }
+
+    pub fn load(&self, session: &Session) -> (Cores, Bytes) {
+        load(self.snapshot, session)
+    }
 }
 
-pub fn not_ready(ui: &mut Ui, area: Rect) {
+pub fn load(snapshot: &Snapshot, session: &Session) -> (Cores, Bytes) {
+    let keys = std::iter::once(&session.agent).chain(&session.descendants);
+    keys.filter_map(|key| snapshot.processes.get(*key))
+        .fold((Cores(0.0), Bytes(0)), |(cpu, mem), process| {
+            (Cores(cpu.0 + process.cpu.0), Bytes(mem.0 + process.mem.0))
+        })
+}
+
+#[derive(Default)]
+pub struct Screens {
+    pub machine: machine::State,
+}
+
+impl Screens {
+    pub fn demand(&self, screen: Screen) -> Demand {
+        match screen {
+            Screen::Tab(View::Machine) => machine::demand(&self.machine),
+            Screen::Tab(View::Agents) => Demand::SESSIONS,
+            Screen::Tab(View::Processes) => Demand::SESSIONS,
+            Screen::Tab(View::Limits) => Demand::SESSIONS,
+            Screen::Tab(View::Activity) => Demand::SESSIONS,
+
+            Screen::Settings => Demand::SESSIONS,
+        }
+    }
+
+    pub fn draw(&self, screen: Screen, ui: &mut Ui, area: Rect, world: &World) {
+        match screen {
+            Screen::Tab(View::Machine) => machine::draw(ui, area, &self.machine, world),
+            Screen::Tab(View::Agents) => not_ready(ui, area),
+            Screen::Tab(View::Processes) => not_ready(ui, area),
+            Screen::Tab(View::Limits) => not_ready(ui, area),
+            Screen::Tab(View::Activity) => not_ready(ui, area),
+
+            Screen::Settings => not_ready(ui, area),
+        }
+    }
+
+    pub fn shown(screen: Screen) -> Action {
+        match screen {
+            Screen::Tab(View::Machine) => Action::Machine(machine::Msg::Shown),
+            Screen::Tab(View::Agents) => Action::Nothing,
+            Screen::Tab(View::Processes) => Action::Nothing,
+            Screen::Tab(View::Limits) => Action::Nothing,
+            Screen::Tab(View::Activity) => Action::Nothing,
+
+            Screen::Settings => Action::Nothing,
+        }
+    }
+
+    pub fn update(&mut self, action: Action, world: &World) -> Result<Option<Action>, Action> {
+        Ok(match action {
+            Action::Machine(msg) => machine::update(&mut self.machine, msg, world),
+
+            shell => return Err(shell),
+        })
+    }
+}
+
+fn not_ready(ui: &mut Ui, area: Rect) {
     ui.text(
         layout::row(area, 0),
         "This page is not ready yet.",

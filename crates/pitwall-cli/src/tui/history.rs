@@ -36,6 +36,14 @@ impl Series {
         }
     }
 
+    pub fn mean_of_last(&self, ms: u64) -> Option<f32> {
+        let newest = self.0.back()?.0.0;
+        let recent = self.0.iter().rev();
+        let recent = recent.take_while(|(at, _)| newest - at.0 <= ms);
+        let (sum, count) = recent.fold((0.0, 0.0), |(sum, count), (_, v)| (sum + v, count + 1.0));
+        Some(sum / count)
+    }
+
     pub fn points(&self, count: u16) -> Vec<Option<f32>> {
         let (Some((first, _)), true) = (self.0.front(), count > 1 && self.0.len() > 1) else {
             return self.values().last().into_iter().map(Some).collect();
@@ -149,6 +157,13 @@ mod tests {
         assert!(Series::default().points(10).is_empty());
         assert_eq!(series(&[(5, 42.0)]).points(10), [Some(42.0)]);
         assert_eq!(series(&[(5, 42.0), (6, 43.0)]).points(1), [Some(43.0)]);
+    }
+
+    #[test]
+    fn the_newest_mean_leaves_older_readings_out() {
+        let cpu = series(&[(0, 100.0), (20_000, 10.0), (25_000, 20.0)]);
+        assert_eq!(cpu.mean_of_last(10_000), Some(15.0));
+        assert_eq!(Series::default().mean_of_last(10_000), None);
     }
 
     #[test]
