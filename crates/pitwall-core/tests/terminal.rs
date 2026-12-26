@@ -215,11 +215,12 @@ fn an_unreachable_terminal_falls_back_to_text() {
         jump(&target, &ViewerEnv::default(), &Attempt::default()),
         JumpOutcome::TextOnly {
             location: "an unknown terminal (/dev/ttys007)".into(),
+            hint: None,
         }
     );
 }
 
-fn alone_with(test: &str, programs: &[(&str, &str)]) -> Option<PathBuf> {
+fn alone_with(test: &str, programs: &[(&str, &str)], display: Option<&str>) -> Option<PathBuf> {
     const MARK: &str = "PITWALL_TEST_STAND_INS";
     if let Some(dir) = std::env::var_os(MARK) {
         return Some(dir.into());
@@ -237,6 +238,7 @@ fn alone_with(test: &str, programs: &[(&str, &str)]) -> Option<PathBuf> {
         again.env_remove(name);
     }
     again.env_remove("HYPRLAND_INSTANCE_SIGNATURE");
+    again.envs(display.map(|display| ("DISPLAY", display)));
     assert!(again.status().unwrap().success());
     None
 }
@@ -251,17 +253,54 @@ fn go_to(app: TerminalApp) -> JumpOutcome {
 }
 
 #[test]
+fn kitty_without_a_socket_is_not_asked() {
+    let test = "kitty_without_a_socket_is_not_asked";
+    let kitten = r#"echo asked >> "${0%/*}/asked""#;
+    let programs = [("kitten", kitten), ("osascript", "echo found")];
+    let Some(dir) = alone_with(test, &programs, None) else {
+        return;
+    };
+    let kitty = |listen_on| TerminalApp::Kitty {
+        window: 3,
+        listen_on,
+    };
+    let (JumpOutcome::Focused { hint, .. } | JumpOutcome::TextOnly { hint, .. }) =
+        go_to(kitty(None));
+    assert!(hint.unwrap().contains("listen_on"));
+    assert!(!dir.join("asked").exists());
+    go_to(kitty(Some("unix:/tmp/none".into())));
+    assert!(dir.join("asked").exists(), "the stand-in does get called");
+}
+
+#[test]
+fn the_exact_window_in_front_leaves_nothing_to_say() {
+    let test = "the_exact_window_in_front_leaves_nothing_to_say";
+    if !cfg!(target_os = "linux") || alone_with(test, &[("wmctrl", "exit 0")], Some(":9")).is_none()
+    {
+        return;
+    }
+    let alacritty = TerminalApp::Alacritty {
+        window_id: Some(0x0420_0003),
+    };
+    let there = JumpOutcome::Focused {
+        level: JumpLevel::Window,
+        hint: None,
+    };
+    assert_eq!(go_to(alacritty), there);
+}
+
+#[test]
 fn a_rex_pane_in_another_rex_session_is_found() {
     let test = "a_rex_pane_in_another_rex_session_is_found";
     let rex = r#"case "$*" in *"-s there"*) ;; *) exit 1 ;; esac"#;
     let programs = [("rex", rex), ("osascript", "echo found")];
-    if alone_with(test, &programs).is_none() {
+    if alone_with(test, &programs, None).is_none() {
         return;
     }
     let outcome = go_to(TerminalApp::Rex {
         block: "there".into(),
     });
-    let JumpOutcome::Focused { level } = outcome else {
+    let JumpOutcome::Focused { level, .. } = outcome else {
         panic!("{outcome:?}");
     };
     assert_eq!(level, JumpLevel::Pane);
@@ -273,11 +312,44 @@ fn rex_is_told_to_show_the_session_that_holds_the_pane() {
     let rex = r#"case "$1" in session) echo '{"session_id":"session:0a1b"}' ;; esac"#;
     let shows = r#"case "$*" in *"show s"*"-- 0a1b") echo found ;; *) exit 1 ;; esac"#;
     let programs = [("rex", rex), ("osascript", shows)];
-    if !cfg!(target_os = "macos") || alone_with(test, &programs).is_none() {
+    if !cfg!(target_os = "macos") || alone_with(test, &programs, None).is_none() {
         return;
     }
     let there = JumpOutcome::Focused {
         level: JumpLevel::Pane,
+        hint: None,
     };
     assert_eq!(go_to(TerminalApp::Rex { block: "b".into() }), there);
+}
+
+#[test]
+fn rex_in_front_of_an_unknown_session_says_so() {
+    let test = "rex_in_front_of_an_unknown_session_says_so";
+    let programs = [("rex", "exit 0"), ("osascript", "echo found")];
+    if !cfg!(target_os = "macos") || alone_with(test, &programs, None).is_none() {
+        return;
+    }
+    let outcome = go_to(TerminalApp::Rex { block: "b".into() });
+    let JumpOutcome::Focused { hint, .. } = outcome else {
+        panic!("{outcome:?}");
+    };
+    assert!(hint.unwrap().contains("another session"));
+}
+
+#[test]
+fn a_refused_app_behind_its_chosen_pane_names_the_setting() {
+    let test = "a_refused_app_behind_its_chosen_pane_names_the_setting";
+    let programs = [("rex", "exit 0"), ("osascript", "exit 1")];
+    if !cfg!(target_os = "macos") || alone_with(test, &programs, None).is_none() {
+        return;
+    }
+    let JumpOutcome::Focused { level, hint } = go_to(TerminalApp::Rex { block: "b".into() }) else {
+        panic!("rex chose the pane");
+    };
+    assert_eq!(level, JumpLevel::Pane);
+    let hint = hint.unwrap();
+    assert!(
+        hint.contains("behind") && hint.contains("Automation"),
+        "{hint}"
+    );
 }

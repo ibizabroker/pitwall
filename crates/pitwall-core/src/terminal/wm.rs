@@ -98,6 +98,23 @@ fn window_class(app: &TerminalApp) -> Option<Class> {
     })
 }
 
+pub fn hint(
+    app: &TerminalApp,
+    display: Option<Display>,
+    has: impl Fn(&str) -> bool,
+) -> Option<String> {
+    window_class(app)?;
+    let tool = match display {
+        Some(Display::Sway) => "swaymsg",
+        Some(Display::Hyprland) => "hyprctl",
+        Some(Display::X11) => "wmctrl",
+        None => {
+            return Some("only X11 with `wmctrl`, sway and Hyprland can raise windows".into());
+        }
+    };
+    (!has(tool)).then(|| format!("install `{tool}` so pitwall can raise windows"))
+}
+
 pub fn raise(display: Display, app: &TerminalApp) -> Option<(Vec<Cmd>, JumpLevel)> {
     if let (
         Display::X11,
@@ -202,5 +219,22 @@ mod tests {
         let (cmds, _) = raise(Display::X11, &editor("code-insiders")).unwrap();
         assert_eq!(cmds[0].program, "wmctrl");
         assert_eq!(args(&cmds[0])[..2], ["-x", "-a"]);
+    }
+
+    #[test]
+    fn the_raiser_hint_names_the_tool_for_the_display_in_use() {
+        let kitty = TerminalApp::Kitty {
+            window: 1,
+            listen_on: None,
+        };
+        let none = |_: &str| false;
+        let x11 = hint(&kitty, Some(Display::X11), none).unwrap();
+        assert!(x11.contains("install `wmctrl`"), "{x11}");
+        let sway = hint(&kitty, Some(Display::Sway), none).unwrap();
+        assert!(sway.contains("swaymsg"), "{sway}");
+        assert_eq!(hint(&kitty, Some(Display::X11), |t| t == "wmctrl"), None);
+        assert!(hint(&kitty, Some(Display::X11), |t| t == "swaymsg").is_some());
+        assert!(hint(&kitty, None, none).is_some());
+        assert_eq!(hint(&TerminalApp::Unknown, None, none), None);
     }
 }
