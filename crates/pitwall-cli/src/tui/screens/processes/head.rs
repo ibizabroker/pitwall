@@ -17,7 +17,7 @@ pub fn here(world: &World) -> &'static str {
 }
 
 pub struct Headline {
-    pub title: String,
+    pub title: Option<String>,
     pub notes: Vec<String>,
     pub tone: Tone,
 }
@@ -25,13 +25,19 @@ pub struct Headline {
 impl Headline {
     pub fn of(state: &State, groups: &[Entry], items: &[Item], world: &World) -> Self {
         let say = |title: String, notes: &[&str]| Self {
-            title,
+            title: Some(title),
             notes: notes.iter().map(|note| note.to_string()).collect(),
             tone: Tone::Ink,
         };
         if world.snapshot.processes.scope != ProcScope::All {
             let title = format!("Looking at {}", here(world));
             return say(title, &["The full list arrives in a moment."]);
+        }
+        if !state.find.trim().is_empty() {
+            return Self {
+                title: None,
+                ..say(String::new(), &["Clear the search to see everything."])
+            };
         }
         let count = items
             .iter()
@@ -81,7 +87,7 @@ impl Headline {
             ];
         }
         Self {
-            title,
+            title: Some(title),
             notes,
             tone: Tone::Ink,
         }
@@ -101,7 +107,7 @@ impl Headline {
             });
         }
         Self {
-            title,
+            title: Some(title),
             notes,
             tone: Tone::Ink,
         }
@@ -127,18 +133,21 @@ pub fn controls(ui: &mut Ui, area: Rect, state: &State, items: &[Item], roomy: b
         (Show::Ports, format!("Using a port {}", count(Show::Ports))),
     ];
     let labels: u16 = shows.iter().map(|(_, label)| text::width(label)).sum();
-    let beside = |pad: u16| labels + 4 * 2 * pad + 3;
-    let pad = [2, 1].into_iter().find(|pad| beside(*pad) <= area.width);
-    let Some(pad) = pad.filter(|_| roomy) else {
+    let height = if roomy { 3 } else { 1 };
+    let row = layout::top(area, height).0;
+    let beside = |pad: u16| 26 + 2 + labels + 4 * 2 * pad + 3;
+    let Some(pad) = [2, 1].into_iter().find(|pad| beside(*pad) <= area.width) else {
+        search(ui, row, state);
         let chips: Vec<(&str, Action)> = shows
             .iter()
             .map(|(show, label)| (label.as_str(), act(Msg::Show(*show))))
             .collect();
         let active = shows.iter().position(|(show, _)| *show == state.show);
-        return ui.chips(area, &chips, active);
+        return height + 1 + ui.chips(layout::top(area, height + 1).1, &chips, active);
     };
-    let row = layout::top(area, 3).0;
-    let mut x = 0;
+    let field = 26 + (area.width - beside(pad)).min(14);
+    search(ui, layout::left(row, field).0, state);
+    let mut x = field + 2;
     for (show, label) in &shows {
         let width = text::width(label) + 2 * pad;
         let at = layout::left(layout::left(row, x).1, width).0;
@@ -148,7 +157,19 @@ pub fn controls(ui: &mut Ui, area: Rect, state: &State, items: &[Item], roomy: b
         }
         x += width + 1;
     }
-    row.height
+    height
+}
+
+fn search(ui: &mut Ui, area: Rect, state: &State) {
+    let clear = if state.find.is_empty() { 0 } else { 7 };
+    let (field, button) = layout::right(area, clear);
+    ui.text_field(field, &state.find, "Find an app or project", |edit| {
+        act(Msg::Find(edit))
+    });
+    if clear > 0 {
+        let button = layout::left(button, 1).1;
+        ui.button(button, "Clear", Kind::Plain, act(Msg::ClearFind));
+    }
 }
 
 pub fn mint_edge(ui: &mut Ui, area: Rect, corner: Corner) {

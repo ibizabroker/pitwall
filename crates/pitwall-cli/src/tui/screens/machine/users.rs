@@ -5,7 +5,7 @@ use pitwall_core::names::{self, ProcessKind};
 use pitwall_core::snapshot::{Os, ProcKey, Process, Session, SessionState, Snapshot};
 use pitwall_core::units::{Bytes, Cores, Watts};
 
-use super::super::{View, World, words};
+use super::super::{World, words};
 use crate::tui::actions::{self, Action};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -187,7 +187,7 @@ pub fn users(world: &World, leftovers: Option<&Leftovers>, names: &mut Names) ->
             let Named { name, kind, .. } = names.of(process, snapshot.host.os);
             let user = found
                 .entry(Group::App(name.clone()))
-                .or_insert_with(|| new(name.clone(), kind, Action::Go(View::Processes)));
+                .or_insert_with(|| new(name.clone(), kind, Action::ShowApp(name.clone())));
             if *kind == "app" {
                 user.kind = (*kind).into();
             }

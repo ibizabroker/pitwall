@@ -12,7 +12,6 @@ use super::*;
 use crate::tui::History;
 use crate::tui::graphics::Mark;
 use crate::tui::history::Series;
-use crate::tui::screens::View;
 use crate::tui::screens::testing::{config, fixture};
 use crate::tui::ui::testing::{Bench, Kind, sweep};
 use crate::tui::ui::{Size, Tier, Underlay};
@@ -188,15 +187,15 @@ fn the_panel_of_the_problem_comes_first() {
 }
 
 #[test]
-fn a_row_opens_its_session_or_the_processes() {
+fn a_row_opens_its_session_or_its_app() {
     let mac = calm();
     let screen = view(&mac, 132, 40);
     assert_eq!(
         click(&screen, "shop "),
         Some(Action::Session(mac.sessions[0].agent))
     );
-    let processes = Action::Go(View::Processes);
-    assert_eq!(click(&screen, "Chrome "), Some(processes));
+    let chrome = Action::ShowApp("Chrome".into());
+    assert_eq!(click(&screen, "Chrome "), Some(chrome));
     let line = screen
         .lines()
         .into_iter()

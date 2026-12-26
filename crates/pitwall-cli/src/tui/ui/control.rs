@@ -1,6 +1,7 @@
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 
+use super::hit::OnEdit;
 use super::{Corner, Fill, Mark, Tone, Ui, Underlay, layout, text};
 use crate::tui::actions::Action;
 
@@ -296,6 +297,40 @@ impl Ui<'_> {
         }
         self.hits.press(area, action);
     }
+
+    pub fn text_field(&mut self, area: Rect, value: &str, placeholder: &str, on_edit: OnEdit) {
+        let area = self.clip(area);
+        if area.is_empty() {
+            return;
+        }
+        let focus = self.touch(&on_edit(super::TextEdit::Focus)).focus;
+        let outside = self.bg_at(area.x, area.y);
+        self.fill(area, Fill::Raised);
+        self.pill(area, self.theme.fill(Fill::Raised), outside, Corner::Button);
+        let row = layout::left(layout::row(area, area.height / 2), 2).1;
+        let row = layout::right(row, 2).0;
+        let used = self.text(row, "/ ", Tone::Flag.bold());
+        let rest = layout::left(row, used).1;
+        let room = usize::from(rest.width.saturating_sub(1));
+        let chars: Vec<char> = text::clean(value).chars().collect();
+        let mut tail: String = chars.iter().collect();
+        let mut skip = 0;
+        while usize::from(text::width(&tail)) > room && skip < chars.len() {
+            skip += 1;
+            tail = chars[skip..].iter().collect();
+        }
+        let mut at = rest;
+        if !value.is_empty() {
+            at = layout::left(at, self.text(at, &tail, Tone::Ink)).1;
+        }
+        if focus {
+            at = layout::left(at, self.text(at, "▏", Tone::Sky.bold())).1;
+        }
+        if value.is_empty() {
+            self.text(at, placeholder, Tone::Mute);
+        }
+        self.hits.edit(area, on_edit);
+    }
 }
 
 #[cfg(test)]
@@ -304,7 +339,7 @@ mod tests {
     use crate::tui::screens::View;
     use crate::tui::ui::testing::{Bench, contrast};
     use crate::tui::ui::theme::{Depth, Look, Theme};
-    use crate::tui::ui::{List, Mark, Size, Surface};
+    use crate::tui::ui::{List, Mark, Size, Surface, TextEdit};
 
     fn go(view: View) -> Action {
         Action::Go(view)
@@ -584,5 +619,34 @@ mod tests {
         assert_eq!(bench.buf[(4, 2)].symbol(), "▌");
         assert!(!bench.buf[(4, 2)].modifier.contains(Modifier::DIM));
         assert!(bench.buf[(10, 1)].modifier.contains(Modifier::DIM));
+    }
+
+    fn typed(edit: TextEdit) -> Action {
+        match edit {
+            TextEdit::Focus => Action::Nothing,
+            _ => Action::Quit,
+        }
+    }
+
+    #[test]
+    fn a_text_field_shows_a_hint_when_empty_and_the_end_of_long_text() {
+        let mut bench = Bench::new(20, 1);
+        let area = Rect::new(0, 0, 20, 1);
+        bench.draw(Size::of(20, 1), |ui| {
+            ui.text_field(area, "", "Find an app", typed)
+        });
+        assert_eq!(bench.lines()[0], "  / Find an app");
+        assert!(
+            bench
+                .hits
+                .at(5, 0)
+                .is_some_and(|target| target.edit.is_some())
+        );
+        bench.pointer.focus = Some(Action::Nothing);
+        let long = "a very long thing to look for";
+        bench.draw(Size::of(20, 1), |ui| {
+            ui.text_field(area, long, "Find an app", typed)
+        });
+        assert_eq!(bench.lines()[0], "  / g to look for▏");
     }
 }

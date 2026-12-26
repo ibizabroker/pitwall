@@ -4,10 +4,42 @@ use ratatui::layout::{Position, Rect};
 
 use crate::tui::actions::Action;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TextEdit {
+    Focus,
+    Insert(char),
+    Backspace,
+    Word,
+    Clear,
+    Submit,
+}
+
+impl TextEdit {
+    pub fn apply(self, text: &mut String) {
+        match self {
+            Self::Insert(c) => text.push(c),
+            Self::Backspace => {
+                text.pop();
+            }
+            Self::Word => {
+                let kept = text
+                    .trim_end()
+                    .trim_end_matches(|c: char| !c.is_whitespace());
+                text.truncate(kept.len());
+            }
+            Self::Clear => text.clear(),
+            Self::Focus | Self::Submit => {}
+        }
+    }
+}
+
+pub type OnEdit = fn(TextEdit) -> Action;
+
 #[derive(Clone, Debug)]
 pub struct Target {
     pub rect: Rect,
     pub action: Action,
+    pub edit: Option<OnEdit>,
     pub home: Option<(u16, u16)>,
     focusable: bool,
 }
@@ -27,21 +59,26 @@ impl HitMap {
         *self = Self::default();
     }
 
-    fn push(&mut self, rect: Rect, action: Action, focusable: bool) {
+    fn push(&mut self, rect: Rect, action: Action, edit: Option<OnEdit>, focusable: bool) {
         self.targets.push(Target {
             rect,
             action,
+            edit,
             home: None,
             focusable,
         });
     }
 
     pub fn press(&mut self, rect: Rect, action: Action) {
-        self.push(rect, action, true);
+        self.push(rect, action, None, true);
+    }
+
+    pub fn edit(&mut self, rect: Rect, on_edit: OnEdit) {
+        self.push(rect, on_edit(TextEdit::Focus), Some(on_edit), true);
     }
 
     pub fn backdrop(&mut self, rect: Rect, action: Action) {
-        self.push(rect, action, false);
+        self.push(rect, action, None, false);
     }
 
     pub fn wheel(&mut self, rect: Rect, id: &'static str) {
@@ -85,6 +122,10 @@ impl HitMap {
     pub fn shown(&self, action: &Action) -> bool {
         let seen = |t: &&Target| &t.action == action && t.focusable && !t.rect.is_empty();
         self.live().iter().any(|t| seen(&t))
+    }
+
+    pub fn field(&self) -> Option<OnEdit> {
+        self.live().iter().find_map(|t| t.edit)
     }
 
     pub fn order(&self) -> Vec<&Action> {

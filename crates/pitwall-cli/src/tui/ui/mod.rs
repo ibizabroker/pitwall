@@ -19,7 +19,7 @@ use crate::tui::actions::Action;
 
 pub use card::Surface;
 pub use control::{Kind, Tab, tabs_width};
-pub use hit::{HitMap, Memory, Pointer, Touch};
+pub use hit::{HitMap, Memory, Pointer, TextEdit, Touch};
 pub use layout::{Cols, Size};
 pub use list::List;
 pub use seam::{Corner, Tier, Underlay};

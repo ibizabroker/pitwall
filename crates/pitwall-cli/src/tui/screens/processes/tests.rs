@@ -10,8 +10,8 @@ use crate::tui::History;
 use crate::tui::actions::Action;
 use crate::tui::screens::World;
 use crate::tui::screens::testing::{config, fixture, sweep};
-use crate::tui::ui::Size;
 use crate::tui::ui::testing::Bench;
+use crate::tui::ui::{Size, TextEdit};
 
 const ME: u32 = 501;
 
@@ -111,6 +111,13 @@ impl Rig {
         assert_eq!(next, None);
     }
 
+    fn find(&mut self, words: &str) {
+        self.send(Msg::ClearFind);
+        for c in words.chars() {
+            self.send(Msg::Find(TextEdit::Insert(c)));
+        }
+    }
+
     fn names(&mut self) -> Vec<String> {
         let lines = self.lines();
         let head = lines.iter().position(|line| line.contains("Belongs to"));
@@ -183,6 +190,37 @@ fn a_desktop_app_named_like_an_agent_does_not_swallow_it() {
     let names = rig.names();
     assert!(names.contains(&"Claude 2 processes".into()), "{names:?}");
     assert_eq!(names.iter().filter(|name| *name == "Claude").count(), 2);
+}
+
+#[test]
+fn typing_finds_by_name_real_name_project_process_id_and_port() {
+    let mut rig = Rig::new(128, 35);
+    for (words, found) in [
+        ("DEV SERVER", "Dev server"),
+        ("windowserver", "Window drawing"),
+        ("blend", "Blender"),
+        ("7200", "Blender"),
+        (":8811", "Agent tool server"),
+    ] {
+        rig.find(words);
+        let names = rig.names();
+        let all = names.iter().all(|name| name.starts_with(found));
+        assert!(all && !names.is_empty(), "{words}: {names:?}");
+    }
+    rig.find("shop");
+    assert_eq!(rig.names().len(), 3, "the agent and what it started");
+    rig.find("zzz");
+    assert!(rig.text().contains("Nothing matches “zzz”"));
+    rig.click("Clear");
+    assert!(rig.text().contains("Blender is using the most"));
+}
+
+#[test]
+fn a_search_from_another_screen_shows_in_the_field() {
+    let mut rig = Rig::new(128, 35);
+    rig.send(Msg::Only("Chrome".into()));
+    assert!(rig.text().contains("/ Chrome"));
+    assert_eq!(rig.names(), ["Chrome 3 processes"]);
 }
 
 #[test]
