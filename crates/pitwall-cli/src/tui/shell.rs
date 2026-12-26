@@ -411,6 +411,13 @@ impl Shell {
                     let target = actions::terminal(world.snapshot, agent);
                     return Flow::Start(Errand::Jump(agent, target));
                 }
+                Action::Visit(agent, port, browser) => {
+                    return Flow::Start(Errand::Visit {
+                        agent,
+                        port,
+                        browser,
+                    });
+                }
                 Action::AskStop(roots) => match actions::plan(world.me, world.snapshot, &roots) {
                     Some(plan) => {
                         self.screens.stop.plan = Some(plan);

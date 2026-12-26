@@ -1,9 +1,14 @@
+use std::path::PathBuf;
+
 use pitwall_core::snapshot::{BindScope, Os, Session};
 use ratatui::layout::Rect;
 
 use super::kit::{self, Item};
+use super::{Msg, State};
+use crate::tui::actions::Action;
+use crate::tui::errands::{About, News, Stage};
 use crate::tui::screens::{World, words};
-use crate::tui::ui::{Surface, Tone, Ui, layout};
+use crate::tui::ui::{Kind, Surface, Tone, Ui, layout};
 
 pub const LIST: &str = "addresses";
 
@@ -35,6 +40,11 @@ impl Address {
         } else {
             format!("Port {}", self.port)
         }
+    }
+
+    fn visit(&self, state: &State) -> Option<Action> {
+        let can = self.local && !self.agents_own && state.browser.is_some();
+        can.then_some(Action::OneSession(Msg::Visit(self.port)))
     }
 }
 
@@ -72,7 +82,7 @@ pub fn height(session: &Session) -> u16 {
     4 + rows.saturating_sub(1).max(1)
 }
 
-pub fn draw(ui: &mut Ui, area: Rect, session: &Session, world: &World) {
+pub fn draw(ui: &mut Ui, area: Rect, session: &Session, state: &State, world: &World) {
     let inner = ui.card(area, Surface::Card);
     let (head, list) = layout::top(inner, 2);
     let title = layout::row(head, 0);
@@ -82,9 +92,20 @@ pub fn draw(ui: &mut Ui, area: Rect, session: &Session, world: &World) {
         ui.text(list, "None right now.", Tone::Mute);
         return;
     }
+    let visited =
+        |news: &&News| matches!(news.about, About::Visit(agent, _) if agent == session.agent);
+    if let Some(news) = state.told.as_ref().filter(visited) {
+        let tone = match news.stage {
+            Stage::Busy | Stage::Done => Tone::Mint,
+            Stage::Failed => Tone::Red,
+        };
+        let at = layout::row(head, 1);
+        ui.text(at, &news.said, tone);
+        ui.told(at);
+    }
     let items = addresses.iter().map(|address| Item {
         rows: address.rows(),
-        action: None,
+        action: address.visit(state),
         picked: false,
     });
     let items: Vec<Item> = items.collect();
@@ -101,7 +122,11 @@ pub fn draw(ui: &mut Ui, area: Rect, session: &Session, world: &World) {
     kit::stack(ui, list, LIST, 1, items, |ui, index, row| {
         let address = &addresses[index];
         let row = layout::right(layout::left(row, 1).1, 1).0;
-        ui.text(layout::row(row, 0), &address.name(agent), Tone::Sky);
+        let (name, link) = layout::right(layout::row(row, 0), 5);
+        ui.text(layout::right(name, 1).0, &address.name(agent), Tone::Sky);
+        if let Some(action) = address.visit(state) {
+            ui.button(link, "Visit", Kind::Link, action);
+        }
         let below = layout::row(row, 1);
         match address.reach {
             Reach::Network => {
@@ -120,4 +145,21 @@ pub fn draw(ui: &mut Ui, area: Rect, session: &Session, world: &World) {
             }
         }
     });
+}
+
+pub fn browser(os: Os, var: impl Fn(&str) -> Option<String>) -> Option<PathBuf> {
+    let set = |name: &str| var(name).is_some_and(|value| !value.is_empty());
+    if set("SSH_CONNECTION") || set("SSH_TTY") {
+        return None;
+    }
+    match os {
+        Os::Macos => Some("/usr/bin/open".into()),
+        Os::Linux if set("DISPLAY") || set("WAYLAND_DISPLAY") => {
+            let path = var("PATH")?;
+            std::env::split_paths(&path)
+                .map(|dir| dir.join("xdg-open"))
+                .find(|tool| tool.is_absolute() && tool.is_file())
+        }
+        _ => None,
+    }
 }

@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use pitwall_core::Snapshot;
 use pitwall_core::client::{Client, ClientError, Killed};
@@ -27,6 +27,7 @@ pub enum Action {
     Back,
     Quit,
     Jump(ProcKey),
+    Visit(ProcKey, u16, PathBuf),
     AskStop(Vec<ProcKey>),
     Stop(StopPlan),
     Machine(machine::Msg),
