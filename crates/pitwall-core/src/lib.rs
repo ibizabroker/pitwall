@@ -8,6 +8,7 @@ pub mod daemon;
 pub mod harness;
 pub mod history;
 pub mod join;
+pub mod kill;
 pub mod limits;
 pub mod livecheck;
 pub mod names;

@@ -107,6 +107,8 @@ pub enum ProtoError {
     BadRequest {
         detail: String,
     },
+    AgentGuard,
+    NotPermitted,
     #[serde(other)]
     Unknown,
 }
@@ -301,7 +303,7 @@ mod tests {
                 snapshot: serde_json::from_str(text).unwrap(),
             },
             Response::Error {
-                error: ProtoError::VersionMismatch { daemon: 2 },
+                error: ProtoError::AgentGuard,
             },
             Response::Unknown,
         ] {
