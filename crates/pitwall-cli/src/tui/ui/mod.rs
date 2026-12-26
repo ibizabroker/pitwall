@@ -1,4 +1,5 @@
 mod card;
+mod control;
 mod gauge;
 pub mod hit;
 pub mod layout;
@@ -17,6 +18,7 @@ use ratatui::style::{Color, Modifier, Style};
 use crate::tui::actions::Action;
 
 pub use card::Surface;
+pub use control::{Kind, Tab, tabs_width};
 pub use hit::{HitMap, Memory, Pointer, Touch};
 pub use layout::{Cols, Size};
 pub use list::List;
@@ -71,6 +73,16 @@ impl Ui<'_> {
             focus: touch.focus && first,
             ..touch
         }
+    }
+
+    pub fn quietly(&mut self, draw: impl FnOnce(&mut Self)) {
+        self.hits.quiet = true;
+        draw(self);
+        self.hits.quiet = false;
+    }
+
+    pub fn prefer(&mut self, action: Action) {
+        self.hits.preferred = Some(action);
     }
 
     pub fn target(&mut self, area: Rect, action: Action) {

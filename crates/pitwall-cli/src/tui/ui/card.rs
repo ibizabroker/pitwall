@@ -103,9 +103,9 @@ impl Ui<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tui::ui::Size;
     use crate::tui::ui::testing::Bench;
     use crate::tui::ui::theme::{Depth, Look, Theme};
+    use crate::tui::ui::{Kind, Size};
 
     #[test]
     fn the_terminal_look_outlines_a_card_instead_of_filling_it() {
@@ -121,6 +121,31 @@ mod tests {
     }
 
     #[test]
+    fn a_dialog_blocks_what_is_under_it_and_a_click_outside_goes_back() {
+        let mut bench = Bench::new(80, 24);
+        let mut inner = Rect::default();
+        bench.draw(Size::of(80, 24), |ui| {
+            ui.button(Rect::new(0, 0, 10, 1), "Under", Kind::Plain, Action::Quit);
+            ui.hits.wheel(Rect::new(0, 0, 80, 24), "page");
+            inner = ui.dialog(40, 10);
+            ui.button(layout_row(inner), "Keep", Kind::Plain, Action::Back);
+        });
+        assert_eq!(inner, Rect::new(22, 8, 36, 8));
+        let at = |x, y| bench.hits.at(x, y).map(|target| target.action.clone());
+        assert_eq!(
+            at(2, 0),
+            Some(Action::Back),
+            "the button under it is covered"
+        );
+        assert_eq!(at(21, 8), Some(Action::Nothing), "the dialog's own padding");
+        assert_eq!(bench.hits.wheel_at(2, 0), None);
+        assert_eq!(bench.hits.order(), [&Action::Back]);
+        assert!(bench.under.contains(&Underlay::Cover {
+            area: Rect::new(0, 0, 80, 24)
+        }));
+    }
+
+    #[test]
     fn a_dialog_that_grows_keeps_its_top_where_it_was() {
         let mut bench = Bench::new(80, 40);
         let mut top = |rows| {
@@ -133,5 +158,9 @@ mod tests {
         assert_eq!(top(10), (6, 8));
         assert_eq!(top(20), (6, 18));
         assert_eq!(top(99), (6, 28), "never taller than its most");
+    }
+
+    fn layout_row(area: Rect) -> Rect {
+        crate::tui::ui::layout::row(area, 0)
     }
 }
