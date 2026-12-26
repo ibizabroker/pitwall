@@ -230,6 +230,10 @@ impl<'t, 'a> Entry<'t, 'a> {
         self.items.len() > 1
     }
 
+    pub fn answers_to(&self, id: &RowId) -> bool {
+        self.id == *id || !self.is_app() && RowId::One(self.lead().process.key) == *id
+    }
+
     pub fn name(&self) -> &str {
         match &self.id {
             RowId::App { name, .. } if self.is_app() => name,
@@ -329,6 +333,18 @@ pub fn group<'t, 'a>(items: &'t [Item<'a>]) -> Vec<Entry<'t, 'a>> {
         .into_iter()
         .map(|(id, items)| Entry::new(id, items))
         .collect()
+}
+
+pub fn find<'t, 'a>(
+    id: &RowId,
+    items: &'t [Item<'a>],
+    groups: &[Entry<'t, 'a>],
+) -> Option<Entry<'t, 'a>> {
+    if let Some(entry) = groups.iter().find(|entry| entry.answers_to(id)) {
+        return Some(Entry::new(entry.id.clone(), entry.items.clone()));
+    }
+    let one = |item: &&Item| RowId::One(item.process.key) == *id;
+    items.iter().find(one).map(Entry::one)
 }
 
 pub struct Query<'q> {

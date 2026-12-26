@@ -251,6 +251,19 @@ fn tab_and_arrows_move_the_focus_and_enter_presses_it() {
 }
 
 #[test]
+fn esc_on_processes_puts_the_chosen_row_down_and_stays_on_the_tab() {
+    with_world(|world| {
+        let mut rig = Rig::new(132, 40);
+        rig.keys("3", world);
+        rig.click("Codex", world);
+        rig.find("Stop it", world);
+        rig.key(KeyCode::Esc, world);
+        assert!(!rig.draw(world).join("\n").contains("Stop it"));
+        assert_eq!(rig.shell.top(), Screen::Tab(View::Processes));
+    });
+}
+
+#[test]
 fn jumping_from_a_dialog_closes_it_so_the_footer_can_be_read() {
     with_world(|world| {
         let ended = world

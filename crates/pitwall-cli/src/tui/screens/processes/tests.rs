@@ -1,9 +1,10 @@
 use std::sync::Arc;
 
 use pitwall_core::Snapshot;
-use pitwall_core::snapshot::{ProcKey, ProcScope, Process};
+use pitwall_core::snapshot::{BindScope, Os, ProcKey, ProcScope, Process};
 use pitwall_core::units::{Bytes, Cores, Pid, UnixMillis, Watts};
 
+use super::rows::RowId;
 use super::{Msg, State, draw, update};
 use crate::config::Config;
 use crate::tui::History;
@@ -111,6 +112,21 @@ impl Rig {
         assert_eq!(next, None);
     }
 
+    fn pick(&mut self, pid: u32) {
+        let key = self.row(pid).key;
+        self.send(Msg::Pick(RowId::One(key)));
+    }
+
+    fn stops(&mut self, label: &str) -> Vec<u32> {
+        let Action::Processes(msg) = self.action(label) else {
+            panic!("{label:?} is not a button of this screen");
+        };
+        match self.with(|_, state, world| update(state, msg, world)) {
+            Some(Action::AskStop(keys)) => keys.iter().map(|key| key.pid.0).collect(),
+            other => panic!("{label:?} does {other:?}"),
+        }
+    }
+
     fn find(&mut self, words: &str) {
         self.send(Msg::ClearFind);
         for c in words.chars() {
@@ -145,11 +161,34 @@ impl Rig {
         let rows = &mut self.snapshot.processes.rows;
         rows.iter_mut().find(|row| row.key.pid == Pid(pid)).unwrap()
     }
+
+    fn end(&mut self, pid: u32) {
+        let rows = &mut self.snapshot.processes.rows;
+        rows.retain(|row| row.key.pid != Pid(pid));
+    }
 }
 
 #[test]
 fn fits_every_size() {
     sweep(|ui, area, world| draw(ui, area, &State::default(), world));
+}
+
+#[test]
+fn details_fit_every_size() {
+    for (pid, full_cmd) in [(4180, true), (7100, false)] {
+        let mut rig = Rig::new(128, 35);
+        rig.row(pid).exe = "a-name-far-longer-than-any-column-could-ever-hold".into();
+        rig.config.view.full_cmd = full_cmd;
+        rig.pick(pid);
+        sweep(|ui, area, world| {
+            let world = World {
+                snapshot: &rig.snapshot,
+                config: &rig.config,
+                ..*world
+            };
+            draw(ui, area, &rig.state, &world);
+        });
+    }
 }
 
 #[test]
@@ -163,6 +202,7 @@ fn an_app_and_its_helpers_are_one_row_that_unfolds() {
     rig.click("Chrome 3 processes");
     let text = rig.text();
     assert!(text.contains("Chrome web page"), "{text}");
+    assert!(rig.text().contains("Stop all 3"));
     rig.click("Chrome 3 processes");
     assert!(!rig.text().contains("Chrome web page"), "folded again");
 }
@@ -273,10 +313,144 @@ fn a_sort_by_power_falls_back_to_the_processor_while_no_process_has_a_value() {
 }
 
 #[test]
+fn stop_is_offered_only_where_it_can_work() {
+    let mut rig = Rig::new(128, 35);
+    rig.pick(7200);
+    assert_eq!(rig.stops("Stop it"), [7200]);
+    for (pid, why) in [
+        (7100, "belongs to the system"),
+        (900, "This is pitwall itself"),
+    ] {
+        rig.pick(pid);
+        assert!(!rig.text().contains("Stop it"));
+        assert!(rig.text().contains(why), "{}", rig.text());
+    }
+}
+
+#[test]
+fn a_process_from_a_session_says_who_started_it_and_leads_there() {
+    let mut rig = Rig::new(128, 35);
+    rig.pick(4180);
+    let text = rig.text();
+    for said in [
+        "Claude in shop, feat/checkout",
+        "http://localhost:3000",
+        "Only this Mac can open it.",
+    ] {
+        assert!(text.contains(said), "no {said:?} in\n{text}");
+    }
+    let agent = rig.row(4100).key;
+    assert_eq!(rig.action("Go to session"), Action::Session(agent));
+    Arc::make_mut(&mut rig.snapshot.host).os = Os::Linux;
+    assert!(rig.text().contains("Only this computer can open"));
+}
+
+#[test]
+fn a_command_stays_hidden_unless_the_settings_allow_it() {
+    let mut rig = Rig::new(204, 67);
+    rig.row(4180).args = Some("node_modules/.bin/vite --token hunter2".into());
+    rig.pick(4180);
+    assert!(!rig.text().contains("hunter2"));
+    assert!(rig.text().contains("it can hold passwords"));
+    rig.config.view.full_cmd = true;
+    assert!(rig.text().contains("hunter2"));
+    rig.row(4180).args = Some("vite KEY=hunter3".into());
+    rig.row(4180).args_end = Some(5);
+    assert!(rig.text().contains("vite …") && !rig.text().contains("hunter3"));
+}
+
+#[test]
+fn a_narrow_window_swaps_the_list_for_the_details_and_back() {
+    let mut rig = Rig::new(76, 19);
+    rig.click("Blender");
+    let text = rig.text();
+    assert!(text.contains("Stop it"), "{text}");
+    assert!(!text.contains("Window drawing"), "{text}");
+    rig.click("All processes");
+    rig.click("Chrome");
+    rig.click("Show all 3");
+    assert!(rig.text().contains("Chrome web page"));
+}
+
+#[test]
+fn a_chosen_process_that_ends_says_so() {
+    let mut rig = Rig::new(128, 35);
+    rig.pick(7200);
+    rig.end(7200);
+    assert!(rig.text().contains("It has ended"));
+    assert!(!rig.text().contains("Stop it"));
+}
+
+#[test]
+fn one_process_of_an_app_has_its_own_details() {
+    let mut rig = Rig::new(128, 35);
+    rig.click("Chrome 3 processes");
+    rig.click("Chrome web page");
+    assert_eq!(rig.stops("Stop it"), [7001]);
+    rig.find("7002");
+    rig.send(Msg::Find(TextEdit::Submit));
+    assert_eq!(rig.stops("Stop it"), [7002]);
+}
+
+#[test]
+fn an_open_app_stays_open_while_its_helpers_come_and_go() {
+    let mut rig = Rig::new(128, 35);
+    rig.end(7001);
+    rig.end(7002);
+    rig.click("Chrome ");
+    assert_eq!(rig.stops("Stop it"), [7000]);
+    rig.add([process(7003, "Google Chrome Helper (GPU)", ME, 0.1, 200)]);
+    let stop = rig.action("Stop all 2");
+    rig.add([process(7004, "Google Chrome Helper (GPU)", ME, 0.1, 200)]);
+    assert_eq!(
+        rig.action("Stop all 3"),
+        stop,
+        "the keys stay on the button"
+    );
+    assert_eq!(rig.stops("Stop all 3"), [7000, 7003, 7004]);
+}
+
+#[test]
+fn every_port_of_a_process_is_found_and_shown() {
+    let mut rig = Rig::new(204, 67);
+    let session = &mut Arc::make_mut(&mut rig.snapshot.sessions)[0];
+    let mut port = session.ports[0].clone();
+    (port.port, port.scope) = (9229, BindScope::AllInterfaces);
+    let owner = port.owner;
+    session.ports.push(port);
+    rig.find(":9229");
+    assert_eq!(rig.names().len(), 1);
+    rig.send(Msg::Pick(RowId::One(owner)));
+    assert!(rig.text().contains("Other devices on your network"));
+}
+
+#[test]
 fn another_accounts_copy_of_an_app_is_a_row_of_its_own() {
     let mut rig = Rig::new(128, 35);
     rig.add([process(6900, "Google Chrome", 1002, 0.0, 900)]);
     let names = rig.names();
     assert!(names.contains(&"Chrome 3 processes".into()), "{names:?}");
     assert!(names.contains(&"Chrome".into()), "{names:?}");
+}
+
+#[test]
+fn arguments_inside_a_program_name_stay_hidden_too() {
+    let mut rig = Rig::new(204, 67);
+    let mut npm = process(7300, "npm run deploy --token hunter2", ME, 0.0, 9);
+    npm.args = None;
+    rig.add([npm]);
+    rig.pick(7300);
+    assert!(!rig.text().contains("hunter2"), "{}", rig.text());
+    assert!(rig.text().contains("it can hold passwords"));
+}
+
+#[test]
+fn closing_the_details_gives_the_keys_back_to_that_row() {
+    let mut rig = Rig::new(76, 19);
+    rig.pick(7100);
+    rig.click("All processes");
+    rig.lines();
+    let key = rig.row(7100).key;
+    let row = Action::Processes(Msg::Pick(RowId::One(key)));
+    assert_eq!(rig.bench.hits.preferred, Some(row));
 }

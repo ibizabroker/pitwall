@@ -439,6 +439,9 @@ impl Shell {
                     let _ = self.screens.update(shown, world);
                     Some(Action::Processes(processes::Msg::Only(name)))
                 }
+                Action::Back if self.layers.is_empty() && self.tab == View::Processes => {
+                    Some(Action::Processes(processes::Msg::Close))
+                }
                 Action::Back => {
                     let closed = self.layers.pop();
                     let dialog = closed.is_some_and(|screen| screen.is_dialog());
