@@ -5,7 +5,7 @@ use std::path::Path;
 
 use crate::daemon::{self, REPLY_WAIT};
 use crate::protocol::{self, Envelope, PROTOCOL, ProtoError, Reply, Request, Response, ViewDemand};
-use crate::snapshot::{ProcScope, Snapshot};
+use crate::snapshot::{ProcKey, ProcScope, Snapshot};
 
 #[derive(Debug)]
 pub enum ClientError {
@@ -26,6 +26,8 @@ impl fmt::Display for ClientError {
                 let why = match err {
                     ProtoError::BadRequest { detail } => detail,
                     ProtoError::VersionMismatch { .. } => "it is another version of pitwall",
+                    ProtoError::AgentGuard => "that would stop an agent",
+                    ProtoError::NotPermitted => "that is not allowed",
                     ProtoError::Unknown => "it gave no reason",
                 };
                 write!(f, "{REFUSED}: {why}")
@@ -44,6 +46,12 @@ impl From<io::Error> for ClientError {
     fn from(err: io::Error) -> Self {
         Self::Io(err)
     }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Killed {
+    pub signaled: Vec<ProcKey>,
+    pub stale: Vec<ProcKey>,
 }
 
 pub struct Client {

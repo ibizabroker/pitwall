@@ -753,4 +753,14 @@ mod tests {
         let result = collector.sample(&ctx(None), &mut Vec::new());
         assert_eq!(result, Err(CollectError::Unsupported));
     }
+
+    #[test]
+    fn keys_match_the_ones_kill_rechecks() {
+        let mut collector = ProcsCollector::new(&DaemonSettings::default());
+        sample(&mut collector, None);
+        let got = sample(&mut collector, Some(Duration::from_millis(1))).unwrap();
+        let me = Pid(std::process::id());
+        let row = got.rows.iter().find(|row| row.key.pid == me).unwrap();
+        assert_eq!(Some(row.key), crate::kill::process_key(me));
+    }
 }
