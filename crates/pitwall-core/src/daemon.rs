@@ -1,13 +1,35 @@
+use std::collections::HashMap;
 use std::fmt;
-use std::fs;
-use std::io;
-use std::os::unix::fs::DirBuilderExt;
-use std::path::Path;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, BufReader, Read, Seek, Write};
+use std::net::Shutdown;
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::thread;
+use std::time::{Duration, Instant};
 
-use crate::protocol;
+use serde_json::Value;
+
+use crate::collector::{Attention, Demand};
+use crate::protocol::{self, Envelope, PROTOCOL, ProtoError, Reply, Request, Response};
+use crate::settings::DaemonConfig;
+use crate::snapshot::{ProcScope, SCHEMA, Snapshot};
+
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+pub(crate) const REPLY_WAIT: Duration = Duration::from_secs(5);
+const FIRST_SNAPSHOT_WAIT: Duration = Duration::from_secs(4);
+const NOT_READY: &str = "no snapshot yet: the first sample is still running, try again";
+const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+const LOCK_WAIT: Duration = Duration::from_secs(1);
 
 #[derive(Debug)]
 pub enum DaemonError {
+    AlreadyRunning,
     UnsafeSocketDir,
     Io(io::Error),
 }
@@ -15,6 +37,7 @@ pub enum DaemonError {
 impl fmt::Display for DaemonError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::AlreadyRunning => f.write_str("another pitwall daemon is already running"),
             Self::UnsafeSocketDir => {
                 f.write_str("the socket directory must be a directory of this user with mode 0700")
             }
@@ -29,6 +52,147 @@ impl From<io::Error> for DaemonError {
     fn from(err: io::Error) -> Self {
         Self::Io(err)
     }
+}
+
+pub trait Source: Send + Sync + 'static {
+    fn latest(&self, scope: ProcScope) -> Arc<Snapshot>;
+    fn wait_newer(&self, after: u64, scope: ProcScope, timeout: Duration) -> Option<Arc<Snapshot>>;
+    fn set_demand(&self, demand: Demand);
+
+    fn set_clients(&self, clients: u16);
+    fn shutdown(&self);
+}
+
+pub struct Bound {
+    listener: UnixListener,
+    path: PathBuf,
+    socket: FileId,
+    lock: File,
+    config: DaemonConfig,
+    stopping: Arc<AtomicBool>,
+    wake_rx: UnixStream,
+    wake_tx: UnixStream,
+}
+
+impl Bound {
+    pub fn bind(path: &Path, config: DaemonConfig) -> Result<Bound, DaemonError> {
+        let dir = path.parent().ok_or(DaemonError::UnsafeSocketDir)?;
+        ensure_private_dir(dir)?;
+        let lock = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .open(dir.join("daemon.pid"))?;
+        let deadline = Instant::now() + LOCK_WAIT;
+        loop {
+            match lock.try_lock() {
+                Ok(()) => break,
+                Err(fs::TryLockError::WouldBlock) if Instant::now() < deadline => {
+                    thread::sleep(Duration::from_millis(20));
+                }
+                Err(fs::TryLockError::WouldBlock) => return Err(DaemonError::AlreadyRunning),
+                Err(fs::TryLockError::Error(err)) => return Err(err.into()),
+            }
+        }
+        match fs::symlink_metadata(path) {
+            Ok(meta) if meta.file_type().is_socket() => fs::remove_file(path)?,
+            Ok(_) => {
+                return Err(DaemonError::Io(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    format!("{} exists and is not a socket", path.display()),
+                )));
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err.into()),
+        }
+        let listener = UnixListener::bind(path)?;
+        let socket = file_id(path)?;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+        write_pid_file(&lock)?;
+        let (wake_rx, wake_tx) = UnixStream::pair()?;
+        wake_rx.set_nonblocking(true)?;
+        wake_tx.set_nonblocking(true)?;
+        Ok(Bound {
+            listener,
+            path: path.to_path_buf(),
+            socket,
+            lock,
+            config,
+            stopping: Arc::new(AtomicBool::new(false)),
+            wake_rx,
+            wake_tx,
+        })
+    }
+
+    pub fn serve<S: Source>(self, source: S) -> Result<(), DaemonError> {
+        let Bound {
+            listener,
+            path,
+            socket,
+            lock,
+            config,
+            stopping,
+            wake_rx,
+            wake_tx,
+        } = self;
+        listener.set_nonblocking(true)?;
+        let shared = Arc::new(Shared {
+            source,
+            config,
+            lock,
+            state: Mutex::new(State {
+                next_id: 0,
+                conns: HashMap::new(),
+                last_activity: Instant::now(),
+                last_get: None,
+                demand: Demand::default(),
+            }),
+            cache: Mutex::new([None, None]),
+            stopping,
+            wake: wake_tx,
+            finished: (Mutex::new(false), Condvar::new()),
+        });
+
+        let result = shared.accept_loop(&listener, &wake_rx);
+
+        shared.stopping.store(true, Ordering::SeqCst);
+        shared.source.shutdown();
+        let removed = remove_own(&path, socket);
+        drop(listener);
+        let unlocked = shared.release_pid_file();
+        for conn in shared.state().conns.values() {
+            let _ = conn.shutdown(Shutdown::Both);
+        }
+        *lock_ignoring_poison(&shared.finished.0) = true;
+        shared.finished.1.notify_all();
+        result?;
+        unlocked?;
+        match removed {
+            Err(err) if err.kind() != io::ErrorKind::NotFound => Err(err.into()),
+            _ => Ok(()),
+        }
+    }
+}
+
+type FileId = (u64, u64);
+
+fn file_id(path: &Path) -> io::Result<FileId> {
+    fs::symlink_metadata(path).map(|meta| (meta.dev(), meta.ino()))
+}
+
+fn remove_own(path: &Path, socket: FileId) -> io::Result<()> {
+    if file_id(path)? == socket {
+        fs::remove_file(path)?;
+    }
+    Ok(())
+}
+
+fn write_pid_file(mut file: &File) -> io::Result<()> {
+    file.set_len(0)?;
+    file.rewind()?;
+    writeln!(file, "{}", std::process::id())
 }
 
 pub(crate) fn ensure_private_dir(dir: &Path) -> Result<(), DaemonError> {
@@ -46,4 +210,334 @@ pub(crate) fn ensure_private_dir(dir: &Path) -> Result<(), DaemonError> {
         return Err(DaemonError::UnsafeSocketDir);
     }
     Ok(())
+}
+
+struct Shared<S> {
+    source: S,
+    config: DaemonConfig,
+    lock: File,
+    state: Mutex<State>,
+    cache: Mutex<[Option<Encoded>; 2]>,
+    stopping: Arc<AtomicBool>,
+    wake: UnixStream,
+    finished: (Mutex<bool>, Condvar),
+}
+
+struct Encoded {
+    seq: u64,
+    line: Arc<[u8]>,
+}
+
+struct State {
+    next_id: u64,
+    conns: HashMap<u64, UnixStream>,
+    last_activity: Instant,
+    last_get: Option<(Instant, ProcScope)>,
+    demand: Demand,
+}
+
+fn lock_ignoring_poison<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+impl<S: Source> Shared<S> {
+    fn state(&self) -> MutexGuard<'_, State> {
+        lock_ignoring_poison(&self.state)
+    }
+
+    fn idle_exit(&self) -> Duration {
+        self.config.idle_exit
+    }
+
+    fn release_pid_file(&self) -> io::Result<()> {
+        self.lock.unlock()
+    }
+
+    fn wake(&self) {
+        let _ = (&self.wake).write(&[1]);
+    }
+
+    fn accept_loop(self: &Arc<Self>, listener: &UnixListener, wake: &UnixStream) -> io::Result<()> {
+        loop {
+            if self.stopping.load(Ordering::SeqCst) {
+                return Ok(());
+            }
+            let timeout = {
+                let state = self.state();
+                if state.conns.is_empty() {
+                    let left = self
+                        .idle_exit()
+                        .saturating_sub(state.last_activity.elapsed());
+                    if left.is_zero() {
+                        return Ok(());
+                    }
+                    Some(left)
+                } else {
+                    None
+                }
+            };
+            wait_readable(&[listener.as_raw_fd(), wake.as_raw_fd()], timeout)?;
+            let mut drain = [0; 64];
+            while matches!((&*wake).read(&mut drain), Ok(n) if n > 0) {}
+            loop {
+                match listener.accept() {
+                    Ok((stream, _)) => self.admit(stream),
+                    Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
+                    Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+                    Err(err) if err.kind() == io::ErrorKind::ConnectionAborted => {}
+                    Err(err) => return Err(err),
+                }
+            }
+        }
+    }
+
+    fn admit(self: &Arc<Self>, stream: UnixStream) {
+        if !same_user(&stream) {
+            return;
+        }
+        let Ok(handle) = stream.try_clone() else {
+            return;
+        };
+        if stream.set_nonblocking(false).is_err()
+            || stream.set_read_timeout(Some(REQUEST_TIMEOUT)).is_err()
+            || stream.set_write_timeout(Some(WRITE_TIMEOUT)).is_err()
+        {
+            return;
+        }
+        let id = {
+            let mut state = self.state();
+            let id = state.next_id;
+            state.next_id += 1;
+            state.conns.insert(id, handle);
+            state.last_activity = Instant::now();
+            self.count_clients(&state);
+            id
+        };
+        let shared = Arc::clone(self);
+        let spawned = thread::Builder::new()
+            .name("pitwall-conn".into())
+            .spawn(move || {
+                shared.serve_conn(stream);
+                shared.leave(id);
+            });
+        if spawned.is_err() {
+            self.leave(id);
+        }
+    }
+
+    fn count_clients(&self, state: &State) {
+        let clients = u16::try_from(state.conns.len()).unwrap_or(u16::MAX);
+        self.source.set_clients(clients);
+    }
+
+    fn leave(&self, id: u64) {
+        let mut state = self.state();
+        state.conns.remove(&id);
+        state.last_activity = Instant::now();
+        self.count_clients(&state);
+        self.update_demand(&mut state);
+        drop(state);
+        self.wake();
+    }
+
+    fn update_demand(&self, state: &mut State) {
+        let recent_get = state
+            .last_get
+            .filter(|(at, _)| at.elapsed() < self.idle_exit())
+            .map(|(_, scope)| scope);
+        let demand = Demand {
+            attention: match recent_get {
+                Some(_) => Attention::Polled,
+                None => Attention::None,
+            },
+            processes: recent_get.unwrap_or_default(),
+            usage_visible: false,
+        };
+        if demand != state.demand {
+            state.demand = demand;
+            self.source.set_demand(demand);
+        }
+    }
+
+    fn serve_conn(&self, stream: UnixStream) {
+        let Ok(read_half) = stream.try_clone() else {
+            return;
+        };
+        let mut reader = BufReader::new(read_half);
+        let mut writer = stream;
+        let req = match read_request(&mut reader) {
+            Ok(Some(req)) => req,
+            Ok(None) => return,
+            Err(error) => {
+                let _ = send(&mut writer, Response::Error { error });
+                return;
+            }
+        };
+        match req {
+            Request::Get { scope } => {
+                {
+                    let mut state = self.state();
+                    state.last_get = Some((Instant::now(), scope));
+                    self.update_demand(&mut state);
+                }
+                let Some(snapshot) = self.first_snapshot(scope) else {
+                    let _ = send(&mut writer, bad_request(NOT_READY));
+                    return;
+                };
+                if let Ok(bytes) = self.encoded(snapshot, scope) {
+                    let _ = writer.write_all(&bytes);
+                }
+            }
+            Request::Shutdown => {
+                self.stopping.store(true, Ordering::SeqCst);
+                self.wake();
+                let (done, cond) = &self.finished;
+                let guard = lock_ignoring_poison(done);
+                let _ = cond.wait_timeout_while(guard, REPLY_WAIT, |done| !*done);
+            }
+        }
+    }
+
+    fn first_snapshot(&self, scope: ProcScope) -> Option<Arc<Snapshot>> {
+        let latest = self.source.latest(scope);
+        if latest.seq > 0 {
+            return Some(latest);
+        }
+        self.source.wait_newer(0, scope, FIRST_SNAPSHOT_WAIT)
+    }
+
+    fn encoded(&self, snapshot: Arc<Snapshot>, scope: ProcScope) -> io::Result<Arc<[u8]>> {
+        let slot = match scope {
+            ProcScope::SessionsOnly => 0,
+            ProcScope::All => 1,
+        };
+        let mut cache = lock_ignoring_poison(&self.cache);
+        if let Some(cached) = &cache[slot]
+            && cached.seq == snapshot.seq
+        {
+            return Ok(Arc::clone(&cached.line));
+        }
+        let seq = snapshot.seq;
+        let mut stamped = Arc::unwrap_or_clone(snapshot);
+        stamped.pitwall.config_hash = self.config.saved.settings.config_hash();
+        let mut line = Vec::with_capacity(64 * 1024);
+        send(
+            &mut line,
+            Response::Snapshot {
+                snapshot: Box::new(stamped),
+            },
+        )?;
+        let bytes: Arc<[u8]> = line.into();
+        cache[slot] = Some(Encoded {
+            seq,
+            line: Arc::clone(&bytes),
+        });
+        Ok(bytes)
+    }
+}
+
+fn bad_request(detail: impl Into<String>) -> Response {
+    Response::Error {
+        error: ProtoError::BadRequest {
+            detail: detail.into(),
+        },
+    }
+}
+
+fn send(writer: &mut impl Write, body: Response) -> io::Result<()> {
+    protocol::write_msg(
+        writer,
+        &Reply {
+            daemon_version: VERSION.to_owned(),
+            schema: SCHEMA,
+            body,
+        },
+    )
+}
+
+fn read_request(reader: &mut BufReader<UnixStream>) -> Result<Option<Request>, ProtoError> {
+    let line: Value = match protocol::read_msg(reader) {
+        Ok(Some(line)) => line,
+        Ok(None) => return Ok(None),
+        Err(err) if err.kind() == io::ErrorKind::InvalidData => {
+            return Err(ProtoError::BadRequest {
+                detail: err.to_string(),
+            });
+        }
+        Err(_) => return Ok(None),
+    };
+    if line.get("v").and_then(Value::as_u64) != Some(u64::from(PROTOCOL)) {
+        return Err(ProtoError::VersionMismatch { daemon: PROTOCOL });
+    }
+    serde_json::from_value::<Envelope>(line)
+        .map(|envelope| Some(envelope.req))
+        .map_err(|err| ProtoError::BadRequest {
+            detail: err.to_string(),
+        })
+}
+
+fn wait_readable(fds: &[libc::c_int], timeout: Option<Duration>) -> io::Result<()> {
+    let mut polls: Vec<libc::pollfd> = fds
+        .iter()
+        .map(|&fd| libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        })
+        .collect();
+    let millis = timeout.map_or(-1, |t| {
+        libc::c_int::try_from(t.as_millis().saturating_add(1)).unwrap_or(libc::c_int::MAX)
+    });
+    let ready = unsafe { libc::poll(polls.as_mut_ptr(), polls.len() as libc::nfds_t, millis) };
+    if ready < 0 {
+        let err = io::Error::last_os_error();
+        if err.kind() != io::ErrorKind::Interrupted {
+            return Err(err);
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn same_user(stream: &UnixStream) -> bool {
+    owner(stream).is_ok_and(|uid| uid == protocol::own_uid())
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn owner(stream: &UnixStream) -> io::Result<u32> {
+    let mut uid = 0;
+    let mut gid = 0;
+    if unsafe { libc::getpeereid(stream.as_raw_fd(), &mut uid, &mut gid) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(uid)
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn owner(stream: &UnixStream) -> io::Result<u32> {
+    let mut cred: libc::ucred = unsafe { std::mem::zeroed() };
+    let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+    let status = unsafe {
+        libc::getsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            (&raw mut cred).cast(),
+            &mut len,
+        )
+    };
+    if status != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(cred.uid)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_peer_is_this_user() {
+        let (a, _b) = UnixStream::pair().unwrap();
+        assert_eq!(owner(&a).unwrap(), protocol::own_uid());
+    }
 }

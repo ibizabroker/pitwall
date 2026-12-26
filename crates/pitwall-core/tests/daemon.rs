@@ -1,0 +1,278 @@
+use std::fs;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use pitwall_core::collector::Demand;
+use pitwall_core::daemon::{Bound, DaemonError, Source};
+use pitwall_core::protocol::{ProtoError, Reply, Response};
+use pitwall_core::snapshot::{ProcScope, Snapshot};
+use pitwall_core::units::UnixMillis;
+use pitwall_core::{DaemonConfig, DaemonSettings};
+
+const FIXTURE: &str = include_str!("fixtures/snapshot-v1.json");
+const IDLE: Duration = Duration::from_secs(60);
+
+#[derive(Default)]
+struct Inner {
+    snapshot: Option<Arc<Snapshot>>,
+    demands: Vec<Demand>,
+
+    clients: u16,
+    stopped: bool,
+}
+
+#[derive(Clone, Default)]
+struct Fixture(Arc<(Mutex<Inner>, Condvar)>);
+
+impl Fixture {
+    fn published() -> Self {
+        let fixture = Self::default();
+        fixture.publish();
+        fixture
+    }
+
+    fn publish(&self) -> u64 {
+        let mut inner = self.0.0.lock().unwrap();
+        let mut snapshot = inner
+            .snapshot
+            .as_deref()
+            .cloned()
+            .unwrap_or_else(unpublished_fixture);
+        snapshot.seq += 1;
+        let seq = snapshot.seq;
+        inner.snapshot = Some(Arc::new(snapshot));
+        self.0.1.notify_all();
+        seq
+    }
+
+    fn stopped(&self) -> bool {
+        self.0.0.lock().unwrap().stopped
+    }
+}
+
+fn scoped(snapshot: &Snapshot, scope: ProcScope) -> Arc<Snapshot> {
+    let mut snapshot = snapshot.clone();
+    snapshot.processes.scope = scope;
+    Arc::new(snapshot)
+}
+
+impl Source for Fixture {
+    fn latest(&self, scope: ProcScope) -> Arc<Snapshot> {
+        let inner = self.0.0.lock().unwrap();
+        match &inner.snapshot {
+            Some(snapshot) => scoped(snapshot, scope),
+            None => scoped(&unpublished_fixture(), scope),
+        }
+    }
+
+    fn wait_newer(&self, after: u64, scope: ProcScope, timeout: Duration) -> Option<Arc<Snapshot>> {
+        let inner = self.0.0.lock().unwrap();
+        let (inner, _) = self
+            .0
+            .1
+            .wait_timeout_while(inner, timeout, |inner| {
+                inner.snapshot.as_ref().is_none_or(|s| s.seq <= after)
+            })
+            .unwrap();
+        let snapshot = inner.snapshot.as_ref()?;
+        (snapshot.seq > after).then(|| scoped(snapshot, scope))
+    }
+
+    fn set_demand(&self, demand: Demand) {
+        self.0.0.lock().unwrap().demands.push(demand);
+    }
+
+    fn set_clients(&self, clients: u16) {
+        self.0.0.lock().unwrap().clients = clients;
+    }
+
+    fn shutdown(&self) {
+        self.0.0.lock().unwrap().stopped = true;
+    }
+}
+
+fn unpublished_fixture() -> Snapshot {
+    let mut snapshot: Snapshot = serde_json::from_str(FIXTURE).unwrap();
+    snapshot.seq = 0;
+    snapshot
+}
+
+fn config() -> DaemonConfig {
+    config_with_idle(IDLE)
+}
+
+fn config_with_idle(idle_exit: Duration) -> DaemonConfig {
+    let settings = DaemonSettings {
+        idle_exit,
+        ..DaemonSettings::default()
+    };
+    DaemonConfig::new(settings, None, UnixMillis(1_000))
+}
+
+fn serve(path: &Path, source: &Fixture, idle: Duration) -> JoinHandle<Result<(), DaemonError>> {
+    let bound = Bound::bind(path, config_with_idle(idle)).unwrap();
+    let source = source.clone();
+    thread::spawn(move || bound.serve(source))
+}
+
+fn socket_in(dir: &tempfile::TempDir) -> PathBuf {
+    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    dir.path().join("daemon.sock")
+}
+
+fn raw(path: &Path, line: &str) -> BufReader<UnixStream> {
+    let mut stream = UnixStream::connect(path).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    stream.write_all(line.as_bytes()).unwrap();
+    BufReader::new(stream)
+}
+
+fn read_line(reader: &mut BufReader<UnixStream>) -> String {
+    let mut line = String::new();
+    reader.read_line(&mut line).unwrap();
+    line
+}
+
+fn read_reply(reader: &mut BufReader<UnixStream>) -> Reply {
+    serde_json::from_str(&read_line(reader)).unwrap()
+}
+
+fn get(path: &Path) -> Snapshot {
+    let line = "{\"v\":1,\"req\":{\"op\":\"get\",\"scope\":\"all\"}}\n";
+    match read_reply(&mut raw(path, line)).body {
+        Response::Snapshot { snapshot } => *snapshot,
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn bad_lines_and_other_protocol_versions_get_an_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = socket_in(&dir);
+    let _daemon = serve(&path, &Fixture::published(), IDLE);
+
+    let reply = read_reply(&mut raw(&path, "{\"v\":2,\"req\":{\"op\":\"teleport\"}}\n"));
+    assert_eq!(
+        reply.body,
+        Response::Error {
+            error: ProtoError::VersionMismatch { daemon: 1 }
+        }
+    );
+
+    for line in ["not json\n", "{\"v\":1,\"req\":{\"op\":\"teleport\"}}\n"] {
+        let reply = read_reply(&mut raw(&path, line));
+        assert!(
+            matches!(
+                reply.body,
+                Response::Error {
+                    error: ProtoError::BadRequest { .. }
+                }
+            ),
+            "{line}"
+        );
+    }
+}
+
+#[test]
+fn shutdown_closes_the_socket_and_stops_the_source() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = socket_in(&dir);
+    let source = Fixture::published();
+    let daemon = serve(&path, &source, IDLE);
+
+    let mut rest = String::new();
+    raw(&path, "{\"v\":1,\"req\":{\"op\":\"shutdown\"}}\n")
+        .read_to_string(&mut rest)
+        .unwrap();
+    daemon.join().unwrap().unwrap();
+    assert!(!path.exists());
+    assert!(source.stopped());
+}
+
+#[test]
+fn an_idle_daemon_exits_after_the_last_answer() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = socket_in(&dir);
+    let source = Fixture::published();
+    let idle = Duration::from_millis(300);
+    let daemon = serve(&path, &source, idle);
+
+    let asked = Instant::now();
+    get(&path);
+    daemon.join().unwrap().unwrap();
+    assert!(asked.elapsed() >= idle);
+    assert!(!path.exists());
+}
+
+#[test]
+fn one_daemon_per_socket_and_a_stale_socket_is_replaced() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = socket_in(&dir);
+    drop(std::os::unix::net::UnixListener::bind(&path).unwrap());
+    assert!(path.exists());
+
+    let _daemon = serve(&path, &Fixture::published(), IDLE);
+    assert!(matches!(
+        Bound::bind(&path, config()),
+        Err(DaemonError::AlreadyRunning)
+    ));
+    assert_eq!(get(&path).seq, 1);
+}
+
+#[test]
+fn a_daemon_leaves_the_socket_of_the_one_that_replaced_its_folder() {
+    let dir = tempfile::tempdir().unwrap();
+    let run = dir.path().join("run");
+    let path = run.join("daemon.sock");
+    let old = serve(&path, &Fixture::published(), IDLE);
+    let mut to_old = UnixStream::connect(&path).unwrap();
+    fs::remove_dir_all(&run).unwrap();
+    let _new = serve(&path, &Fixture::published(), IDLE);
+
+    to_old
+        .write_all(b"{\"v\":1,\"req\":{\"op\":\"shutdown\"}}\n")
+        .unwrap();
+    old.join().unwrap().unwrap();
+    assert!(path.exists(), "the new daemon lost its socket");
+    assert_eq!(get(&path).seq, 1);
+}
+
+#[test]
+fn a_file_that_is_not_a_socket_is_left_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("notes.txt");
+    fs::write(&path, "keep me").unwrap();
+    assert!(Bound::bind(&path, config()).is_err());
+    assert_eq!(fs::read_to_string(&path).unwrap(), "keep me");
+}
+
+#[test]
+fn a_socket_dir_that_is_a_link_or_open_to_others_is_refused_and_left_as_it_was() {
+    let dir = tempfile::tempdir().unwrap();
+    let shared = dir.path().join("shared");
+    fs::create_dir(&shared).unwrap();
+    fs::set_permissions(&shared, fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(matches!(
+        Bound::bind(&shared.join("daemon.sock"), config()),
+        Err(DaemonError::UnsafeSocketDir)
+    ));
+    let mode = fs::metadata(&shared).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o755);
+
+    let private = dir.path().join("private");
+    fs::create_dir(&private).unwrap();
+    fs::set_permissions(&private, fs::Permissions::from_mode(0o700)).unwrap();
+    let link = dir.path().join("link");
+    std::os::unix::fs::symlink(&private, &link).unwrap();
+    assert!(matches!(
+        Bound::bind(&link.join("daemon.sock"), config()),
+        Err(DaemonError::UnsafeSocketDir)
+    ));
+}
