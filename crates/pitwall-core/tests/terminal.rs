@@ -1,6 +1,11 @@
+use std::fs::Permissions;
+use std::os::unix::fs::PermissionsExt;
+use std::path::PathBuf;
+use std::process::Command;
+
 use pitwall_core::collector::AllowedEnv;
 use pitwall_core::snapshot::{Mux, TerminalApp, TerminalRef};
-use pitwall_core::terminal::{Attempt, JumpOutcome, detect, jump};
+use pitwall_core::terminal::{Attempt, JumpLevel, JumpOutcome, detect, jump};
 
 fn env(vars: &[(&str, &str)]) -> AllowedEnv {
     AllowedEnv::from_vars(vars.iter().map(|(k, v)| (*k, *v)))
@@ -212,4 +217,67 @@ fn an_unreachable_terminal_falls_back_to_text() {
             location: "an unknown terminal (/dev/ttys007)".into(),
         }
     );
+}
+
+fn alone_with(test: &str, programs: &[(&str, &str)]) -> Option<PathBuf> {
+    const MARK: &str = "PITWALL_TEST_STAND_INS";
+    if let Some(dir) = std::env::var_os(MARK) {
+        return Some(dir.into());
+    }
+    let dir = tempfile::tempdir().unwrap();
+    for (name, body) in programs {
+        let path = dir.path().join(name);
+        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(&path, Permissions::from_mode(0o755)).unwrap();
+    }
+    let mut again = Command::new(std::env::current_exe().unwrap());
+    again.args(["--exact", test]).env(MARK, dir.path());
+    again.env("PATH", dir.path());
+    for name in ["DISPLAY", "WAYLAND_DISPLAY", "SWAYSOCK"] {
+        again.env_remove(name);
+    }
+    again.env_remove("HYPRLAND_INSTANCE_SIGNATURE");
+    assert!(again.status().unwrap().success());
+    None
+}
+
+fn go_to(app: TerminalApp) -> JumpOutcome {
+    let target = TerminalRef {
+        app,
+        mux: None,
+        tty: Some("/dev/ttys004".into()),
+    };
+    jump(&target, &Attempt::default())
+}
+
+#[test]
+fn a_rex_pane_in_another_rex_session_is_found() {
+    let test = "a_rex_pane_in_another_rex_session_is_found";
+    let rex = r#"case "$*" in *"-s there"*) ;; *) exit 1 ;; esac"#;
+    let programs = [("rex", rex), ("osascript", "echo found")];
+    if alone_with(test, &programs).is_none() {
+        return;
+    }
+    let outcome = go_to(TerminalApp::Rex {
+        block: "there".into(),
+    });
+    let JumpOutcome::Focused { level } = outcome else {
+        panic!("{outcome:?}");
+    };
+    assert_eq!(level, JumpLevel::Pane);
+}
+
+#[test]
+fn rex_is_told_to_show_the_session_that_holds_the_pane() {
+    let test = "rex_is_told_to_show_the_session_that_holds_the_pane";
+    let rex = r#"case "$1" in session) echo '{"session_id":"session:0a1b"}' ;; esac"#;
+    let shows = r#"case "$*" in *"show s"*"-- 0a1b") echo found ;; *) exit 1 ;; esac"#;
+    let programs = [("rex", rex), ("osascript", shows)];
+    if !cfg!(target_os = "macos") || alone_with(test, &programs).is_none() {
+        return;
+    }
+    let there = JumpOutcome::Focused {
+        level: JumpLevel::Pane,
+    };
+    assert_eq!(go_to(TerminalApp::Rex { block: "b".into() }), there);
 }
