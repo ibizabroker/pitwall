@@ -3,7 +3,7 @@ use pitwall_core::snapshot::Session;
 use ratatui::layout::Rect;
 
 use super::started::Started;
-use super::{State, kit, top};
+use super::{State, kit, top, web};
 use crate::tui::actions::{self, Action, StopPlan, Target};
 use crate::tui::screens::{World, words};
 use crate::tui::ui::{Fill, Kind, Surface, Tone, Ui, layout};
@@ -26,7 +26,11 @@ pub fn draw(ui: &mut Ui, area: Rect, session: &Session, state: &State, world: &W
         started: Started::new(session, state, world),
         gap: u16::from(ui.size.height >= 30),
     };
-    page.draw(ui, area);
+    if area.width >= 116 {
+        page.draw_columns(ui, area);
+    } else {
+        page.draw_stacked(ui, area);
+    }
 }
 
 struct Page<'a, 'w> {
@@ -60,17 +64,41 @@ impl Page<'_, '_> {
         }
     }
 
-    fn draw(&self, ui: &mut Ui, area: Rect) {
+    fn draw_stacked(&self, ui: &mut Ui, area: Rect) {
         let done = self.done_rows(area);
-        let others = self.head_rows(area) + done + 1;
+        let pair = area.width >= 76;
+        let web = web::height(self.session).min(if pair { 12 } else { 8 });
+        let others = self.head_rows(area) + web + 1 + done + 1;
         let room = PAGE_ROWS.max(area.height).saturating_sub(others);
         let list = self.started.height(room, area.width, self.world);
         let area = ui.at_least(area, others + list);
         let mut area = self.draw_head(ui, area);
         self.started.draw(ui, take(&mut area, list), self.world);
+        let web = take(&mut area, web);
+        web::draw(ui, web, self.session, self.world);
         if done > 0 {
             draw_done(ui, take(&mut area, done), self.session, self.world);
         }
+    }
+
+    fn draw_columns(&self, ui: &mut Ui, area: Rect) {
+        let done = self.done_rows(area);
+        let web = web::height(self.session);
+        let side = (area.width * 38 / 128).min(46);
+        let left = self.started.height(14, 0, self.world) + 1 + done;
+        let right = web.min(11);
+        let area = ui.at_least(area, self.head_rows(area) + left.max(right));
+        let area = self.draw_head(ui, area);
+        let room = area.height.saturating_sub(done + 1);
+        let (rest, mut right) = layout::right(area, side);
+        let mut left = layout::right(rest, 2).0;
+        let list = self.started.height(room, left.width, self.world);
+        self.started.draw(ui, take(&mut left, list), self.world);
+        if done > 0 {
+            draw_done(ui, take(&mut left, done), self.session, self.world);
+        }
+        let web = take(&mut right, web);
+        web::draw(ui, web, self.session, self.world);
     }
 }
 
