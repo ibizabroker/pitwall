@@ -1,5 +1,6 @@
 use pitwall_core::Snapshot;
-use pitwall_core::snapshot::Session;
+use pitwall_core::snapshot::{Process, Session};
+use pitwall_core::units::{Bytes, Cores, Pid};
 
 use super::*;
 use crate::tui::History;
@@ -82,6 +83,40 @@ impl Rig {
             shell => Some(shell),
         }
     }
+
+    fn session(&mut self) -> &mut Session {
+        let agent = self.state.agent;
+        let sessions = std::sync::Arc::make_mut(&mut self.snapshot.sessions);
+        sessions
+            .iter_mut()
+            .find(|s| Some(s.agent) == agent)
+            .unwrap()
+    }
+
+    fn start(&mut self, pid: u32, exe: &str, args: &str) -> ProcKey {
+        let key = ProcKey {
+            pid: Pid(pid),
+            start: 1_797_999_000_000_000,
+        };
+        let like = self.snapshot.processes.rows[0].clone();
+        let rows = &mut self.snapshot.processes.rows;
+        rows.push(Process {
+            key,
+            exe: exe.into(),
+            args: Some(args.into()),
+            cpu: Cores(0.28),
+            mem: Bytes(3 << 20),
+            ..like
+        });
+        rows.sort_by_key(|row| row.key);
+        self.session().descendants.push(key);
+        key
+    }
+}
+
+fn row<'s>(screen: &'s str, label: &str) -> &'s str {
+    let found = screen.lines().find(|line| line.contains(label));
+    found.unwrap_or_else(|| panic!("no {label:?} on screen:\n{screen}"))
 }
 
 #[test]
@@ -127,6 +162,79 @@ fn how_the_jump_stands_is_said_under_the_button_and_only_for_its_own_agent() {
 }
 
 #[test]
+fn helper_shells_share_a_row_until_it_is_clicked() {
+    let mut rig = Rig::open("shop");
+    for pid in [5001, 5002, 5003] {
+        rig.start(pid, "zsh", "");
+    }
+    let screen = rig.screen();
+    let folded = row(&screen, "3 helper shells");
+    assert!(folded.contains("6%") && folded.contains("9 MB"), "{folded}");
+    assert_eq!(screen.matches("  3 MB").count(), 0);
+    rig.click("3 helper shells");
+    assert_eq!(rig.screen().matches("  3 MB").count(), 3);
+    rig.click("3 helper shells");
+    assert_eq!(rig.screen().matches("  3 MB").count(), 0);
+}
+
+#[test]
+fn the_rows_add_up_to_the_session() {
+    let mut rig = Rig::open("shop");
+    for pid in [5001, 5002] {
+        rig.start(pid, "zsh", "");
+        rig.start(pid + 100, "npx", "@modelcontextprotocol/server-github");
+    }
+    let screen = rig.screen();
+    assert!(row(&screen, "Claude itself").contains("584 MB"));
+    assert!(row(&screen, "Dev server").contains("240 MB"));
+    assert!(row(&screen, "3 tool servers").contains("96 MB"));
+    assert!(row(&screen, "2 helper shells").contains("6 MB"));
+    let total = screen.lines().any(|line| line.contains("926 MB"));
+    assert!(total, "the card at the top shows the sum:\n{screen}");
+}
+
+#[test]
+fn a_click_on_a_row_picks_it_and_stop_asks_about_that_one_only() {
+    let mut rig = Rig::open("shop");
+    let vite = rig.session().descendants[0];
+    let cargo = rig.start(5001, "cargo", "test");
+    assert_eq!(rig.click("  Stop"), Some(Action::AskStop(vec![vite])));
+    let title = "Tests";
+    assert_eq!(rig.click(title), None);
+    assert_eq!(rig.click("  Stop"), Some(Action::AskStop(vec![cargo])));
+    let order: Vec<Action> = rig.bench.hits.order().into_iter().cloned().collect();
+    let at = |action: &Action| order.iter().position(|a| a == action).unwrap();
+    let picked = at(&Action::OneSession(Msg::Pick(cargo)));
+    assert_eq!(
+        picked + 1,
+        at(&Action::AskStop(vec![cargo])),
+        "Down reaches Stop"
+    );
+
+    rig.snapshot.processes.rows.retain(|p| p.key != cargo);
+    assert_eq!(rig.click("  Stop"), Some(Action::AskStop(vec![vite])));
+}
+
+#[test]
+fn stopping_the_session_asks_about_the_agent() {
+    let mut rig = Rig::open("shop");
+    let agent = rig.state.agent.unwrap();
+    assert!(
+        rig.screen()
+            .contains("Stops Claude and the 2 programs it started.")
+    );
+    let ask = Some(Action::AskStop(vec![agent]));
+    assert_eq!(rig.click("Stop session"), ask);
+    let mut ended = Rig::open("blog");
+    let agent = ended.state.agent.unwrap();
+    let screen = ended.screen();
+    assert!(screen.contains("blog has ended") && screen.contains("It left 1 program on."));
+    assert!(!screen.contains("Go to it") && !screen.contains("Stop session"));
+    let ask = Some(Action::AskStop(vec![agent]));
+    assert_eq!(ended.click("Stop what it left"), ask);
+}
+
+#[test]
 fn a_session_that_goes_away_is_named_and_offers_the_way_back() {
     let mut rig = Rig::open("shop");
     rig.screen();
@@ -135,4 +243,29 @@ fn a_session_that_goes_away_is_named_and_offers_the_way_back() {
     assert!(rig.screen().contains("shop has ended"));
     assert_eq!(rig.click("See all agents"), Some(Action::Go(View::Agents)));
     assert_eq!(rig.click("← Back"), Some(Action::Back));
+}
+
+#[test]
+fn stopping_names_the_other_agents_and_the_unsaved_work_the_dialog_lists() {
+    let mut rig = Rig::open("shop");
+    let agent = rig.state.agent.unwrap();
+    let other = Rig::open("pitwall").state.agent.unwrap();
+    let rows = &mut rig.snapshot.processes.rows;
+    let child = rows.iter_mut().find(|row| row.key == other).unwrap();
+    child.ppid = agent.pid;
+    child.key.start = agent.start + 1;
+    let child = child.key;
+    let sessions = std::sync::Arc::make_mut(&mut rig.snapshot.sessions);
+    sessions
+        .iter_mut()
+        .find(|s| s.agent == other)
+        .unwrap()
+        .agent = child;
+    rig.start(5001, "Code", "");
+    let plan = crate::tui::actions::plan(501, &rig.snapshot, &[agent]).unwrap();
+    let programs = plan.targets().len() - 1;
+    let screen = rig.screen();
+    let said = format!("the {programs} programs it started, 1 other agent");
+    assert!(screen.contains(&said), "{screen}");
+    assert!(screen.contains("Unsaved work"), "{screen}");
 }

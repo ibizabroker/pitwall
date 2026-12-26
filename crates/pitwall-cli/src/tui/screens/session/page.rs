@@ -1,22 +1,121 @@
+use pitwall_core::names::ProcessKind::App;
 use pitwall_core::snapshot::Session;
 use ratatui::layout::Rect;
 
-use super::{State, top};
-use crate::tui::actions::Action;
-use crate::tui::screens::World;
-use crate::tui::ui::{Kind, Ui, layout};
+use super::started::Started;
+use super::{State, kit, top};
+use crate::tui::actions::{self, Action, StopPlan, Target};
+use crate::tui::screens::{World, words};
+use crate::tui::ui::{Fill, Kind, Surface, Tone, Ui, layout};
+
+const PAGE_ROWS: u16 = 64;
+const DONE: u16 = 5;
+const DONE_NARROW: u16 = 9;
+
+fn take(area: &mut Rect, rows: u16) -> Rect {
+    let (head, rest) = layout::top(*area, rows);
+    *area = layout::top(rest, 1).1;
+    head
+}
 
 pub fn draw(ui: &mut Ui, area: Rect, session: &Session, state: &State, world: &World) {
-    let gap = u16::from(ui.size.height >= 30);
-    let rows = top::height(session, state, world, area.width);
-    let area = ui.at_least(area, 1 + gap + 4 + rows);
-    let (back, area) = layout::top(area, 1 + gap);
-    draw_back(ui, back);
-    let area = top::draw_headline(ui, area, session, world);
-    top::draw(ui, layout::top(area, rows).0, session, state, world);
+    let page = Page {
+        session,
+        state,
+        world,
+        started: Started::new(session, state, world),
+        gap: u16::from(ui.size.height >= 30),
+    };
+    page.draw(ui, area);
+}
+
+struct Page<'a, 'w> {
+    session: &'a Session,
+    state: &'a State,
+    world: &'a World<'w>,
+    started: Started<'w>,
+    gap: u16,
+}
+
+impl Page<'_, '_> {
+    fn head_rows(&self, area: Rect) -> u16 {
+        1 + self.gap + 4 + top::height(self.session, self.state, self.world, area.width) + 1
+    }
+
+    fn draw_head(&self, ui: &mut Ui, area: Rect) -> Rect {
+        let (back, area) = layout::top(area, 1 + self.gap);
+        draw_back(ui, back);
+        let mut area = top::draw_headline(ui, area, self.session, self.world);
+        let rows = top::height(self.session, self.state, self.world, area.width);
+        let card = take(&mut area, rows);
+        top::draw(ui, card, self.session, self.state, self.world);
+        area
+    }
+
+    fn done_rows(&self, area: Rect) -> u16 {
+        match (actions::is_live(self.session), area.width >= 76) {
+            (false, _) => 0,
+            (true, true) => DONE,
+            (true, false) => DONE_NARROW,
+        }
+    }
+
+    fn draw(&self, ui: &mut Ui, area: Rect) {
+        let done = self.done_rows(area);
+        let others = self.head_rows(area) + done + 1;
+        let room = PAGE_ROWS.max(area.height).saturating_sub(others);
+        let list = self.started.height(room, area.width, self.world);
+        let area = ui.at_least(area, others + list);
+        let mut area = self.draw_head(ui, area);
+        self.started.draw(ui, take(&mut area, list), self.world);
+        if done > 0 {
+            draw_done(ui, take(&mut area, done), self.session, self.world);
+        }
+    }
 }
 
 pub fn draw_back(ui: &mut Ui, area: Rect) {
     let at = layout::left(layout::row(area, 0), 10).0;
     ui.button(at, "← Back", Kind::Plain, Action::Back);
+}
+
+fn draw_done(ui: &mut Ui, area: Rect, session: &Session, world: &World) {
+    let inner = ui.card(area, Surface::Card);
+    let agent = words::agent_name(session.harness);
+    let what = match actions::plan(world.me, world.snapshot, &[session.agent]) {
+        Some(plan) => stops(&plan, agent),
+        None => format!("Stops {agent}."),
+    };
+    let (words, button) = if area.height == DONE {
+        let (words, button) = layout::right(inner, 18);
+        (layout::right(words, 2).0, button)
+    } else {
+        layout::bottom(inner, 3)
+    };
+    let title = layout::row(words, 0);
+    ui.text(title, "Done with this session?", Tone::Ink.bold());
+    ui.paragraph(layout::top(words, 1).1, &what, Tone::Mute);
+    let button = layout::left(button, 18).0;
+    let stop = Action::AskStop(vec![session.agent]);
+    kit::quiet_danger(ui, button, "Stop session", Fill::Raised, stop);
+}
+
+fn stops(plan: &StopPlan, agent: &str) -> String {
+    let programs = match plan.targets().len().saturating_sub(1) {
+        0 => String::new(),
+        1 => " and the 1 program it started".into(),
+        count => format!(" and the {count} programs it started"),
+    };
+    let agents = match plan.live_agents().saturating_sub(1) {
+        0 => String::new(),
+        1 => ", 1 other agent included".into(),
+        count => format!(", {count} other agents included"),
+    };
+    let unsaved = |target: &Target| words::if_stopped(target.kind) == words::if_stopped(App);
+    let files = if plan.targets().iter().any(unsaved) {
+        "Unsaved work may be lost."
+    } else {
+        "Your files stay."
+    };
+    format!("Stops {agent}{programs}{agents}. {files}")
 }

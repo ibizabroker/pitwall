@@ -398,15 +398,14 @@ fn a_result_that_its_own_page_shows_is_read_there() {
 fn open_stop_for_a_live_session(rig: &mut Rig, world: &World) {
     let agent = world.snapshot.sessions[0].agent;
     rig.shell.apply(Action::Session(agent), world);
-    rig.shell.apply(Action::AskStop(vec![agent]), world);
+    rig.click("Stop session", world);
     assert_eq!(rig.shell.top(), Screen::Stop);
 }
 
 fn open_stop_for_a_helper(rig: &mut Rig, world: &World) -> (u16, u16) {
-    let session = &world.snapshot.sessions[0];
-    rig.shell.apply(Action::Session(session.agent), world);
-    let helper = Action::AskStop(vec![session.descendants[0]]);
-    rig.shell.apply(helper, world);
+    let agent = world.snapshot.sessions[0].agent;
+    rig.shell.apply(Action::Session(agent), world);
+    rig.click(" Stop  ", world);
     assert_eq!(rig.shell.top(), Screen::Stop);
     rig.draw(world);
     let confirm = Action::StopDialog(crate::tui::screens::stop::Msg::Confirm);
@@ -467,6 +466,27 @@ fn the_dialog_says_that_it_is_stopping_and_then_what_came_of_it() {
         rig.shell.settled_at = Instant::now();
         rig.key(KeyCode::Enter, world);
         assert_eq!(rig.shell.top(), Screen::Session, "Enter closes it");
+    });
+}
+
+#[test]
+fn a_stop_that_is_done_closes_its_dialog_by_itself() {
+    with_world(|world| {
+        let mut rig = Rig::new(132, 40);
+        let plan = confirm_stop(&mut rig, world);
+        let before = rig.shell.resume.clone();
+        assert!(before.is_some());
+        let (stage, said) = (Stage::Done, "Stopped node.".to_string());
+        rig.shell.stopped(Stopped { plan, stage, said });
+        assert_eq!(rig.shell.top(), Screen::Session);
+        assert_eq!(rig.shell.pointer.focus, before);
+        assert!(rig.footer(world).contains("Stopped node."));
+        rig.key(KeyCode::Esc, world);
+        assert_eq!(rig.shell.top(), Screen::Session, "Esc was for the dialog");
+        rig.shell.settled_at = Instant::now();
+        rig.key(KeyCode::Esc, world);
+        assert_eq!(rig.shell.top(), Screen::Tab(View::Machine));
+        assert!(rig.footer(world).contains("Stopped node."), "not read yet");
     });
 }
 
@@ -610,8 +630,7 @@ fn a_stop_goes_on_without_its_dialog_and_no_second_one_is_sent() {
         let plan = confirm_stop(&mut rig, world);
         rig.key(KeyCode::Esc, world);
         assert!(rig.footer(world).contains("Stopping "));
-        let helper = world.snapshot.sessions[0].descendants[0];
-        rig.shell.apply(Action::AskStop(vec![helper]), world);
+        rig.click(" Stop  ", world);
         let same = rig.draw(world).join("\n");
         assert!(same.contains("You can close this"), "the same stop: {same}");
         let again = Action::Stop(plan.clone());
@@ -649,6 +668,41 @@ fn a_click_where_the_red_button_was_does_nothing_once_the_dialog_is_gone() {
         rig.shell.on_event(Event::Resize(80, 24), Some(world));
         let sent = click_at(&mut rig, stop, world);
         assert_eq!(sent, Flow::Continue, "resized, no frame in between");
+    });
+}
+
+#[test]
+fn enter_on_a_fresh_stop_dialog_stops_nothing_and_the_focus_goes_back() {
+    with_world(|world| {
+        let mut rig = Rig::new(132, 40);
+        open_stop_for_a_helper(&mut rig, world);
+        let row = rig.shell.resume.clone();
+        assert!(matches!(row, Some(Action::AskStop(_))));
+        assert_eq!(rig.key(KeyCode::Enter, world), Flow::Continue);
+        assert_eq!(rig.shell.top(), Screen::Session);
+        assert_eq!(rig.shell.pointer.focus, row);
+    });
+}
+
+#[test]
+fn the_stop_session_button_keeps_the_focus_when_the_agent_starts_something() {
+    with_world(|world| {
+        let mut rig = Rig::new(132, 40);
+        let agent = world.snapshot.sessions[0].agent;
+        rig.shell.apply(Action::Session(agent), world);
+        rig.click("Stop session", world);
+        rig.key(KeyCode::Esc, world);
+        let focus = rig.shell.pointer.focus.clone();
+        let mut later = world.snapshot.clone();
+        std::sync::Arc::make_mut(&mut later.sessions)[0]
+            .descendants
+            .pop();
+        let world = &World {
+            snapshot: &later,
+            ..*world
+        };
+        rig.draw(world);
+        assert!(focus.is_some_and(|focus| rig.shell.hits.find(&focus).is_some()));
     });
 }
 
