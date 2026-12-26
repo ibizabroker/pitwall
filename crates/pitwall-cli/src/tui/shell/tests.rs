@@ -348,8 +348,8 @@ fn a_session_tells_a_result_once_and_always_in_sight() {
         let session = world.snapshot.sessions.iter().find(|s| !s.ports.is_empty());
         let agent = session.unwrap().agent;
         let sizes = [(40, 12), (80, 24), (208, 72)];
-        let about = About::Jump(agent);
-        for (width, height) in sizes {
+        let abouts = [About::Visit(agent, 3000), About::Jump(agent)];
+        for ((width, height), about) in sizes.iter().flat_map(|s| abouts.map(|a| (*s, a))) {
             let mut rig = Rig::new(width, height);
             rig.shell.apply(Action::Session(agent), world);
             let (stage, said) = (Stage::Failed, "Couldn't open it.".into());

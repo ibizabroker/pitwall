@@ -36,6 +36,7 @@ impl Rig {
             size: Size::of(204, 50),
         };
         rig.send(Msg::Shown);
+        rig.state.browser = None;
         rig
     }
 
@@ -258,6 +259,48 @@ fn an_address_says_who_can_reach_it() {
     assert_eq!(screen.matches("localhost:3000").count(), 1, "{screen}");
     assert!(screen.contains("Open to your network"));
     assert!(screen.contains("Only on this computer"));
+}
+
+#[test]
+fn visit_opens_the_address_and_is_drawn_only_when_it_can() {
+    let mut rig = Rig::open("shop");
+    assert!(!rig.screen().contains("Visit"), "there is no browser");
+    rig.state.browser = Some("/browser".into());
+    let agent = rig.state.agent.unwrap();
+    let visit = Action::Visit(agent, 3000, "/browser".into());
+    assert_eq!(rig.click("Visit"), Some(visit));
+    for (stage, said) in [
+        (Stage::Busy, "Opening localhost:3000…"),
+        (Stage::Failed, "Couldn't open localhost:3000"),
+    ] {
+        rig.told(About::Visit(agent, 3000), stage, said);
+        assert!(rig.screen().contains(said));
+    }
+    for port in &mut rig.session().ports {
+        port.owner = agent;
+    }
+    let screen = rig.screen();
+    assert!(screen.contains("Port 3000, used by Claude"), "{screen}");
+    assert!(!screen.contains("Visit"));
+}
+
+#[test]
+fn a_browser_is_used_only_where_the_user_would_see_it() {
+    let none = |_: &str| None;
+    let over_ssh = |name: &str| (name == "SSH_CONNECTION").then(|| "10.0.0.2 22".to_owned());
+    let open = PathBuf::from("/usr/bin/open");
+    assert_eq!(web::browser(Os::Macos, none), Some(open));
+    assert_eq!(web::browser(Os::Macos, over_ssh), None);
+    assert_eq!(web::browser(Os::Linux, none), None);
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("xdg-open"), "").unwrap();
+    let desktop = |name: &str| match name {
+        "DISPLAY" => Some(":0".to_owned()),
+        "PATH" => Some(dir.path().display().to_string()),
+        _ => None,
+    };
+    let found = Some(dir.path().join("xdg-open"));
+    assert_eq!(web::browser(Os::Linux, desktop), found);
 }
 
 #[test]

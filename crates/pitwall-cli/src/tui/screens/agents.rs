@@ -62,13 +62,15 @@ pub fn update(state: &mut State, msg: Msg, world: &World) -> Option<Action> {
             state.touched.take();
         }
         Msg::Told(news) => {
-            let About::Jump(agent) = news.about;
-            state.jumped = Some(Jumped {
-                agent,
-                busy: news.is_busy(),
-                said: news.said,
-                at: world.now(),
-            });
+            state.jumped = match news.about {
+                About::Jump(agent) => Some(Jumped {
+                    agent,
+                    busy: news.is_busy(),
+                    said: news.said,
+                    at: world.now(),
+                }),
+                About::Visit(..) => None,
+            };
         }
         Msg::CloseResult => state.jumped = None,
         Msg::Program { agent, .. } => return Some(Action::Session(agent)),

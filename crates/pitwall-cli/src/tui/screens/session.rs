@@ -6,6 +6,7 @@ mod top;
 mod web;
 
 use std::cell::Cell;
+use std::path::PathBuf;
 
 use pitwall_core::snapshot::ProcKey;
 use ratatui::layout::Rect;
@@ -23,6 +24,7 @@ pub struct State {
     name: Option<String>,
     picked: Option<ProcKey>,
     unfolded: Vec<Fold>,
+    browser: Option<PathBuf>,
     told: Option<News>,
     opened: Cell<bool>,
 }
@@ -32,6 +34,7 @@ pub enum Msg {
     Shown,
     Pick(ProcKey),
     Unfold(Fold),
+    Visit(u16),
     Told(News),
 }
 
@@ -73,6 +76,7 @@ pub fn update(state: &mut State, msg: Msg, world: &World) -> Option<Action> {
                 agent: state.agent,
                 name: session.map(session_name),
                 told: state.told.take(),
+                browser: web::browser(world.snapshot.host.os, |name| std::env::var(name).ok()),
                 opened: Cell::new(true),
                 ..State::default()
             }
@@ -84,6 +88,11 @@ pub fn update(state: &mut State, msg: Msg, world: &World) -> Option<Action> {
             }
             None => state.unfolded.push(fold),
         },
+        Msg::Visit(port) => {
+            let (browser, session) = (state.browser.clone()?, session?);
+            let open = session.ports.iter().any(|open| open.port == port);
+            return open.then_some(Action::Visit(session.agent, port, browser));
+        }
         Msg::Told(news) => state.told = Some(news),
     }
     None

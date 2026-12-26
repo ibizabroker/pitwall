@@ -75,7 +75,7 @@ impl Page<'_, '_> {
         let mut area = self.draw_head(ui, area);
         self.started.draw(ui, take(&mut area, list), self.world);
         let web = take(&mut area, web);
-        web::draw(ui, web, self.session, self.world);
+        web::draw(ui, web, self.session, self.state, self.world);
         if done > 0 {
             draw_done(ui, take(&mut area, done), self.session, self.world);
         }
@@ -98,7 +98,7 @@ impl Page<'_, '_> {
             draw_done(ui, take(&mut left, done), self.session, self.world);
         }
         let web = take(&mut right, web);
-        web::draw(ui, web, self.session, self.world);
+        web::draw(ui, web, self.session, self.state, self.world);
     }
 }
 
