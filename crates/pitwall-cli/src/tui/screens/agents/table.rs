@@ -267,7 +267,7 @@ pub fn draw(ui: &mut Ui, area: Rect, agents: &[Who], world: &World) {
         .map(|who| world.share(world.load(who.session).0));
     let top = busiest.fold(FULL_BAR, f32::max);
     let head = layout::row(inner, 0);
-    ui.text(at(head, 0, DOT + columns.name), "Project", Tone::Ink.bold());
+    ui.text(at(head, 0, DOT + columns.name), "Running", Tone::Ink.bold());
     if scrolls && pitch < 4 {
         ui.rule(layout::row(inner, 1));
     }

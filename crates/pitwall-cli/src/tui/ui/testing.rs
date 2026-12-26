@@ -45,6 +45,7 @@ impl Bench {
             under: &mut self.under,
             extent: 0,
             marks: Vec::new(),
+            told: None,
         };
         draw(&mut ui);
         (ui.marks, ui.extent)

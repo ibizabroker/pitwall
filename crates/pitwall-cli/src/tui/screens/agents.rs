@@ -1,19 +1,67 @@
+mod cards;
 mod empty;
 mod table;
 pub(super) mod who;
 
 use pitwall_core::snapshot::ProcKey;
+use pitwall_core::units::UnixMillis;
 use ratatui::layout::Rect;
 
 use super::{Demand, World, words};
 use crate::tui::actions::Action;
+use crate::tui::errands::{About, News};
 use crate::tui::ui::{Cols, Tone, Ui, layout};
 use who::{Agents, Who};
 
+const RESULT_STAYS_MS: u64 = 60_000;
 const WARM_UP_MS: u64 = 600_000;
 
-pub fn demand() -> Demand {
+#[derive(Default)]
+pub struct State {
+    jumped: Option<Jumped>,
+}
+
+struct Jumped {
+    agent: ProcKey,
+    said: String,
+    busy: bool,
+    at: UnixMillis,
+}
+
+impl Jumped {
+    fn stays(&self, world: &World) -> bool {
+        self.busy || world.now().0.saturating_sub(self.at.0) < RESULT_STAYS_MS
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Msg {
+    Shown,
+    Told(News),
+    CloseResult,
+}
+
+pub fn demand(_state: &State) -> Demand {
     Demand::SESSIONS
+}
+
+pub fn update(state: &mut State, msg: Msg, world: &World) -> Option<Action> {
+    match msg {
+        Msg::Shown => {
+            state.jumped.take_if(|jumped| !jumped.busy);
+        }
+        Msg::Told(news) => {
+            let About::Jump(agent) = news.about;
+            state.jumped = Some(Jumped {
+                agent,
+                busy: news.is_busy(),
+                said: news.said,
+                at: world.now(),
+            });
+        }
+        Msg::CloseResult => state.jumped = None,
+    }
+    None
 }
 
 fn go_to(agent: ProcKey) -> Action {
@@ -27,7 +75,11 @@ fn plural(n: usize, one: &str, many: &str) -> String {
     }
 }
 
-pub fn draw(ui: &mut Ui, area: Rect, world: &World) {
+fn spaced(rows: u16) -> u16 {
+    if rows == 0 { 0 } else { rows + 1 }
+}
+
+pub fn draw(ui: &mut Ui, area: Rect, state: &State, world: &World) {
     let agents = Agents::of(world);
     let body = headline(ui, area, &agents, world);
     if agents.is_empty() {
@@ -35,10 +87,17 @@ pub fn draw(ui: &mut Ui, area: Rect, world: &World) {
         empty::draw(ui, body, world);
         return;
     }
-    let all: Vec<Who> = agents.waiting.into_iter().chain(agents.running).collect();
-    let body = ui.at_least(body, table::least(all.len()));
-    let rows = table::rows(ui, body.height + 1, all.len());
-    table::draw(ui, layout::top(body, rows).0, &all, world);
+    let cards = cards::Cards::plan(ui.size, body, &agents, state, world);
+    let least = table::least(agents.running.len());
+    let body = ui.at_least(body, (cards.rows() + spaced(least)).max(1) - 1);
+
+    let (bands, rest) = layout::top(body, cards.band_rows());
+    cards.draw_bands(ui, bands, &agents, world);
+    let main = cards.draw_rest(ui, rest, &agents, world);
+
+    let table_rows = table::rows(ui, main.height + 1, agents.running.len());
+    let at = layout::top(main, table_rows).0;
+    table::draw(ui, at, &agents.running, world);
 }
 
 fn headline(ui: &mut Ui, area: Rect, agents: &Agents, world: &World) -> Rect {

@@ -11,7 +11,7 @@ use super::Flow;
 use super::actions::{self, Action};
 use super::cost::OwnCost;
 use super::errands::{Errand, News, Stage};
-use super::screens::{Overlay, Screen, Screens, View, World, words};
+use super::screens::{Overlay, Screen, Screens, View, World, agents, words};
 use super::stopping::Stopped;
 use super::ui::hit::{HitMap, Memory, Pointer};
 use super::ui::{
@@ -35,6 +35,7 @@ pub struct Shell {
     memory: Memory,
     scroll: u16,
     body_rows: u16,
+    told_in_sight: bool,
     pub focused: bool,
     pub online: bool,
     pub cost: Option<OwnCost>,
@@ -124,6 +125,7 @@ impl Shell {
             memory: Memory::default(),
             scroll: 0,
             body_rows: 0,
+            told_in_sight: false,
             focused: true,
             online: true,
             cost: None,
@@ -427,7 +429,12 @@ impl Shell {
                     }
                     None
                 }
-                local => self.screens.update(local, world).unwrap_or(None),
+                local => {
+                    if local == Action::Agents(agents::Msg::CloseResult) {
+                        self.news = None;
+                    }
+                    self.screens.update(local, world).unwrap_or(None)
+                }
             };
         }
         if !self.layers.contains(&Screen::Stop) {
@@ -487,13 +494,18 @@ impl Shell {
         Instant::now() < self.settled_at
     }
 
-    pub fn told(&mut self, news: News) {
+    pub fn told(&mut self, news: News, world: Option<&World>) {
         self.layout = Layout::Stale;
+        if let Some(world) = world {
+            let told = Action::Agents(agents::Msg::Told(news.clone()));
+            let _ = self.screens.update(told, world);
+        }
         self.news = Some((news, Seen::default()));
     }
 
     fn footer_says(&self, world: Option<&World>) -> Option<String> {
-        let news = self.news.as_ref().map(|(news, _)| {
+        let news = self.news.as_ref().map(|(news, _)| news);
+        let news = news.filter(|_| !self.told_in_sight).map(|news| {
             let session = world.and_then(|world| world.session(news.about.agent()));
             let name = session.map_or("That session".into(), words::session_name);
             let name = super::ui::text::fit(&name, self.screen.width / 3);
@@ -509,7 +521,11 @@ impl Shell {
     pub fn draw(&mut self, buf: &mut Buffer, world: Option<&World>) {
         self.screen = buf.area;
         self.layout = Layout::Fresh;
+        let told_in_sight = self.told_in_sight;
         self.paint(buf, world);
+        if self.told_in_sight != told_in_sight {
+            self.paint(buf, world);
+        }
         let lost = |focus: &Action| self.hits.find(focus).is_none();
         if self.top().is_dialog() && self.pointer.focus.as_ref().is_none_or(lost) {
             self.pointer.focus = self.hits.step(None, true);
@@ -524,9 +540,12 @@ impl Shell {
             && !Size::of(self.screen.width, self.screen.height).too_small();
         let footer = clear && self.notice.is_none();
         let first = footer && self.ended.is_empty();
+        let on_page = clear && self.told_in_sight;
         if let Some((_, seen)) = &mut self.news {
-            seen.after_a_frame(first);
+            seen.after_a_frame(first || on_page);
         }
+        self.news
+            .take_if(|(news, seen)| on_page && !news.is_busy() && seen.is_read());
         let newest = self.ended.len().saturating_sub(1);
         for (at, ended) in self.ended.iter_mut().enumerate() {
             ended.seen.after_a_frame(footer && at == newest);
@@ -545,6 +564,7 @@ impl Shell {
         let chrome = Chrome::of(screen, 1 + u16::from(cramped));
         let (shown, top) = (self.page(), self.top());
         let mut says = self.footer_says(world);
+        self.told_in_sight = false;
         let behind = match top.is_dialog() {
             true => Tier::Standard,
             false => self.tier,
@@ -562,6 +582,7 @@ impl Shell {
                     under: &mut self.under,
                     extent: 0,
                     marks: Vec::new(),
+                    told: None,
                 }
             };
         }
@@ -609,9 +630,13 @@ impl Shell {
             ..tall
         };
         self.screens.draw(shown, &mut page, view, world);
-        let content = page.extent.max(body.height);
+        let (content, told) = (page.extent.max(body.height), page.told);
         self.body_rows = body.height;
         self.scroll = self.scroll.min(content - body.height);
+        let seen = self.scroll..=self.scroll + body.height;
+        self.told_in_sight = told.is_some_and(|told| {
+            !told.is_empty() && seen.contains(&told.top()) && seen.contains(&told.bottom())
+        });
         for y in 0..body.height {
             for x in 0..body.width {
                 buf[(body.x + x, body.y + y)] = std::mem::take(&mut canvas[(x, y + self.scroll)]);

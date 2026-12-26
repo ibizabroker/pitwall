@@ -266,7 +266,7 @@ fn event_loop(
                 }
                 Msg::Errands(step) => {
                     if let Some(news) = work.errands.step(step) {
-                        shell.told(news);
+                        shell.told(news, feed.world(config).as_ref());
                         dirty = true;
                     }
                 }
@@ -294,7 +294,7 @@ fn event_loop(
                         }
                         Flow::Start(errand) => {
                             if let Some(news) = work.errands.start(errand) {
-                                shell.told(news);
+                                shell.told(news, feed.world(config).as_ref());
                             }
                             dirty = true;
                         }

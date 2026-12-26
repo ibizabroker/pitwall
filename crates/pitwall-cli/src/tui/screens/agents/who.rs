@@ -8,6 +8,7 @@ use super::super::World;
 use super::super::words::{self, Spent};
 use crate::tui::ui::text::{fit, width};
 use crate::tui::ui::{Tone, Ui};
+use pitwall_cli::clock::Clock;
 
 pub struct Who<'a> {
     pub session: &'a Session,
@@ -70,6 +71,10 @@ impl<'a> Agents<'a> {
 
     pub fn is_empty(&self) -> bool {
         self.waiting.is_empty() && self.running.is_empty()
+    }
+
+    pub fn find(&self, agent: ProcKey) -> Option<&Who<'a>> {
+        self.all().find(|who| who.session.agent == agent)
     }
 
     pub fn still_reading(&self) -> bool {
@@ -144,8 +149,33 @@ impl Who<'_> {
         )
     }
 
+    pub fn waited(&self, world: &World, room: u16) -> String {
+        let SessionState::Live {
+            activity: Activity::Waiting { since, .. },
+        } = self.session.state
+        else {
+            return String::new();
+        };
+        let (now, clock) = (world.now(), Clock::default());
+        let short = words::duration(now.0.saturating_sub(since.0));
+        let from = match clock.day_name(since, now) {
+            day if day == "today" => clock.time(since),
+            day => day,
+        };
+        let long = format!("{short}, since {from}");
+        if width(&long) <= room { long } else { short }
+    }
+
     pub fn terminal(&self) -> Option<&'static str> {
         words::terminal_name(self.session.terminal.as_ref()?)
+    }
+
+    pub fn agent_in_terminal(&self) -> String {
+        let agent = words::agent_name(self.session.harness);
+        match self.terminal() {
+            Some(terminal) => format!("{agent} in {terminal}"),
+            None => agent.into(),
+        }
     }
 
     pub fn age(&self, world: &World) -> Option<String> {
