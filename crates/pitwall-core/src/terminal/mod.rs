@@ -2,8 +2,10 @@ pub mod applescript;
 pub mod cli;
 pub mod cmd;
 pub mod mux;
+pub mod wm;
 
 use std::path::PathBuf;
+use std::time::Duration;
 
 pub use cmd::{Attempt, Cmd, Patience};
 
@@ -254,6 +256,8 @@ pub enum JumpLevel {
 
 const MAX_NESTING: usize = 3;
 
+const RAISE_TIME: Duration = Duration::from_secs(1);
+
 pub fn jump(target: &TerminalRef, viewer: &ViewerEnv, attempt: &Attempt) -> JumpOutcome {
     let mut current = target.clone();
     let mut through_mux = false;
@@ -296,7 +300,16 @@ fn focus_app(target: &TerminalRef, attempt: &Attempt) -> Option<JumpLevel> {
         show_pane(target, attempt);
         return Some(level);
     }
-    applescript::jump(target, attempt).or_else(|| applescript::activate(&target.app, attempt))
+    applescript::jump(target, attempt).or_else(|| raise(target, attempt))
+}
+
+fn raise(target: &TerminalRef, attempt: &Attempt) -> Option<JumpLevel> {
+    if cfg!(target_os = "macos") {
+        applescript::activate(&target.app, attempt)
+    } else {
+        attempt.leave(RAISE_TIME);
+        wm::jump(target, attempt)
+    }
 }
 
 fn show_pane(target: &TerminalRef, attempt: &Attempt) {
@@ -308,7 +321,7 @@ fn show_pane(target: &TerminalRef, attempt: &Attempt) {
             return;
         }
     }
-    applescript::activate(&target.app, attempt);
+    raise(target, attempt);
 }
 
 fn text_only(target: &TerminalRef) -> JumpOutcome {
